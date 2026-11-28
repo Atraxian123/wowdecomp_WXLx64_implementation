@@ -1367,7 +1367,9 @@ static void OpenArchives() {
 
     int32_t priority = 64;
     uint32_t slot = 0;
-    s_archiveHandles.SetCount(64);
+    // WXL: patch names go up to 3 digits / 3 letters, so there can be far more than 64 archives; room for every patch,
+    // the per-patch locale sub-archives and the base archives
+    s_archiveHandles.SetCount(patches.m_files.Count() * (sizeof(s_archives) / sizeof(s_archives[0]) + 1) + 2 * (sizeof(s_archives) / sizeof(s_archives[0])) + 64);
 
     for (uint32_t i = patches.m_files.Count(); i; i--) {
         if (SFile::OpenArchive(patches.m_files[i - 1], priority, 0xC00, &s_archiveHandles[slot])) {
