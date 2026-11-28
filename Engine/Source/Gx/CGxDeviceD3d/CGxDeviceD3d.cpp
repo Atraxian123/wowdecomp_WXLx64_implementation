@@ -1,5 +1,7 @@
 #include "Engine/Source/WXL/DrawContext.h"
 #include "Engine/Source/WXL/Hooks.h"
+#include "Engine/Source/WXL/Log.h"
+#include "Engine/Source/Gx/GxDiag.h"
 #include "Engine/Source/WXL/WaterHooks.h"
 #include <cmath>
 #include <cstdint>
@@ -1918,7 +1920,11 @@ void CGxDeviceD3d::IRsSendToHw(EGxRenderState which) {
 LPDIRECT3DVERTEXDECLARATION9 CGxDeviceD3d::ICreateD3dVertexDecl(const D3DVERTEXELEMENT9* elements, uint32_t count) {
     if (this->m_primVertexFormat < GxVertexBufferFormats_Last) {
         if (!this->m_d3dVertexDecl[this->m_primVertexFormat]) {
-            this->m_d3dDevice->CreateVertexDeclaration(elements, &this->m_d3dVertexDecl[this->m_primVertexFormat]);
+            const HRESULT hr = this->m_d3dDevice->CreateVertexDeclaration(elements, &this->m_d3dVertexDecl[this->m_primVertexFormat]);
+
+            if (FAILED(hr)) {
+                wxl::Log("[GX] CreateVertexDeclaration failed for fixed format %d: hr=0x%08lX", static_cast<int>(this->m_primVertexFormat), static_cast<unsigned long>(hr));
+            }
         }
 
         return this->m_d3dVertexDecl[this->m_primVertexFormat];
@@ -1933,7 +1939,18 @@ LPDIRECT3DVERTEXDECLARATION9 CGxDeviceD3d::ICreateD3dVertexDecl(const D3DVERTEXE
     GxVertexDecl* decl = this->m_gxVertexDecl.New();
     decl->m_count = count;
     memcpy(decl->m_elements, elements, sizeof(D3DVERTEXELEMENT9) * count);
-    this->m_d3dDevice->CreateVertexDeclaration(elements, &decl->m_d3dDecl);
+    decl->m_d3dDecl = nullptr;
+    const HRESULT hr = this->m_d3dDevice->CreateVertexDeclaration(elements, &decl->m_d3dDecl);
+
+    if (FAILED(hr)) {
+        // D3D9 rejects, among other things, a declaration whose elements are not ordered by stream
+        wxl::Log("[GX] CreateVertexDeclaration failed: hr=0x%08lX, %u element(s):", static_cast<unsigned long>(hr), count);
+
+        for (uint32_t i = 0; i < count; i++) {
+            wxl::Log("[GX]   element %u: stream=%u offset=%u type=%u usage=%u/%u", i, static_cast<unsigned>(elements[i].Stream), static_cast<unsigned>(elements[i].Offset),
+                     static_cast<unsigned>(elements[i].Type), static_cast<unsigned>(elements[i].Usage), static_cast<unsigned>(elements[i].UsageIndex));
+        }
+    }
 
     return decl->m_d3dDecl;
 }
@@ -1941,6 +1958,8 @@ LPDIRECT3DVERTEXDECLARATION9 CGxDeviceD3d::ICreateD3dVertexDecl(const D3DVERTEXE
 // VERIFY: d3a984ea manual
 // OFFSET: 0x006A5700
 void CGxDeviceD3d::IStateSyncVertexPtrs() {
+    wxl::gx::SetVertexDeclRejected(false);
+
     if (this->m_primVertexFormat < GxVertexBufferFormats_Last && this->m_d3dVertexDecl[this->m_primVertexFormat]) {
         LPDIRECT3DVERTEXDECLARATION9 decl = this->m_d3dVertexDecl[this->m_primVertexFormat];
         CGxBuf* buf = this->m_primVertexBuf;
@@ -1998,6 +2017,12 @@ void CGxDeviceD3d::IStateSyncVertexPtrs() {
     elements[elementCount] = end;
 
     LPDIRECT3DVERTEXDECLARATION9 decl = this->ICreateD3dVertexDecl(elements, elementCount + 1);
+
+    if (!decl) {
+        // D3D9 refused this layout (logged by ICreateD3dVertexDecl): Draw skips the batch
+        wxl::gx::SetVertexDeclRejected(true);
+        return;
+    }
 
     if (this->m_d3dCurrentVertexDecl != decl) {
         this->m_d3dDevice->SetVertexDeclaration(decl);
@@ -3297,6 +3322,15 @@ void CGxDeviceD3d::Draw(CGxBatch* batch, int32_t count) {
 
     this->IStateSync();
 
+    // no vertex declaration (D3D9 refused the layout): drawing would crash inside d3d9
+    if (wxl::gx::VertexDeclRejected()) {
+        if (wxl::LogThrottle("gx.draw.skipped")) {
+            wxl::Log("[GX] draw skipped: the current vertex layout has no valid vertex declaration");
+        }
+
+        return;
+    }
+
     uint32_t baseVertexIndex = 0;
 
     if (!this->m_caps.m_streamOffset) {
@@ -3371,7 +3405,10 @@ void CGxDeviceD3d::IReleaseD3dVertexDecl() {
     }
 
     for (uint32_t i = 0; i < this->m_gxVertexDecl.Count(); i++) {
-        this->m_gxVertexDecl[i].m_d3dDecl->Release();
+        // null when D3D9 rejected the declaration (see ICreateD3dVertexDecl)
+        if (this->m_gxVertexDecl[i].m_d3dDecl) {
+            this->m_gxVertexDecl[i].m_d3dDecl->Release();
+        }
     }
 
     this->m_gxVertexDecl.m_count = 0;

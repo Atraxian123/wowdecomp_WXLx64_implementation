@@ -1,0 +1,128 @@
+diff --git a/WoW/Source/WorldClient/MapObjShader23.cpp b/WoW/Source/WorldClient/MapObjShader23.cpp
+--- a/WoW/Source/WorldClient/MapObjShader23.cpp
++++ b/WoW/Source/WorldClient/MapObjShader23.cpp
+@@ -30,6 +30,7 @@
+ #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
+ #include "Engine/Source/Gx/CGxTex.h"
+ #include "Engine/Source/Gx/Gx.h"
++#include "Engine/Source/Gx/GxDiag.h"
+ #include "Engine/Source/Gx/CGxMatrixStack.h"
+ #include "Engine/Source/Gx/Types.h"
+ #include "Engine/Source/Model2/M2Light.h"
+@@ -61,6 +62,7 @@
+     {
+         CGxPool* pool = nullptr;
+         CGxBuf* buf = nullptr;
++        const void* dev = nullptr; // the device that created pool/buf: they are gone with it (see FreeVB)
+         uint32_t gen = 0; // lit buffers: the LitSlot::gen its contents were built from
+     };
+ 
+@@ -427,16 +429,27 @@
+                 Mark("FreeVB", 0, 0, 0, vb.buf);
+             }
+ 
+-            if (vb.buf) {
++            // At shutdown (or after the device was recreated) the pools went with the device that owned them: calling a
++            // missing device crashes, and destroying them again would free them twice, so only forget them.
++            const bool deviceAlive = g_theGxDevicePtr && vb.dev == g_theGxDevicePtr;
++
++            if (!deviceAlive && (vb.buf || vb.pool)) {
++                if (wxl::LogThrottle("s23.freevb.nodevice")) {
++                    wxl::Log("[Shader23] releasing buffers without a live device (shutdown or device change): %s", g_theGxDevicePtr ? "device was recreated" : "no device");
++                }
++            }
++
++            if (vb.buf && deviceAlive) {
+                 g_theGxDevicePtr->BufDestroy(vb.buf);
+             }
+ 
+-            if (vb.pool) {
++            if (vb.pool && deviceAlive) {
+                 g_theGxDevicePtr->PoolDestroy(vb.pool);
+             }
+ 
+             vb.buf = nullptr;
+             vb.pool = nullptr;
++            vb.dev = nullptr;
+             vb.gen = 0;
+         }
+ 
+@@ -485,6 +498,7 @@
+ 
+             if (!vb.buf) {
+                 const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CGxVertexPNCT));
++                vb.dev = g_theGxDevicePtr;
+                 vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_vtx");
+ 
+                 if (!vb.pool) {
+@@ -544,6 +558,7 @@
+ 
+             if (!vb.buf) {
+                 const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CGxVertexPNCT));
++                vb.dev = g_theGxDevicePtr;
+                 vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Dynamic, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_lit");
+ 
+                 if (!vb.pool) {
+@@ -856,6 +871,7 @@
+ 
+             if (!vb.buf) {
+                 const uint32_t bytes = total * static_cast<uint32_t>(sizeof(BlendTexVertex));
++                vb.dev = g_theGxDevicePtr;
+                 vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_blend");
+ 
+                 if (!vb.pool) {
+@@ -987,6 +1003,7 @@
+ 
+             if (!vb.buf) {
+                 const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CImVector));
++                vb.dev = g_theGxDevicePtr;
+                 vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_col");
+ 
+                 if (!vb.pool) {
+@@ -1021,6 +1038,7 @@
+ 
+             if (!vb.buf) {
+                 const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CImVector));
++                vb.dev = g_theGxDevicePtr;
+                 vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Dynamic, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_litcol");
+ 
+                 if (!vb.pool) {
+@@ -1082,6 +1100,7 @@
+ 
+             if (!vb.buf) {
+                 const uint32_t bytes = total * static_cast<uint32_t>(sizeof(C3Vector));
++                vb.dev = g_theGxDevicePtr;
+                 vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_pos");
+ 
+                 if (!vb.pool) {
+@@ -1119,6 +1138,8 @@
+             return vb.buf;
+         }
+ 
++        void RestoreFixedFunction();
++
+         // The single pass draw of one batch. Returns false (nothing drawn, no render state left behind) when it cannot be used, so
+         // the caller falls back to the per layer draw.
+         bool DrawSinglePass(GroupData& gd, const CMapObjGroup* group, uint32_t mask, bool lit, LitSlot* slot, CGxTex* const* gxTex, CGxShader* blend, CGxBatch& draw)
+@@ -1191,9 +1212,21 @@
+             g_theGxDevicePtr->PrimVertexMask((1u << GxVA_Position) | (1u << GxVA_Color0) | (0x3Fu << GxVA_TexCoord0));
+ 
+             Mark("SP:draw", static_cast<uint32_t>(draw.m_start), static_cast<uint32_t>(draw.m_count), static_cast<uint32_t>(draw.m_maxIndex), col);
++            wxl::gx::SetVertexDeclRejected(false);
+             g_theGxDevicePtr->Draw(&draw, 1);
+             Mark("SP:done");
+ 
++            // The device skips a draw whose vertex declaration D3D9 refused. That is the self test of this layout: nothing was
++            // drawn, so switch the single pass off for the session and let the caller draw this batch the per layer way.
++            if (wxl::gx::VertexDeclRejected()) {
++                wxl::gx::SetVertexDeclRejected(false);
++                s_faulted = true;
++                s_blendShader = nullptr;
++                wxl::Log("[Shader23] the device rejected the single pass vertex layout: single pass switched off, falling back to one pass per layer");
++                RestoreFixedFunction();
++                return false;
++            }
++
+             if (DebugOn() && wxl::LogThrottle("s23.sp.draw", 16, 5000)) {
+                 wxl::Log("[Shader23] single pass draw: mask=%u lit=%d indices=%u..+%u vertices=%u..%u", mask, lit ? 1 : 0, static_cast<uint32_t>(draw.m_start),
+                          static_cast<uint32_t>(draw.m_count), static_cast<uint32_t>(draw.m_minIndex), static_cast<uint32_t>(draw.m_maxIndex));

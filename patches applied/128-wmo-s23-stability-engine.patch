@@ -1,0 +1,128 @@
+diff --git a/Engine/Source/Gx/GxDiag.h b/Engine/Source/Gx/GxDiag.h
+new file mode 100644
+--- /dev/null
++++ b/Engine/Source/Gx/GxDiag.h
+@@ -0,0 +1,25 @@
++#pragma once
++
++// Small bridge between the Gx device and the code that issues unusual draws (the shader 23 single pass).
++// Header only, so every translation unit shares the one flag.
++
++namespace wxl::gx
++{
++    // Set by the device's vertex pointer sync when D3D9 refused to create the vertex declaration of the current vertex layout
++    // (the draw is then skipped: drawing without a declaration crashes inside d3d9). Recomputed on every draw.
++    inline bool& VertexDeclRejectedFlag()
++    {
++        static bool s_flag = false;
++        return s_flag;
++    }
++
++    inline bool VertexDeclRejected()
++    {
++        return VertexDeclRejectedFlag();
++    }
++
++    inline void SetVertexDeclRejected(bool rejected)
++    {
++        VertexDeclRejectedFlag() = rejected;
++    }
++}
+diff --git a/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp b/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp
+--- a/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp
++++ b/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp
+@@ -1,6 +1,7 @@
+ #include "Engine/Source/WXL/DrawContext.h"
+ #include "Engine/Source/WXL/Hooks.h"
+ #include "Engine/Source/WXL/Log.h"
++#include "Engine/Source/Gx/GxDiag.h"
+ #include "Engine/Source/WXL/WaterHooks.h"
+ #include <cmath>
+ #include <cstdint>
+@@ -1957,6 +1958,8 @@
+ // VERIFY: d3a984ea manual
+ // OFFSET: 0x006A5700
+ void CGxDeviceD3d::IStateSyncVertexPtrs() {
++    wxl::gx::SetVertexDeclRejected(false);
++
+     if (this->m_primVertexFormat < GxVertexBufferFormats_Last && this->m_d3dVertexDecl[this->m_primVertexFormat]) {
+         LPDIRECT3DVERTEXDECLARATION9 decl = this->m_d3dVertexDecl[this->m_primVertexFormat];
+         CGxBuf* buf = this->m_primVertexBuf;
+@@ -2015,6 +2018,12 @@
+ 
+     LPDIRECT3DVERTEXDECLARATION9 decl = this->ICreateD3dVertexDecl(elements, elementCount + 1);
+ 
++    if (!decl) {
++        // D3D9 refused this layout (logged by ICreateD3dVertexDecl): Draw skips the batch
++        wxl::gx::SetVertexDeclRejected(true);
++        return;
++    }
++
+     if (this->m_d3dCurrentVertexDecl != decl) {
+         this->m_d3dDevice->SetVertexDeclaration(decl);
+         this->m_d3dCurrentVertexDecl = decl;
+@@ -3313,6 +3322,15 @@
+ 
+     this->IStateSync();
+ 
++    // no vertex declaration (D3D9 refused the layout): drawing would crash inside d3d9
++    if (wxl::gx::VertexDeclRejected()) {
++        if (wxl::LogThrottle("gx.draw.skipped")) {
++            wxl::Log("[GX] draw skipped: the current vertex layout has no valid vertex declaration");
++        }
++
++        return;
++    }
++
+     uint32_t baseVertexIndex = 0;
+ 
+     if (!this->m_caps.m_streamOffset) {
+diff --git a/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp b/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp
+--- a/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp
++++ b/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp
+@@ -1,6 +1,7 @@
+ #include "Engine/Source/WXL/DrawContext.h"
+ #include "Engine/Source/WXL/Hooks.h"
+ #include "Engine/Source/WXL/Log.h"
++#include "Engine/Source/Gx/GxDiag.h"
+ #include "Engine/Source/WXL/WaterHooks.h"
+ #include <cmath>
+ #include <cstdint>
+@@ -1963,6 +1964,8 @@
+ // VERIFY: eefcb5a6 manual
+ // OFFSET: 0x006A9620
+ void CGxDeviceD3d9Ex::IStateSyncVertexPtrs() {
++    wxl::gx::SetVertexDeclRejected(false);
++
+     if (this->m_primVertexFormat < GxVertexBufferFormats_Last && this->m_d3dVertexDecl[this->m_primVertexFormat]) {
+         LPDIRECT3DVERTEXDECLARATION9 decl = this->m_d3dVertexDecl[this->m_primVertexFormat];
+         CGxBuf* buf = this->m_primVertexBuf;
+@@ -2021,6 +2024,12 @@
+ 
+     LPDIRECT3DVERTEXDECLARATION9 decl = this->ICreateD3dVertexDecl(elements, elementCount + 1);
+ 
++    if (!decl) {
++        // D3D9 refused this layout (logged by ICreateD3dVertexDecl): Draw skips the batch
++        wxl::gx::SetVertexDeclRejected(true);
++        return;
++    }
++
+     if (this->m_d3dCurrentVertexDecl != decl) {
+         this->m_d3dDevice->SetVertexDeclaration(decl);
+         this->m_d3dCurrentVertexDecl = decl;
+@@ -3114,6 +3123,15 @@
+ 
+     this->IStateSync();
+ 
++    // no vertex declaration (D3D9 refused the layout): drawing would crash inside d3d9
++    if (wxl::gx::VertexDeclRejected()) {
++        if (wxl::LogThrottle("gx.draw.skipped")) {
++            wxl::Log("[GX] draw skipped: the current vertex layout has no valid vertex declaration");
++        }
++
++        return;
++    }
++
+     uint32_t baseVertexIndex = 0;
+ 
+     if (!this->m_caps.m_streamOffset) {

@@ -30,6 +30,7 @@
 #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
 #include "Engine/Source/Gx/CGxTex.h"
 #include "Engine/Source/Gx/Gx.h"
+#include "Engine/Source/Gx/GxDiag.h"
 #include "Engine/Source/Gx/CGxMatrixStack.h"
 #include "Engine/Source/Gx/Types.h"
 #include "Engine/Source/Model2/M2Light.h"
@@ -61,6 +62,7 @@ namespace wxl::shader23
     {
         CGxPool* pool = nullptr;
         CGxBuf* buf = nullptr;
+        const void* dev = nullptr; // the device that created pool/buf: they are gone with it (see FreeVB)
         uint32_t gen = 0; // lit buffers: the LitSlot::gen its contents were built from
     };
 
@@ -73,17 +75,19 @@ namespace wxl::shader23
         return static_cast<uint32_t>(n < 1 ? 1 : (n > 256 ? 256 : n));
     }
 
-    // Vertex of the single pass blend: position, the four layer UV sets, and the normalised layer weights carried as two more
-    // UV sets (the fixed-function vertex stage passes every UV set to the pixel shader untouched). The vertex colour comes
-    // from a second, much smaller stream (4 bytes per vertex) because that is the only part the sun changes.
-    struct BlendVertex
+    // The single pass reads three vertex streams: the positions (12 bytes, shared by every layer combination of a group), the lit
+    // colour (4 bytes, the only part the sun changes) and, per layer combination, BlendTexVertex: the four layer UV sets and the
+    // normalised layer weights carried as two more UV sets (the fixed-function vertex stage passes every UV set to the pixel shader
+    // untouched). Three streams and not two because D3D9 only accepts a vertex declaration whose elements are ordered by stream, and
+    // the engine emits them in attribute order (position, colour, UV sets): position -> stream 0, colour -> stream 1, UV sets -> stream 2.
+    struct BlendTexVertex
     {
-        C3Vector pos;
         C2Vector uv[S23_LAYERS];
         C2Vector w[2];      // (w0, w1), (w2, w3)
     };
 
-    static_assert(sizeof(BlendVertex) == 60, "BlendVertex must be tightly packed");
+    static_assert(sizeof(BlendTexVertex) == 48, "BlendTexVertex must be tightly packed");
+    static_assert(sizeof(C3Vector) == 12, "C3Vector must be 12 bytes");
     static_assert(sizeof(CImVector) == 4, "CImVector must be 4 bytes");
 
     // Outdoor lighting of one group for one placement orientation (copies of a WMO placed with different rotations see the
@@ -110,7 +114,8 @@ namespace wxl::shader23
         const uint8_t* weights = nullptr; // count * 4 bytes inside the file image, or null
         std::vector<CImVector> colors[16][S23_LAYERS]; // [layer mask][layer], built when first needed
         LayerVB vb[16][S23_LAYERS];       // [layer mask][layer], built when first drawn with constant colours
-        LayerVB blendGeom[16];            // [layer mask]: single pass geometry (BlendVertex), static
+        LayerVB blendGeom[16];            // [layer mask]: single pass UV sets + weights (BlendTexVertex), static
+        LayerVB blendPos;                 // single pass: positions, static, shared by every layer mask
         LayerVB baseColors;               // single pass: baked colours (alpha 1) for indoor groups / unlit materials, static
         uint32_t lastUsedMs = 0;          // last time one of the vb buffers was drawn (see Find: unused ones are freed)
 
@@ -424,16 +429,27 @@ namespace wxl::shader23
                 Mark("FreeVB", 0, 0, 0, vb.buf);
             }
 
-            if (vb.buf) {
+            // At shutdown (or after the device was recreated) the pools went with the device that owned them: calling a
+            // missing device crashes, and destroying them again would free them twice, so only forget them.
+            const bool deviceAlive = g_theGxDevicePtr && vb.dev == g_theGxDevicePtr;
+
+            if (!deviceAlive && (vb.buf || vb.pool)) {
+                if (wxl::LogThrottle("s23.freevb.nodevice")) {
+                    wxl::Log("[Shader23] releasing buffers without a live device (shutdown or device change): %s", g_theGxDevicePtr ? "device was recreated" : "no device");
+                }
+            }
+
+            if (vb.buf && deviceAlive) {
                 g_theGxDevicePtr->BufDestroy(vb.buf);
             }
 
-            if (vb.pool) {
+            if (vb.pool && deviceAlive) {
                 g_theGxDevicePtr->PoolDestroy(vb.pool);
             }
 
             vb.buf = nullptr;
             vb.pool = nullptr;
+            vb.dev = nullptr;
             vb.gen = 0;
         }
 
@@ -465,6 +481,7 @@ namespace wxl::shader23
             }
 
             FreeVB(gd.baseColors);
+            FreeVB(gd.blendPos);
 
             for (LitSlot& slot : gd.slot) {
                 FreeSlotBuffers(slot);
@@ -481,6 +498,7 @@ namespace wxl::shader23
 
             if (!vb.buf) {
                 const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CGxVertexPNCT));
+                vb.dev = g_theGxDevicePtr;
                 vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_vtx");
 
                 if (!vb.pool) {
@@ -540,6 +558,7 @@ namespace wxl::shader23
 
             if (!vb.buf) {
                 const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CGxVertexPNCT));
+                vb.dev = g_theGxDevicePtr;
                 vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Dynamic, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_lit");
 
                 if (!vb.pool) {
@@ -825,7 +844,7 @@ namespace wxl::shader23
             return s_blendShader;
         }
 
-        // Geometry of the single pass for one layer combination: positions, the group's UV sets 0..3 and the normalised weights.
+        // UV stream of the single pass for one layer combination: the group's UV sets 0..3 and the normalised weights.
         CGxBuf* BlendGeometry(GroupData& gd, const CMapObjGroup* group, uint32_t mask)
         {
             LayerVB& vb = gd.blendGeom[mask & 15];
@@ -851,14 +870,15 @@ namespace wxl::shader23
             }
 
             if (!vb.buf) {
-                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(BlendVertex));
+                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(BlendTexVertex));
+                vb.dev = g_theGxDevicePtr;
                 vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_blend");
 
                 if (!vb.pool) {
                     return nullptr;
                 }
 
-                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(BlendVertex), total, 0);
+                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(BlendTexVertex), total, 0);
 
                 if (!vb.buf) {
                     wxl::Log("[Shader23] BlendGeometry: BufCreate failed (%u vertices)", total);
@@ -867,14 +887,14 @@ namespace wxl::shader23
                 }
 
                 if (DebugOn()) {
-                    wxl::Log("[Shader23] blend geometry buffer: group first=%u count=%u mask=%u -> %u bytes", gd.first, gd.count, mask, total * static_cast<uint32_t>(sizeof(BlendVertex)));
+                    wxl::Log("[Shader23] blend geometry buffer: group first=%u count=%u mask=%u -> %u bytes", gd.first, gd.count, mask, total * static_cast<uint32_t>(sizeof(BlendTexVertex)));
                 }
             }
 
             gd.lastUsedMs = s_now;
 
             if (!vb.buf->m_hasData || !vb.buf->m_valid) {
-                BlendVertex* v = reinterpret_cast<BlendVertex*>(g_theGxDevicePtr->BufLock(vb.buf));
+                BlendTexVertex* v = reinterpret_cast<BlendTexVertex*>(g_theGxDevicePtr->BufLock(vb.buf));
                 Mark("BlendGeometry:locked", mask, total, 0, v);
 
                 if (!v) {
@@ -892,8 +912,6 @@ namespace wxl::shader23
                 }
 
                 for (uint32_t i = gd.first; i < total; i++) {
-                    v[i].pos = group->m_vertexList[i];
-
                     for (uint32_t k = 0; k < S23_LAYERS; k++) {
                         v[i].uv[k] = gd.uv[k][i];
                     }
@@ -985,6 +1003,7 @@ namespace wxl::shader23
 
             if (!vb.buf) {
                 const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CImVector));
+                vb.dev = g_theGxDevicePtr;
                 vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_col");
 
                 if (!vb.pool) {
@@ -1019,6 +1038,7 @@ namespace wxl::shader23
 
             if (!vb.buf) {
                 const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CImVector));
+                vb.dev = g_theGxDevicePtr;
                 vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Dynamic, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_litcol");
 
                 if (!vb.pool) {
@@ -1067,21 +1087,75 @@ namespace wxl::shader23
             return vb.buf;
         }
 
+        // Positions of a group for the single pass: static, shared by every layer combination.
+        CGxBuf* BlendPositions(GroupData& gd, const CMapObjGroup* group)
+        {
+            LayerVB& vb = gd.blendPos;
+            const uint32_t total = gd.first + gd.count;
+            Mark("BlendPositions", gd.first, gd.count, 0, &vb);
+
+            if (!group->m_vertexList || group->m_vertexListCount < static_cast<int32_t>(total)) {
+                return nullptr;
+            }
+
+            if (!vb.buf) {
+                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(C3Vector));
+                vb.dev = g_theGxDevicePtr;
+                vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_pos");
+
+                if (!vb.pool) {
+                    return nullptr;
+                }
+
+                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(C3Vector), total, 0);
+
+                if (!vb.buf) {
+                    wxl::Log("[Shader23] BlendPositions: BufCreate failed (%u vertices)", total);
+                    FreeVB(vb);
+                    return nullptr;
+                }
+            }
+
+            gd.lastUsedMs = s_now;
+
+            if (!vb.buf->m_hasData || !vb.buf->m_valid) {
+                C3Vector* v = reinterpret_cast<C3Vector*>(g_theGxDevicePtr->BufLock(vb.buf));
+                Mark("BlendPositions:locked", gd.first, total, 0, v);
+
+                if (!v) {
+                    return nullptr;
+                }
+
+                for (uint32_t i = gd.first; i < total; i++) {
+                    v[i] = group->m_vertexList[i];
+                }
+
+                g_theGxDevicePtr->BufUnlock(vb.buf, 0);
+                vb.buf->m_hasData = 1;
+                vb.buf->m_valid = 1;
+            }
+
+            return vb.buf;
+        }
+
+        void RestoreFixedFunction();
+
         // The single pass draw of one batch. Returns false (nothing drawn, no render state left behind) when it cannot be used, so
         // the caller falls back to the per layer draw.
         bool DrawSinglePass(GroupData& gd, const CMapObjGroup* group, uint32_t mask, bool lit, LitSlot* slot, CGxTex* const* gxTex, CGxShader* blend, CGxBatch& draw)
         {
-            CGxBuf* geom = BlendGeometry(gd, group, mask);
+            CGxBuf* pos = BlendPositions(gd, group);
+            CGxBuf* geom = pos ? BlendGeometry(gd, group, mask) : nullptr;
             CGxBuf* col = geom ? (lit ? LitColorBuffer(gd, *slot) : BaseColorBuffer(gd, group)) : nullptr;
 
-            if (!geom || !col) {
+            if (!pos || !geom || !col) {
                 return false;
             }
 
-            // the device binds the D3D buffer of each stream's pool: both must exist, or the draw would run on a missing stream
-            if (!geom->m_pool || !geom->m_pool->m_apiSpecific || !col->m_pool || !col->m_pool->m_apiSpecific) {
+            // the device binds the D3D buffer of each stream's pool: all three must exist, or the draw would run on a missing stream
+            if (!pos->m_pool || !pos->m_pool->m_apiSpecific || !geom->m_pool || !geom->m_pool->m_apiSpecific || !col->m_pool || !col->m_pool->m_apiSpecific) {
                 if (wxl::LogThrottle("s23.sp.pool")) {
-                    wxl::Log("[Shader23] single pass: a stream has no device buffer (geom pool %p, colour pool %p), using one pass per layer", geom->m_pool, col->m_pool);
+                    wxl::Log("[Shader23] single pass: a stream has no device buffer (pos pool %p, uv pool %p, colour pool %p), using one pass per layer", pos->m_pool, geom->m_pool, col->m_pool);
                 }
 
                 return false;
@@ -1117,26 +1191,41 @@ namespace wxl::shader23
             g_theGxDevicePtr->RsSet(GxRs_PixelShader, static_cast<void*>(blend));
             g_theGxDevicePtr->RsSet(GxRs_BlendingMode, static_cast<int32_t>(GxBlend_Opaque));
 
-            const uint32_t stride = static_cast<uint32_t>(sizeof(BlendVertex));
-            const CGxVertexAttrib geomAttribs[7] = {
-                { GxVA_Position, 4, static_cast<uint32_t>(offsetof(BlendVertex, pos)), stride },
-                { GxVA_TexCoord0, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv)), stride },
-                { GxVA_TexCoord1, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + sizeof(C2Vector)), stride },
-                { GxVA_TexCoord2, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + 2 * sizeof(C2Vector)), stride },
-                { GxVA_TexCoord3, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + 3 * sizeof(C2Vector)), stride },
-                { GxVA_TexCoord4, 3, static_cast<uint32_t>(offsetof(BlendVertex, w)), stride },
-                { GxVA_TexCoord5, 3, static_cast<uint32_t>(offsetof(BlendVertex, w) + sizeof(C2Vector)), stride }
-            };
+            // stream 0: positions, stream 1: colours, stream 2: UV sets 0..3 and the weights (see BlendTexVertex). The device numbers the
+            // streams by the first attribute that uses a buffer, in attribute order, which is what keeps the declaration ordered by stream.
+            const uint32_t texStride = static_cast<uint32_t>(sizeof(BlendTexVertex));
+            const CGxVertexAttrib posAttrib = { GxVA_Position, 4, 0, static_cast<uint32_t>(sizeof(C3Vector)) };
             const CGxVertexAttrib colorAttrib = { GxVA_Color0, 0, 0, static_cast<uint32_t>(sizeof(CImVector)) };
+            const CGxVertexAttrib texAttribs[6] = {
+                { GxVA_TexCoord0, 3, static_cast<uint32_t>(offsetof(BlendTexVertex, uv)), texStride },
+                { GxVA_TexCoord1, 3, static_cast<uint32_t>(offsetof(BlendTexVertex, uv) + sizeof(C2Vector)), texStride },
+                { GxVA_TexCoord2, 3, static_cast<uint32_t>(offsetof(BlendTexVertex, uv) + 2 * sizeof(C2Vector)), texStride },
+                { GxVA_TexCoord3, 3, static_cast<uint32_t>(offsetof(BlendTexVertex, uv) + 3 * sizeof(C2Vector)), texStride },
+                { GxVA_TexCoord4, 3, static_cast<uint32_t>(offsetof(BlendTexVertex, w)), texStride },
+                { GxVA_TexCoord5, 3, static_cast<uint32_t>(offsetof(BlendTexVertex, w) + sizeof(C2Vector)), texStride }
+            };
 
             Mark("SP:format", 0, 0, 0, geom);
-            g_theGxDevicePtr->PrimVertexFormat(geom, geomAttribs, 7);
+            g_theGxDevicePtr->PrimVertexFormat(pos, &posAttrib, 1);
             g_theGxDevicePtr->PrimVertexFormat(col, &colorAttrib, 1);
+            g_theGxDevicePtr->PrimVertexFormat(geom, texAttribs, 6);
             g_theGxDevicePtr->PrimVertexMask((1u << GxVA_Position) | (1u << GxVA_Color0) | (0x3Fu << GxVA_TexCoord0));
 
             Mark("SP:draw", static_cast<uint32_t>(draw.m_start), static_cast<uint32_t>(draw.m_count), static_cast<uint32_t>(draw.m_maxIndex), col);
+            wxl::gx::SetVertexDeclRejected(false);
             g_theGxDevicePtr->Draw(&draw, 1);
             Mark("SP:done");
+
+            // The device skips a draw whose vertex declaration D3D9 refused. That is the self test of this layout: nothing was
+            // drawn, so switch the single pass off for the session and let the caller draw this batch the per layer way.
+            if (wxl::gx::VertexDeclRejected()) {
+                wxl::gx::SetVertexDeclRejected(false);
+                s_faulted = true;
+                s_blendShader = nullptr;
+                wxl::Log("[Shader23] the device rejected the single pass vertex layout: single pass switched off, falling back to one pass per layer");
+                RestoreFixedFunction();
+                return false;
+            }
 
             if (DebugOn() && wxl::LogThrottle("s23.sp.draw", 16, 5000)) {
                 wxl::Log("[Shader23] single pass draw: mask=%u lit=%d indices=%u..+%u vertices=%u..%u", mask, lit ? 1 : 0, static_cast<uint32_t>(draw.m_start),
