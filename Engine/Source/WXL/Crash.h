@@ -13,4 +13,12 @@ namespace wxl
      * distinct faulting address is logged only a limited number of times and marked as possibly handled.
      */
     void InstallCrashLogger();
+
+    /**
+     * @brief Registers a function the crash logger calls when it logs an access violation, right after the faulting address.
+     *
+     * Lets a module add its own context (for example the last steps it took) to the crash record. The function runs inside
+     * the exception handler: it must only read plain memory and write log lines.
+     */
+    void SetCrashContextCallback(void (*callback)());
 }

@@ -1,0 +1,62 @@
+--- a/WoW/Source/WorldClient/MapObjShader23.cpp
++++ b/WoW/Source/WorldClient/MapObjShader23.cpp
+@@ -393,8 +393,28 @@
+             }
+         }
+ 
+-        constexpr uint32_t kVbIdleMs = 20000;    // a layer buffer not drawn for this long is freed (rebuilt on demand)
+-        constexpr uint32_t kVbSweepMs = 2000;
++        // [WMO] Shader23IdleMs (default 20000): a group's GPU buffers not drawn for this long are freed (rebuilt on demand).
++        //       0 never frees idle buffers (they stay until the root WMO is unloaded). Clamped to 0 or 1000..3600000.
++        // [WMO] Shader23SweepMs (default 2000): how often the idle check runs. Clamped to 100..600000.
++        // Both are re-read when WXLSetup.ini changes (wxl::ini::Generation), so the console can change them live.
++        uint32_t s_vbIdleMs = 20000;
++        uint32_t s_vbSweepMs = 2000;
++        uint32_t s_vbIniSeen = ~0u;
++
++        void RefreshSweepSettings()
++        {
++            const uint32_t gen = wxl::ini::Generation();
++
++            if (gen == s_vbIniSeen) {
++                return;
++            }
++
++            s_vbIniSeen = gen;
++            const int idle = wxl::ini::GetInt("WMO", "Shader23IdleMs", 20000);
++            const int sweep = wxl::ini::GetInt("WMO", "Shader23SweepMs", 2000);
++            s_vbIdleMs = idle <= 0 ? 0u : static_cast<uint32_t>(idle < 1000 ? 1000 : (idle > 3600000 ? 3600000 : idle));
++            s_vbSweepMs = static_cast<uint32_t>(sweep < 100 ? 100 : (sweep > 600000 ? 600000 : sweep));
++        }
+         uint32_t s_now = 0;
+         uint32_t s_lastSweep = 0;
+ 
+@@ -1294,13 +1314,15 @@
+         // frees the buffers of groups that have not been drawn for a while (out of range / behind walls)
+         s_now = OsGetAsyncTimeMs();
+ 
+-        if (s_now - s_lastSweep > kVbSweepMs) {
++        RefreshSweepSettings();
++
++        if (s_vbIdleMs && s_now - s_lastSweep > s_vbSweepMs) {
+             s_lastSweep = s_now;
+ 
+             for (auto& entry : s_roots) {
+                 for (auto& gd : entry.second->groupData) {
+                     if (gd) {
+-                        FreeLayerBuffers(*gd, kVbIdleMs, s_now);
++                        FreeLayerBuffers(*gd, s_vbIdleMs, s_now);
+                     }
+                 }
+             }
+--- a/WoW/Source/WorldClient/MapObjShader23.h
++++ b/WoW/Source/WorldClient/MapObjShader23.h
+@@ -15,6 +15,8 @@
+ //
+ // [WMO] Shader23=0 in WXLSetup.ini turns it off (default 1).
+ // [WMO] NumWMOSpecialS23=N (default 2): placement orientations per group lit with the persistent outdoor path.
++// [WMO] Shader23IdleMs=N (default 20000, 0 = never): idle time before a group's GPU buffers are freed.
++// [WMO] Shader23SweepMs=N (default 2000): how often that idle check runs.
+ #pragma once
+ 
+ #include <cstdint>

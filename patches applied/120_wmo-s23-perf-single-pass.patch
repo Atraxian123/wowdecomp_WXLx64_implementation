@@ -1,0 +1,444 @@
+diff --git a/WoW/Source/WorldClient/MapObjShader23.cpp b/WoW/Source/WorldClient/MapObjShader23.cpp
+--- a/WoW/Source/WorldClient/MapObjShader23.cpp	2026-11-28 13:48:34.652398428 +0000
++++ b/WoW/Source/WorldClient/MapObjShader23.cpp	2026-11-28 13:48:34.653336600 +0000
+@@ -4,6 +4,7 @@
+ #include "WoW/Source/WorldClient/MapObjShader23.h"
+ 
+ #include <algorithm>
++#include <cstddef>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -17,6 +18,8 @@
+ #include "Engine/Source/Services/AsyncFile.h"
+ #include "Engine/Source/Gx/CGxBuf.h"
+ #include "Engine/Source/Gx/CGxPool.h"
++#include "Engine/Source/Gx/CGxDevice/CGxShader.h"
++#include "Engine/Source/Gx/CGxDevice/Types.h"
+ #include "Engine/Source/Os/TimeManager.h"
+ #include "Engine/Source/Storm/H/storm.h"
+ #include "Engine/Source/BlizzardCore/SFile2-Core.h"
+@@ -39,6 +42,7 @@
+ #include "WoW/Source/WorldClient/MapLight.h"
+ #include "WoW/Source/WorldClient/MapObj.h"
+ #include "WoW/Source/WorldClient/MapObjGroup.h"
++#include "WoW/Source/WorldClient/MapObjShader23Ps.h"
+ #include "WoW/Source/WorldClient/Shader23Format.h"
+ 
+ namespace wxl::shader23
+@@ -57,6 +61,19 @@
+ 
+     constexpr uint32_t kLitSlots = 2;
+ 
++    // Vertex of the single pass blend: position, the four layer UV sets, and the normalised layer weights carried as two more
++    // UV sets (the fixed-function vertex stage passes every UV set to the pixel shader untouched). The vertex colour comes
++    // from a second, much smaller stream (4 bytes per vertex) because that is the only part the sun changes.
++    struct BlendVertex
++    {
++        C3Vector pos;
++        C2Vector uv[S23_LAYERS];
++        C2Vector w[2];      // (w0, w1), (w2, w3)
++    };
++
++    static_assert(sizeof(BlendVertex) == 60, "BlendVertex must be tightly packed");
++    static_assert(sizeof(CImVector) == 4, "CImVector must be 4 bytes");
++
+     // Outdoor lighting of one group for one placement orientation (copies of a WMO placed with different rotations see the
+     // sun from different directions in the group's space, so they cannot share lit colours).
+     struct LitSlot
+@@ -69,6 +86,7 @@
+         uint32_t gen = 1;              // bumped whenever `lit` is recomputed
+         std::vector<CImVector> lit;    // lit rgb for the stored range, indexed by absolute vertex number
+         LayerVB vb[16][S23_LAYERS];    // persistent buffers: lit rgb + layer alpha, current while vb.gen == gen
++        LayerVB colorVb;               // single pass: the lit colours alone (dynamic pool), current while colorVb.gen == gen
+     };
+ 
+     // Everything computed for one group record, built the first time a batch of that group is drawn.
+@@ -80,6 +98,8 @@
+         const uint8_t* weights = nullptr; // count * 4 bytes inside the file image, or null
+         std::vector<CImVector> colors[16][S23_LAYERS]; // [layer mask][layer], built when first needed
+         LayerVB vb[16][S23_LAYERS];       // [layer mask][layer], built when first drawn with constant colours
++        LayerVB blendGeom[16];            // [layer mask]: single pass geometry (BlendVertex), static
++        LayerVB baseColors;               // single pass: baked colours (alpha 1) for indoor groups / unlit materials, static
+         uint32_t lastUsedMs = 0;          // last time one of the vb buffers was drawn (see Find: unused ones are freed)
+ 
+         LitSlot slot[kLitSlots];          // outdoor lighting per placement orientation
+@@ -335,6 +355,8 @@
+                     FreeVB(vb);
+                 }
+             }
++
++            FreeVB(slot.colorVb);
+         }
+ 
+         void FreeLayerBuffers(GroupData& gd, uint32_t olderThanMs, uint32_t now)
+@@ -349,6 +371,12 @@
+                 }
+             }
+ 
++            for (LayerVB& vb : gd.blendGeom) {
++                FreeVB(vb);
++            }
++
++            FreeVB(gd.baseColors);
++
+             for (LitSlot& slot : gd.slot) {
+                 FreeSlotBuffers(slot);
+             }
+@@ -660,6 +688,235 @@
+             return slot;
+         }
+ 
++        // ------------------------------------------------------------------------------------------------------------
++        // Single pass blend: one draw per batch instead of one per layer. The pixel shader (MapObjShader23Ps.h) samples the
++        // four layer textures and mixes them with the per-vertex weights, which are normalised here over the layers the
++        // material has so the result is the same sum the sequential alpha blends produced.
++        // ------------------------------------------------------------------------------------------------------------
++        CGxShader* s_blendShader = nullptr;
++        const void* s_blendShaderDevice = nullptr;
++        bool s_singlePassEnabled = true;
++
++        // The blend pixel shader, or null when the single pass cannot be used (not a D3D9 device, no ps_2_0, fewer than 6 texture
++        // coordinate stages / 2 streams, shader creation failed, or switched off with [WMO] Shader23SinglePass=0).
++        CGxShader* BlendShader()
++        {
++            CGxDevice* dev = g_theGxDevicePtr;
++
++            if (!dev) {
++                return nullptr;
++            }
++
++            if (s_blendShaderDevice != dev) {
++                s_blendShaderDevice = dev;
++                s_blendShader = nullptr; // a shader of a previous device object is simply forgotten
++                s_singlePassEnabled = wxl::ini::GetBool("WMO", "Shader23SinglePass", true);
++                const CGxCaps& caps = dev->Caps();
++                const bool d3d = dev->m_api == GxApi_D3d9 || dev->m_api == GxApi_D3d9Ex;
++
++                if (s_singlePassEnabled && d3d && caps.m_shaderTargets[GxSh_Pixel] >= 3 && caps.m_numTmus >= 6 && caps.m_numStreams >= 2) {
++                    CGxShader* shader = new CGxShader();
++                    shader->m_target = GxSh_Pixel;
++                    shader->m_code.SetCount(sizeof(kBlendPs20));
++                    std::memcpy(shader->m_code.m_data, kBlendPs20, sizeof(kBlendPs20));
++                    dev->IShaderCreate(shader);
++
++                    if (shader->m_valid) {
++                        s_blendShader = shader;
++                        wxl::Log("[Shader23] single pass blend shader ready");
++                    } else {
++                        wxl::Log("[Shader23] single pass blend shader rejected by the device, using one pass per layer");
++                    }
++                }
++            }
++
++            return s_blendShader;
++        }
++
++        // Geometry of the single pass for one layer combination: positions, the group's UV sets 0..3 and the normalised weights.
++        CGxBuf* BlendGeometry(GroupData& gd, const CMapObjGroup* group, uint32_t mask)
++        {
++            LayerVB& vb = gd.blendGeom[mask & 15];
++            const uint32_t total = gd.first + gd.count;
++
++            if (!vb.buf) {
++                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(BlendVertex));
++                vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_blend");
++
++                if (!vb.pool) {
++                    return nullptr;
++                }
++
++                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(BlendVertex), total, 0);
++            }
++
++            gd.lastUsedMs = s_now;
++
++            if (!vb.buf->m_hasData || !vb.buf->m_valid) {
++                BlendVertex* v = reinterpret_cast<BlendVertex*>(g_theGxDevicePtr->BufLock(vb.buf));
++
++                if (!v) {
++                    return nullptr;
++                }
++
++                uint32_t firstLayer = 0;
++
++                while (firstLayer < S23_LAYERS - 1 && !(mask & (1u << firstLayer))) {
++                    firstLayer++;
++                }
++
++                for (uint32_t i = gd.first; i < total; i++) {
++                    v[i].pos = group->m_vertexList[i];
++
++                    for (uint32_t k = 0; k < S23_LAYERS; k++) {
++                        v[i].uv[k] = gd.uv[k][i];
++                    }
++
++                    uint32_t w[S23_LAYERS] = { 255, 0, 0, 0 };
++
++                    if (gd.weights) {
++                        for (uint32_t j = 0; j < S23_LAYERS; j++) {
++                            w[j] = gd.weights[(i - gd.first) * 4 + j];
++                        }
++                    }
++
++                    uint32_t sum = 0;
++
++                    for (uint32_t j = 0; j < S23_LAYERS; j++) {
++                        if (mask & (1u << j)) {
++                            sum += w[j];
++                        }
++                    }
++
++                    float nw[S23_LAYERS] = {};
++
++                    if (sum) {
++                        for (uint32_t j = 0; j < S23_LAYERS; j++) {
++                            if (mask & (1u << j)) {
++                                nw[j] = static_cast<float>(w[j]) / static_cast<float>(sum);
++                            }
++                        }
++                    } else {
++                        nw[firstLayer] = 1.0f; // no weight on a present layer: the first one shows alone, as in the sequential blend
++                    }
++
++                    v[i].w[0].x = nw[0];
++                    v[i].w[0].y = nw[1];
++                    v[i].w[1].x = nw[2];
++                    v[i].w[1].y = nw[3];
++                }
++
++                g_theGxDevicePtr->BufUnlock(vb.buf, 0);
++                vb.buf->m_hasData = 1;
++                vb.buf->m_valid = 1;
++            }
++
++            return vb.buf;
++        }
++
++        // Writes `colors[first, total)` (alpha forced to 1) into a freshly locked colour stream.
++        bool FillColorStream(CGxBuf* buf, const std::vector<CImVector>& colors, uint32_t first, uint32_t total)
++        {
++            CImVector* v = reinterpret_cast<CImVector*>(g_theGxDevicePtr->BufLock(buf));
++
++            if (!v) {
++                return false;
++            }
++
++            const bool swapRb = g_theGxDevicePtr->Caps().m_colorFormat == GxCF_rgba;
++
++            for (uint32_t i = first; i < total; i++) {
++                CImVector c = colors[i];
++                c.a = 0xFF;
++
++                if (swapRb) {
++                    std::swap(c.r, c.b);
++                }
++
++                v[i] = c;
++            }
++
++            g_theGxDevicePtr->BufUnlock(buf, 0);
++            buf->m_hasData = 1;
++            buf->m_valid = 1;
++            return true;
++        }
++
++        // Baked colours of a group (indoor groups, unlit materials): never change, shared by every layer combination.
++        CGxBuf* BaseColorBuffer(GroupData& gd, const CMapObjGroup* group)
++        {
++            LayerVB& vb = gd.baseColors;
++            const uint32_t total = gd.first + gd.count;
++
++            if (!vb.buf) {
++                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CImVector));
++                vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_col");
++
++                if (!vb.pool) {
++                    return nullptr;
++                }
++
++                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(CImVector), total, 0);
++            }
++
++            gd.lastUsedMs = s_now;
++
++            if ((!vb.buf->m_hasData || !vb.buf->m_valid) && !FillColorStream(vb.buf, LayerColors(gd, group, 1u, 0), gd.first, total)) {
++                return nullptr;
++            }
++
++            return vb.buf;
++        }
++
++        // Lit colours of an outdoor group for one placement orientation: refilled in place when the light changed (dynamic
++        // pool, like the stock group buffers), within the same per-frame budget as the other lit buffers.
++        CGxBuf* LitColorBuffer(GroupData& gd, LitSlot& slot)
++        {
++            LayerVB& vb = slot.colorVb;
++            const uint32_t total = gd.first + gd.count;
++
++            if (!vb.buf) {
++                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CImVector));
++                vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Dynamic, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_litcol");
++
++                if (!vb.pool) {
++                    return nullptr;
++                }
++
++                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(CImVector), total, 0);
++                vb.gen = 0;
++            }
++
++            gd.lastUsedMs = s_now;
++
++            const bool fresh = !vb.buf->m_hasData || !vb.buf->m_valid;
++
++            if (fresh || vb.gen != slot.gen) {
++                const int32_t frame = g_theGxDevicePtr->m_frameCount;
++
++                if (frame != s_budgetFrame) {
++                    s_budgetFrame = frame;
++                    s_budgetLeft = kRefillBudget;
++                }
++
++                const uint32_t cost = gd.count / 8 + 1; // 4 bytes per vertex against the 36 of the per layer buffers
++
++                if (fresh || s_budgetLeft >= cost) {
++                    if (!fresh) {
++                        s_budgetLeft -= cost;
++                    }
++
++                    if (!FillColorStream(vb.buf, slot.lit, gd.first, total)) {
++                        return nullptr;
++                    }
++
++                    vb.gen = slot.gen;
++                }
++            }
++
++            return vb.buf;
++        }
++
+         void AsyncFailedCallback(CAsyncObject* object)
+         {
+             void* buffer = object->m_buffer;
+@@ -945,7 +1202,60 @@
+             }
+         }
+ 
+-        for (uint32_t k = 0; k < S23_LAYERS; k++) {
++        // Single pass: one draw for the whole batch, the pixel shader blends the layers. Needs the shader, the batch's
++        // geometry stream and a colour stream; otherwise (or with the caps missing) the layer loop below draws it.
++        bool drawn = false;
++        CGxShader* blend = BlendShader();
++
++        if (blend && (!lit || slot)) {
++            CGxBuf* geom = BlendGeometry(gd, group, mask);
++            CGxBuf* col = geom ? (lit ? LitColorBuffer(gd, *slot) : BaseColorBuffer(gd, group)) : nullptr;
++
++            if (geom && col) {
++                // a layer the material does not have still needs a texture bound (its weight is 0): reuse a present one
++                CGxTex* anyTex = nullptr;
++
++                for (uint32_t k = 0; k < S23_LAYERS && !anyTex; k++) {
++                    anyTex = gxTex[k];
++                }
++
++                for (uint32_t k = 0; k < S23_LAYERS; k++) {
++                    CGxTex* tex = gxTex[k] ? gxTex[k] : anyTex;
++                    GxTexSetWrap(tex, GxTex_Wrap, GxTex_Wrap); // the layers tile
++                    g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_Texture0 + k), tex);
++                }
++
++                // the shader reads UV set k as texture coordinate k (and the weights as 4 and 5): plain pass through
++                for (uint32_t tmu = 1; tmu <= 5; tmu++) {
++                    g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TextureShader0 + tmu), 0);
++                    g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TexGen0 + tmu), 0);
++                    g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TextureCoord0 + tmu), static_cast<int32_t>(tmu));
++                }
++
++                g_theGxDevicePtr->RsSet(GxRs_PixelShader, static_cast<void*>(blend));
++                g_theGxDevicePtr->RsSet(GxRs_BlendingMode, static_cast<int32_t>(GxBlend_Opaque));
++
++                const uint32_t stride = static_cast<uint32_t>(sizeof(BlendVertex));
++                const CGxVertexAttrib geomAttribs[7] = {
++                    { GxVA_Position, 4, static_cast<uint32_t>(offsetof(BlendVertex, pos)), stride },
++                    { GxVA_TexCoord0, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv)), stride },
++                    { GxVA_TexCoord1, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + sizeof(C2Vector)), stride },
++                    { GxVA_TexCoord2, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + 2 * sizeof(C2Vector)), stride },
++                    { GxVA_TexCoord3, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + 3 * sizeof(C2Vector)), stride },
++                    { GxVA_TexCoord4, 3, static_cast<uint32_t>(offsetof(BlendVertex, w)), stride },
++                    { GxVA_TexCoord5, 3, static_cast<uint32_t>(offsetof(BlendVertex, w) + sizeof(C2Vector)), stride }
++                };
++                const CGxVertexAttrib colorAttrib = { GxVA_Color0, 0, 0, static_cast<uint32_t>(sizeof(CImVector)) };
++
++                g_theGxDevicePtr->PrimVertexFormat(geom, geomAttribs, 7);
++                g_theGxDevicePtr->PrimVertexFormat(col, &colorAttrib, 1);
++                g_theGxDevicePtr->PrimVertexMask((1u << GxVA_Position) | (1u << GxVA_Color0) | (0x3Fu << GxVA_TexCoord0));
++                g_theGxDevicePtr->Draw(&draw, 1);
++                drawn = true;
++            }
++        }
++
++        for (uint32_t k = 0; k < S23_LAYERS && !drawn; k++) {
+             if (!(mask & (1u << k))) {
+                 continue;
+             }
+diff --git a/WoW/Source/WorldClient/MapObjShader23Ps.h b/WoW/Source/WorldClient/MapObjShader23Ps.h
+--- a/WoW/Source/WorldClient/MapObjShader23Ps.h	1970-01-01 00:00:00.000000000 +0000
++++ b/WoW/Source/WorldClient/MapObjShader23Ps.h	2026-11-28 13:48:34.653372641 +0000
+@@ -0,0 +1,55 @@
++// WXL: shader 23 single pass layer blend, pixel shader (D3D9 ps_2_0 bytecode). See MapObjShader23.cpp.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Event.h)
++//
++// The assembled bytecode of the program below (84 tokens); the pixel shader is built straight from this array through the
++// device's CGxShader path, so no .bls file is involved. Its decoding was cross-checked with MojoShader's D3D bytecode parser.
++//
++//     ps_2_0
++//     dcl t0.xy        // UV set 0..3: layer textures 0..3
++//     dcl t1.xy
++//     dcl t2.xy
++//     dcl t3.xy
++//     dcl t4.xy        // (w0, w1): normalised layer weights, carried as UV sets 4 and 5
++//     dcl t5.xy        // (w2, w3)
++//     dcl v0           // lit vertex colour, alpha 1
++//     dcl_2d s0..s3    // layer textures
++//     texld r0, t0, s0
++//     texld r1, t1, s1
++//     texld r2, t2, s2
++//     texld r3, t3, s3
++//     mul r0, r0, t4.x
++//     mad r0, r1, t4.y, r0
++//     mad r0, r2, t5.x, r0
++//     mad r0, r3, t5.y, r0
++//     mul r0.xyz, r0, v0
++//     add r0.xyz, r0, r0     // x2: the baked colours are centred on 0x7F (same as the stock Mod2x stage)
++//     mov r0.w, v0.w
++//     mov oC0, r0
++//
++// ps_2_0 on purpose: the device then still applies the fixed-function (vertex) fog after the shader, which ps_3_0 would not.
++#ifndef WXL_MAPOBJSHADER23PS_H
++#define WXL_MAPOBJSHADER23PS_H
++
++#include <cstdint>
++
++namespace wxl::shader23
++{
++    static const uint32_t kBlendPs20[] = {
++    0xFFFF0200, 0x0200001F, 0x80000000, 0xB0030000, 0x0200001F, 0x80000000,
++    0xB0030001, 0x0200001F, 0x80000000, 0xB0030002, 0x0200001F, 0x80000000,
++    0xB0030003, 0x0200001F, 0x80000000, 0xB0030004, 0x0200001F, 0x80000000,
++    0xB0030005, 0x0200001F, 0x80000000, 0x900F0000, 0x0200001F, 0x90000000,
++    0xA00F0800, 0x0200001F, 0x90000000, 0xA00F0801, 0x0200001F, 0x90000000,
++    0xA00F0802, 0x0200001F, 0x90000000, 0xA00F0803, 0x03000042, 0x800F0000,
++    0xB0E40000, 0xA0E40800, 0x03000042, 0x800F0001, 0xB0E40001, 0xA0E40801,
++    0x03000042, 0x800F0002, 0xB0E40002, 0xA0E40802, 0x03000042, 0x800F0003,
++    0xB0E40003, 0xA0E40803, 0x03000005, 0x800F0000, 0x80E40000, 0xB0000004,
++    0x04000004, 0x800F0000, 0x80E40001, 0xB0550004, 0x80E40000, 0x04000004,
++    0x800F0000, 0x80E40002, 0xB0000005, 0x80E40000, 0x04000004, 0x800F0000,
++    0x80E40003, 0xB0550005, 0x80E40000, 0x03000005, 0x80070000, 0x80E40000,
++    0x90E40000, 0x03000002, 0x80070000, 0x80E40000, 0x80E40000, 0x02000001,
++    0x80080000, 0x90FF0000, 0x02000001, 0x800F0800, 0x80E40000, 0x0000FFFF,
++    };
++}
++
++#endif

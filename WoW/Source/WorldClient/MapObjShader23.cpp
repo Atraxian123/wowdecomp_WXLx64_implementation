@@ -4,6 +4,7 @@
 #include "WoW/Source/WorldClient/MapObjShader23.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,10 +14,16 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _MSC_VER
+#include <windows.h>
+#endif
+
 #include "Engine/Source/Base/Handle.h"
 #include "Engine/Source/Services/AsyncFile.h"
 #include "Engine/Source/Gx/CGxBuf.h"
 #include "Engine/Source/Gx/CGxPool.h"
+#include "Engine/Source/Gx/CGxDevice/CGxShader.h"
+#include "Engine/Source/Gx/CGxDevice/Types.h"
 #include "Engine/Source/Os/TimeManager.h"
 #include "Engine/Source/Storm/H/storm.h"
 #include "Engine/Source/BlizzardCore/SFile2-Core.h"
@@ -31,6 +38,7 @@
 #include "Engine/Source/Tempest/C2Vector.h"
 #include "Engine/Source/Tempest/C3Vector.h"
 #include "Engine/Source/Tempest/CImVector.h"
+#include "Engine/Source/WXL/Crash.h"
 #include "Engine/Source/WXL/Ini.h"
 #include "Engine/Source/WXL/Log.h"
 #include "WoW/Source/WorldClient/DayNight.h"
@@ -39,6 +47,7 @@
 #include "WoW/Source/WorldClient/MapLight.h"
 #include "WoW/Source/WorldClient/MapObj.h"
 #include "WoW/Source/WorldClient/MapObjGroup.h"
+#include "WoW/Source/WorldClient/MapObjShader23Ps.h"
 #include "WoW/Source/WorldClient/Shader23Format.h"
 
 namespace wxl::shader23
@@ -52,6 +61,44 @@ namespace wxl::shader23
     {
         CGxPool* pool = nullptr;
         CGxBuf* buf = nullptr;
+        uint32_t gen = 0; // lit buffers: the LitSlot::gen its contents were built from
+    };
+
+    // [WMO] NumWMOSpecialS23 in WXLSetup.ini: how many placement orientations of one group get the persistent outdoor
+    // lighting (the sun/ambient path of shader 23). Further orientations seen in the same frame fall back to the usual
+    // lit-and-stream treatment. Default 2 (the former fixed value), clamped to 1..256. Read when a group's data is built.
+    inline uint32_t NumLitSlots()
+    {
+        const int n = wxl::ini::GetInt("WMO", "NumWMOSpecialS23", 2);
+        return static_cast<uint32_t>(n < 1 ? 1 : (n > 256 ? 256 : n));
+    }
+
+    // Vertex of the single pass blend: position, the four layer UV sets, and the normalised layer weights carried as two more
+    // UV sets (the fixed-function vertex stage passes every UV set to the pixel shader untouched). The vertex colour comes
+    // from a second, much smaller stream (4 bytes per vertex) because that is the only part the sun changes.
+    struct BlendVertex
+    {
+        C3Vector pos;
+        C2Vector uv[S23_LAYERS];
+        C2Vector w[2];      // (w0, w1), (w2, w3)
+    };
+
+    static_assert(sizeof(BlendVertex) == 60, "BlendVertex must be tightly packed");
+    static_assert(sizeof(CImVector) == 4, "CImVector must be 4 bytes");
+
+    // Outdoor lighting of one group for one placement orientation (copies of a WMO placed with different rotations see the
+    // sun from different directions in the group's space, so they cannot share lit colours).
+    struct LitSlot
+    {
+        int32_t rotKey[9] = {};        // quantised world rotation this slot belongs to
+        int32_t lightKey[9] = {};      // quantised world sun direction + ambient/diffuse bytes `lit` was built for
+        bool used = false;
+        bool lightValid = false;
+        int32_t lastFrame = -1;        // last frame a batch selected this slot
+        uint32_t gen = 1;              // bumped whenever `lit` is recomputed
+        std::vector<CImVector> lit;    // lit rgb for the stored range, indexed by absolute vertex number
+        LayerVB vb[16][S23_LAYERS];    // persistent buffers: lit rgb + layer alpha, current while vb.gen == gen
+        LayerVB colorVb;               // single pass: the lit colours alone (dynamic pool), current while colorVb.gen == gen
     };
 
     // Everything computed for one group record, built the first time a batch of that group is drawn.
@@ -63,13 +110,13 @@ namespace wxl::shader23
         const uint8_t* weights = nullptr; // count * 4 bytes inside the file image, or null
         std::vector<CImVector> colors[16][S23_LAYERS]; // [layer mask][layer], built when first needed
         LayerVB vb[16][S23_LAYERS];       // [layer mask][layer], built when first drawn with constant colours
+        LayerVB blendGeom[16];            // [layer mask]: single pass geometry (BlendVertex), static
+        LayerVB baseColors;               // single pass: baked colours (alpha 1) for indoor groups / unlit materials, static
         uint32_t lastUsedMs = 0;          // last time one of the vb buffers was drawn (see Find: unused ones are freed)
 
-        // Outdoor lighting of the whole stored range, rebuilt only when the sun / ambient / diffuse (or the group's
-        // orientation) changed: litKey holds the quantised light direction in the group's space and the 6 colour bytes.
-        std::vector<CImVector> lit;
-        int32_t litKey[9] = {};
-        bool litValid = false;
+        std::vector<LitSlot> slot;        // outdoor lighting per placement orientation, NumWMOSpecialS23 of them
+
+        GroupData() : slot(NumLitSlots()) {}
     };
 
     // One root WMO's sidecar. The file is read by the async file queue; the root is only used once `ready`.
@@ -295,10 +342,111 @@ namespace wxl::shader23
 
     namespace
     {
-        constexpr uint32_t kVbIdleMs = 20000;    // a layer buffer not drawn for this long is freed (rebuilt on demand)
-        constexpr uint32_t kVbSweepMs = 2000;
+        // ---- diagnostics ---------------------------------------------------------------------------------------------
+        // The breadcrumb ring is always kept (a few stores per call). The crash logger writes it to WXL.log when an access
+        // violation happens, so the last steps before a crash are on record. [WMO] Shader23Debug=1 additionally logs buffer
+        // creation and the first draws. [WMO] Shader23SinglePassGuard=1 (default) turns an exception inside the single pass
+        // into a logged event and a fallback to the per layer draw instead of a crash.
+        struct Crumb
+        {
+            const char* stage;
+            uint32_t a, b, c;
+            const void* p;
+        };
+
+        constexpr uint32_t kCrumbCount = 64; // power of two
+        Crumb s_crumbs[kCrumbCount] = {};
+        uint32_t s_crumbNext = 0;
+        int s_debug = -1;
+        bool s_faulted = false; // the single pass raised an exception: it stays off for the rest of the session
+
+        bool DebugOn()
+        {
+            if (s_debug < 0) {
+                s_debug = wxl::ini::GetInt("WMO", "Shader23Debug", 0);
+            }
+
+            return s_debug > 0;
+        }
+
+        void Mark(const char* stage, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, const void* p = nullptr)
+        {
+            Crumb& cr = s_crumbs[s_crumbNext++ & (kCrumbCount - 1)];
+            cr.stage = stage;
+            cr.a = a;
+            cr.b = b;
+            cr.c = c;
+            cr.p = p;
+        }
+
+        // Called by the crash logger (see wxl::SetCrashContextCallback): plain reads and log lines only.
+        void DumpCrumbs()
+        {
+            wxl::LogCat("CRASH", "  [Shader23] last steps before the fault, oldest first (a/b/c are stage specific, see MapObjShader23.cpp):");
+
+            for (uint32_t i = 0; i < kCrumbCount; i++) {
+                const Crumb& cr = s_crumbs[(s_crumbNext + i) & (kCrumbCount - 1)];
+
+                if (cr.stage) {
+                    wxl::LogCat("CRASH", "    %s a=%u b=%u c=%u p=%p", cr.stage, cr.a, cr.b, cr.c, cr.p);
+                }
+            }
+        }
+
+        // [WMO] Shader23IdleMs (default 20000): a group's GPU buffers not drawn for this long are freed (rebuilt on demand).
+        //       0 never frees idle buffers (they stay until the root WMO is unloaded). Clamped to 0 or 1000..3600000.
+        // [WMO] Shader23SweepMs (default 2000): how often the idle check runs. Clamped to 100..600000.
+        // Both are re-read when WXLSetup.ini changes (wxl::ini::Generation), so the console can change them live.
+        uint32_t s_vbIdleMs = 20000;
+        uint32_t s_vbSweepMs = 2000;
+        uint32_t s_vbIniSeen = ~0u;
+
+        void RefreshSweepSettings()
+        {
+            const uint32_t gen = wxl::ini::Generation();
+
+            if (gen == s_vbIniSeen) {
+                return;
+            }
+
+            s_vbIniSeen = gen;
+            const int idle = wxl::ini::GetInt("WMO", "Shader23IdleMs", 20000);
+            const int sweep = wxl::ini::GetInt("WMO", "Shader23SweepMs", 2000);
+            s_vbIdleMs = idle <= 0 ? 0u : static_cast<uint32_t>(idle < 1000 ? 1000 : (idle > 3600000 ? 3600000 : idle));
+            s_vbSweepMs = static_cast<uint32_t>(sweep < 100 ? 100 : (sweep > 600000 ? 600000 : sweep));
+        }
         uint32_t s_now = 0;
         uint32_t s_lastSweep = 0;
+
+        void FreeVB(LayerVB& vb)
+        {
+            if (vb.buf || vb.pool) {
+                Mark("FreeVB", 0, 0, 0, vb.buf);
+            }
+
+            if (vb.buf) {
+                g_theGxDevicePtr->BufDestroy(vb.buf);
+            }
+
+            if (vb.pool) {
+                g_theGxDevicePtr->PoolDestroy(vb.pool);
+            }
+
+            vb.buf = nullptr;
+            vb.pool = nullptr;
+            vb.gen = 0;
+        }
+
+        void FreeSlotBuffers(LitSlot& slot)
+        {
+            for (auto& perMask : slot.vb) {
+                for (LayerVB& vb : perMask) {
+                    FreeVB(vb);
+                }
+            }
+
+            FreeVB(slot.colorVb);
+        }
 
         void FreeLayerBuffers(GroupData& gd, uint32_t olderThanMs, uint32_t now)
         {
@@ -308,17 +456,18 @@ namespace wxl::shader23
 
             for (auto& perMask : gd.vb) {
                 for (LayerVB& vb : perMask) {
-                    if (vb.buf) {
-                        g_theGxDevicePtr->BufDestroy(vb.buf);
-                    }
-
-                    if (vb.pool) {
-                        g_theGxDevicePtr->PoolDestroy(vb.pool);
-                    }
-
-                    vb.buf = nullptr;
-                    vb.pool = nullptr;
+                    FreeVB(vb);
                 }
+            }
+
+            for (LayerVB& vb : gd.blendGeom) {
+                FreeVB(vb);
+            }
+
+            FreeVB(gd.baseColors);
+
+            for (LitSlot& slot : gd.slot) {
+                FreeSlotBuffers(slot);
             }
         }
 
@@ -374,6 +523,83 @@ namespace wxl::shader23
 
             return vb.buf;
         }
+
+        // At most this many vertices of lit buffers are refilled per frame when the sun moved; the rest keep their previous
+        // (one colour level off) contents for a few frames. A buffer without any data is always filled.
+        constexpr uint32_t kRefillBudget = 120000;
+        int32_t s_budgetFrame = -1;
+        uint32_t s_budgetLeft = 0;
+
+        // Like LayerBuffer, for outdoor draws: the layer's vertices with the slot's lit colours. Dynamic pool, refilled in
+        // place when the light changed (the stock group buffers are locked the same way; a one-level colour difference
+        // on a frame in flight is not visible).
+        CGxBuf* LayerBufferLit(GroupData& gd, LitSlot& slot, const CMapObjGroup* group, uint32_t mask, uint32_t k)
+        {
+            LayerVB& vb = slot.vb[mask & 15][k];
+            const uint32_t total = gd.first + gd.count;
+
+            if (!vb.buf) {
+                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CGxVertexPNCT));
+                vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Dynamic, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_lit");
+
+                if (!vb.pool) {
+                    return nullptr;
+                }
+
+                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(CGxVertexPNCT), total, 0);
+                vb.gen = 0;
+            }
+
+            gd.lastUsedMs = s_now;
+
+            const bool fresh = !vb.buf->m_hasData || !vb.buf->m_valid;
+
+            if (fresh || vb.gen != slot.gen) {
+                const int32_t frame = g_theGxDevicePtr->m_frameCount;
+
+                if (frame != s_budgetFrame) {
+                    s_budgetFrame = frame;
+                    s_budgetLeft = kRefillBudget;
+                }
+
+                if (fresh || s_budgetLeft >= gd.count) {
+                    if (!fresh) {
+                        s_budgetLeft -= gd.count;
+                    }
+
+                    const std::vector<CImVector>& colors = LayerColors(gd, group, mask, k); // alpha = layer weight
+                    CGxVertexPNCT* v = reinterpret_cast<CGxVertexPNCT*>(g_theGxDevicePtr->BufLock(vb.buf));
+
+                    if (!v) {
+                        return nullptr;
+                    }
+
+                    const bool swapRb = g_theGxDevicePtr->Caps().m_colorFormat == GxCF_rgba;
+                    const C3Vector up(0.0f, 0.0f, 1.0f);
+
+                    for (uint32_t i = gd.first; i < total; i++) {
+                        v[i].m_position = group->m_vertexList[i];
+                        v[i].m_normal = group->m_normalList ? group->m_normalList[i] : up;
+                        CImVector c = slot.lit[i];
+                        c.a = colors[i].a;
+
+                        if (swapRb) {
+                            std::swap(c.r, c.b);
+                        }
+
+                        v[i].m_color = c;
+                        v[i].m_texture = gd.uv[k][i];
+                    }
+
+                    g_theGxDevicePtr->BufUnlock(vb.buf, 0);
+                    vb.buf->m_hasData = 1;
+                    vb.buf->m_valid = 1;
+                    vb.gen = slot.gen;
+                }
+            }
+
+            return vb.buf;
+        }
     }
 
     namespace
@@ -388,77 +614,582 @@ namespace wxl::shader23
         // The sun direction is a world-space direction; the vertex normals are in the group's space, so it is brought
         // into that space with the current world matrix (a rotation, possibly with a uniform scale).
         //
-        // The result only depends on the sun direction in the group's space and on the ambient/diffuse bytes, so the whole
-        // stored range is lit once and reused until one of those changes (the direction is compared at 1/1024 steps, well
-        // under one colour level). Before, every batch re-lit its vertices every frame.
-        void LightGroup(const CMapObjGroup* group, GroupData& gd, const std::vector<CImVector>& baked)
+        // The result depends on the sun direction in the group's space and on the ambient/diffuse bytes. It is computed once
+        // per placement orientation (LitSlot) for the whole stored range, and again only when the sun / ambient / diffuse
+        // changed (the world direction is compared at 1/256 steps: at most half a colour level).
+        struct LightState
+        {
+            float lx, ly, lz, len;    // toSun in the group's space (unit length when len > 0)
+            float amb[3];
+            float dif[3];
+            int32_t rotKey[9];
+            int32_t lightKey[9];
+        };
+
+        void ComputeLightState(LightState& ls)
         {
             DayNight::DNInfo* info = DayNight::GetInfo();
             const float k = 0.0039215689f;
-            const float m = 127.0f * k;
             const C3Vector& sun = CMap::s_mapLight->m_light.m_dir; // the direction the sunlight travels
             const CGxMatrixStack& stack = g_theGxDevicePtr->m_xforms[GxXform_World];
             const C44Matrix& w = stack.m_mtx[stack.m_level];
             const bool identity = (stack.m_flags[stack.m_level] & CGxMatrixStack::F_Identity) != 0;
 
+            const float wx = -sun.x, wy = -sun.y, wz = -sun.z;
+            float lx = wx, ly = wy, lz = wz;
+
             // toSun in the group's space: (row-vector matrices) n_world = n * M3, so n_world . L = n . (M3 * L)
-            float lx = -sun.x, ly = -sun.y, lz = -sun.z;
-
             if (!identity) {
-                const float ox = w.a0 * lx + w.a1 * ly + w.a2 * lz;
-                const float oy = w.b0 * lx + w.b1 * ly + w.b2 * lz;
-                const float oz = w.c0 * lx + w.c1 * ly + w.c2 * lz;
-                lx = ox;
-                ly = oy;
-                lz = oz;
+                lx = w.a0 * wx + w.a1 * wy + w.a2 * wz;
+                ly = w.b0 * wx + w.b1 * wy + w.b2 * wz;
+                lz = w.c0 * wx + w.c1 * wy + w.c2 * wz;
             }
 
-            const float len = std::sqrt(lx * lx + ly * ly + lz * lz);
+            ls.len = std::sqrt(lx * lx + ly * ly + lz * lz);
 
-            if (len > 0.0f) {
-                lx /= len;
-                ly /= len;
-                lz /= len;
+            if (ls.len > 0.0f) {
+                lx /= ls.len;
+                ly /= ls.len;
+                lz /= ls.len;
             }
 
-            const int32_t key[9] = {
-                static_cast<int32_t>(std::lround(lx * 1024.0f)), static_cast<int32_t>(std::lround(ly * 1024.0f)), static_cast<int32_t>(std::lround(lz * 1024.0f)),
-                info->m_light1.m_ambient.r, info->m_light1.m_ambient.g, info->m_light1.m_ambient.b,
-                info->m_light1.m_diffuse.r, info->m_light1.m_diffuse.g, info->m_light1.m_diffuse.b
-            };
+            ls.lx = lx;
+            ls.ly = ly;
+            ls.lz = lz;
 
-            const size_t total = static_cast<size_t>(gd.first) + gd.count;
+            ls.amb[0] = info->m_light1.m_ambient.r * k;
+            ls.amb[1] = info->m_light1.m_ambient.g * k;
+            ls.amb[2] = info->m_light1.m_ambient.b * k;
+            ls.dif[0] = info->m_light1.m_diffuse.r * k;
+            ls.dif[1] = info->m_light1.m_diffuse.g * k;
+            ls.dif[2] = info->m_light1.m_diffuse.b * k;
 
-            if (gd.litValid && gd.lit.size() >= total && std::memcmp(key, gd.litKey, sizeof(key)) == 0) {
-                return;
-            }
+            // orientation identity: the world 3x3 divided by its (uniform) scale
+            if (identity) {
+                const int32_t id[9] = { 256, 0, 0, 0, 256, 0, 0, 0, 256 };
+                std::memcpy(ls.rotKey, id, sizeof(id));
+            } else {
+                float scale = std::sqrt(w.a0 * w.a0 + w.a1 * w.a1 + w.a2 * w.a2);
 
-            std::memcpy(gd.litKey, key, sizeof(key));
-            gd.litValid = true;
-
-            if (gd.lit.size() < total) {
-                gd.lit.resize(total);
-            }
-
-            const float amb[3] = { info->m_light1.m_ambient.r * k, info->m_light1.m_ambient.g * k, info->m_light1.m_ambient.b * k };
-            const float dif[3] = { info->m_light1.m_diffuse.r * k, info->m_light1.m_diffuse.g * k, info->m_light1.m_diffuse.b * k };
-
-            for (uint32_t v = gd.first; v < total; v++) {
-                const C3Vector& n = group->m_normalList[v];
-                const float ndl = len > 0.0f ? std::max(0.0f, n.x * lx + n.y * ly + n.z * lz) : 0.0f;
-                const CImVector& c = baked[v];
-                const float in[3] = { c.r * k, c.g * k, c.b * k };
-                float out[3];
-
-                for (int i = 0; i < 3; i++) {
-                    out[i] = std::min(1.0f, in[i] + m * (amb[i] + dif[i] * ndl));
+                if (scale <= 0.0f) {
+                    scale = 1.0f;
                 }
 
-                gd.lit[v].r = static_cast<uint8_t>(out[0] * 255.0f + 0.5f);
-                gd.lit[v].g = static_cast<uint8_t>(out[1] * 255.0f + 0.5f);
-                gd.lit[v].b = static_cast<uint8_t>(out[2] * 255.0f + 0.5f);
-                gd.lit[v].a = 0xFF; // the layer alpha is written per pass
+                const float inv = 256.0f / scale;
+                const float rot[9] = { w.a0, w.a1, w.a2, w.b0, w.b1, w.b2, w.c0, w.c1, w.c2 };
+
+                for (int i = 0; i < 9; i++) {
+                    ls.rotKey[i] = static_cast<int32_t>(std::lround(rot[i] * inv));
+                }
             }
+
+            ls.lightKey[0] = static_cast<int32_t>(std::lround(wx * 256.0f));
+            ls.lightKey[1] = static_cast<int32_t>(std::lround(wy * 256.0f));
+            ls.lightKey[2] = static_cast<int32_t>(std::lround(wz * 256.0f));
+            ls.lightKey[3] = info->m_light1.m_ambient.r;
+            ls.lightKey[4] = info->m_light1.m_ambient.g;
+            ls.lightKey[5] = info->m_light1.m_ambient.b;
+            ls.lightKey[6] = info->m_light1.m_diffuse.r;
+            ls.lightKey[7] = info->m_light1.m_diffuse.g;
+            ls.lightKey[8] = info->m_light1.m_diffuse.b;
+        }
+
+        // Lights vertices [from, to) into `out` (indexed by absolute vertex number).
+        void LightRange(const CMapObjGroup* group, const std::vector<CImVector>& baked, const LightState& ls, uint32_t from, uint32_t to, CImVector* out)
+        {
+            const float k = 0.0039215689f;
+            const float m = 127.0f * k;
+
+            for (uint32_t v = from; v < to; v++) {
+                const C3Vector& n = group->m_normalList[v];
+                const float ndl = ls.len > 0.0f ? std::max(0.0f, n.x * ls.lx + n.y * ls.ly + n.z * ls.lz) : 0.0f;
+                const CImVector& c = baked[v];
+                const float in[3] = { c.r * k, c.g * k, c.b * k };
+                float o[3];
+
+                for (int i = 0; i < 3; i++) {
+                    o[i] = std::min(1.0f, in[i] + m * (ls.amb[i] + ls.dif[i] * ndl));
+                }
+
+                out[v].r = static_cast<uint8_t>(o[0] * 255.0f + 0.5f);
+                out[v].g = static_cast<uint8_t>(o[1] * 255.0f + 0.5f);
+                out[v].b = static_cast<uint8_t>(o[2] * 255.0f + 0.5f);
+                out[v].a = 0xFF; // the layer alpha is written per pass
+            }
+        }
+
+        std::vector<CImVector> s_lit; // scratch for the streaming fallback
+
+        // The slot for this placement orientation, with up to date lit colours; null when more than NumWMOSpecialS23 orientations
+        // of this group are drawn in the same frame (the caller then lights and streams just its batch).
+        LitSlot* AcquireLitSlot(const CMapObjGroup* group, GroupData& gd, const std::vector<CImVector>& baked, const LightState& ls)
+        {
+            const int32_t frame = g_theGxDevicePtr->m_frameCount;
+            LitSlot* slot = nullptr;
+
+            for (LitSlot& s : gd.slot) {
+                if (s.used && std::memcmp(s.rotKey, ls.rotKey, sizeof(s.rotKey)) == 0) {
+                    slot = &s;
+                    break;
+                }
+            }
+
+            if (!slot) {
+                LitSlot* victim = nullptr;
+
+                for (LitSlot& s : gd.slot) {
+                    if (!s.used) {
+                        victim = &s;
+                        break;
+                    }
+
+                    if (s.lastFrame != frame && (!victim || s.lastFrame < victim->lastFrame)) {
+                        victim = &s;
+                    }
+                }
+
+                if (!victim) {
+                    return nullptr;
+                }
+
+                FreeSlotBuffers(*victim);
+                victim->used = true;
+                victim->lightValid = false;
+                std::memcpy(victim->rotKey, ls.rotKey, sizeof(victim->rotKey));
+                slot = victim;
+            }
+
+            slot->lastFrame = frame;
+            const size_t total = static_cast<size_t>(gd.first) + gd.count;
+
+            if (!slot->lightValid || slot->lit.size() < total || std::memcmp(slot->lightKey, ls.lightKey, sizeof(slot->lightKey)) != 0) {
+                std::memcpy(slot->lightKey, ls.lightKey, sizeof(slot->lightKey));
+                slot->lightValid = true;
+
+                if (slot->lit.size() < total) {
+                    slot->lit.resize(total);
+                }
+
+                LightRange(group, baked, ls, gd.first, static_cast<uint32_t>(total), slot->lit.data());
+                slot->gen++;
+            }
+
+            return slot;
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        // Single pass blend: one draw per batch instead of one per layer. The pixel shader (MapObjShader23Ps.h) samples the
+        // four layer textures and mixes them with the per-vertex weights, which are normalised here over the layers the
+        // material has so the result is the same sum the sequential alpha blends produced.
+        // ------------------------------------------------------------------------------------------------------------
+        CGxShader* s_blendShader = nullptr;
+        const void* s_blendShaderDevice = nullptr;
+        bool s_singlePassEnabled = true;
+
+        // The blend pixel shader, or null when the single pass cannot be used (not a D3D9 device, no ps_2_0, fewer than 6 texture
+        // coordinate stages / 2 streams, shader creation failed, or switched off with [WMO] Shader23SinglePass=0).
+        CGxShader* BlendShader()
+        {
+            CGxDevice* dev = g_theGxDevicePtr;
+
+            if (!dev || s_faulted) {
+                return nullptr;
+            }
+
+            if (s_blendShaderDevice != dev) {
+                s_blendShaderDevice = dev;
+                wxl::SetCrashContextCallback(&DumpCrumbs);
+                s_blendShader = nullptr; // a shader of a previous device object is simply forgotten
+                s_singlePassEnabled = wxl::ini::GetBool("WMO", "Shader23SinglePass", true);
+                const CGxCaps& caps = dev->Caps();
+                const bool d3d = dev->m_api == GxApi_D3d9 || dev->m_api == GxApi_D3d9Ex;
+                wxl::Log("[Shader23] single pass: enabled=%d api=%d pixelTarget=%d tmus=%d streams=%d", s_singlePassEnabled ? 1 : 0, static_cast<int>(dev->m_api),
+                         static_cast<int>(caps.m_shaderTargets[GxSh_Pixel]), static_cast<int>(caps.m_numTmus), static_cast<int>(caps.m_numStreams));
+
+                if (s_singlePassEnabled && d3d && caps.m_shaderTargets[GxSh_Pixel] >= 3 && caps.m_numTmus >= 6 && caps.m_numStreams >= 2) {
+                    CGxShader* shader = new CGxShader();
+                    shader->m_target = GxSh_Pixel;
+                    shader->m_code.SetCount(sizeof(kBlendPs20));
+                    std::memcpy(shader->m_code.m_data, kBlendPs20, sizeof(kBlendPs20));
+                    dev->IShaderCreate(shader);
+
+                    if (shader->m_valid) {
+                        s_blendShader = shader;
+                        wxl::Log("[Shader23] single pass blend shader ready");
+                    } else {
+                        wxl::Log("[Shader23] single pass blend shader rejected by the device, using one pass per layer");
+                    }
+                }
+            }
+
+            return s_blendShader;
+        }
+
+        // Geometry of the single pass for one layer combination: positions, the group's UV sets 0..3 and the normalised weights.
+        CGxBuf* BlendGeometry(GroupData& gd, const CMapObjGroup* group, uint32_t mask)
+        {
+            LayerVB& vb = gd.blendGeom[mask & 15];
+            const uint32_t total = gd.first + gd.count;
+            Mark("BlendGeometry", mask, gd.first, gd.count, &vb);
+
+            if (!group->m_vertexList || group->m_vertexListCount < static_cast<int32_t>(total)) {
+                if (wxl::LogThrottle("s23.geom.verts")) {
+                    wxl::Log("[Shader23] BlendGeometry: group vertex list missing or short (%d < %u)", group->m_vertexList ? group->m_vertexListCount : -1, total);
+                }
+
+                return nullptr;
+            }
+
+            for (uint32_t k = 0; k < S23_LAYERS; k++) {
+                if (gd.uv[k].size() < total) {
+                    if (wxl::LogThrottle("s23.geom.uv")) {
+                        wxl::Log("[Shader23] BlendGeometry: UV set %u has %zu entries, %u needed", k, gd.uv[k].size(), total);
+                    }
+
+                    return nullptr;
+                }
+            }
+
+            if (!vb.buf) {
+                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(BlendVertex));
+                vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_blend");
+
+                if (!vb.pool) {
+                    return nullptr;
+                }
+
+                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(BlendVertex), total, 0);
+
+                if (!vb.buf) {
+                    wxl::Log("[Shader23] BlendGeometry: BufCreate failed (%u vertices)", total);
+                    FreeVB(vb); // releases the pool
+                    return nullptr;
+                }
+
+                if (DebugOn()) {
+                    wxl::Log("[Shader23] blend geometry buffer: group first=%u count=%u mask=%u -> %u bytes", gd.first, gd.count, mask, total * static_cast<uint32_t>(sizeof(BlendVertex)));
+                }
+            }
+
+            gd.lastUsedMs = s_now;
+
+            if (!vb.buf->m_hasData || !vb.buf->m_valid) {
+                BlendVertex* v = reinterpret_cast<BlendVertex*>(g_theGxDevicePtr->BufLock(vb.buf));
+                Mark("BlendGeometry:locked", mask, total, 0, v);
+
+                if (!v) {
+                    if (wxl::LogThrottle("s23.geom.lock")) {
+                        wxl::Log("[Shader23] BlendGeometry: BufLock returned null (%u vertices)", total);
+                    }
+
+                    return nullptr;
+                }
+
+                uint32_t firstLayer = 0;
+
+                while (firstLayer < S23_LAYERS - 1 && !(mask & (1u << firstLayer))) {
+                    firstLayer++;
+                }
+
+                for (uint32_t i = gd.first; i < total; i++) {
+                    v[i].pos = group->m_vertexList[i];
+
+                    for (uint32_t k = 0; k < S23_LAYERS; k++) {
+                        v[i].uv[k] = gd.uv[k][i];
+                    }
+
+                    uint32_t w[S23_LAYERS] = { 255, 0, 0, 0 };
+
+                    if (gd.weights) {
+                        for (uint32_t j = 0; j < S23_LAYERS; j++) {
+                            w[j] = gd.weights[(i - gd.first) * 4 + j];
+                        }
+                    }
+
+                    uint32_t sum = 0;
+
+                    for (uint32_t j = 0; j < S23_LAYERS; j++) {
+                        if (mask & (1u << j)) {
+                            sum += w[j];
+                        }
+                    }
+
+                    float nw[S23_LAYERS] = {};
+
+                    if (sum) {
+                        for (uint32_t j = 0; j < S23_LAYERS; j++) {
+                            if (mask & (1u << j)) {
+                                nw[j] = static_cast<float>(w[j]) / static_cast<float>(sum);
+                            }
+                        }
+                    } else {
+                        nw[firstLayer] = 1.0f; // no weight on a present layer: the first one shows alone, as in the sequential blend
+                    }
+
+                    v[i].w[0].x = nw[0];
+                    v[i].w[0].y = nw[1];
+                    v[i].w[1].x = nw[2];
+                    v[i].w[1].y = nw[3];
+                }
+
+                g_theGxDevicePtr->BufUnlock(vb.buf, 0);
+                vb.buf->m_hasData = 1;
+                vb.buf->m_valid = 1;
+            }
+
+            return vb.buf;
+        }
+
+        // Writes `colors[first, total)` (alpha forced to 1) into a freshly locked colour stream.
+        bool FillColorStream(CGxBuf* buf, const std::vector<CImVector>& colors, uint32_t first, uint32_t total)
+        {
+            if (!buf || colors.size() < total) {
+                if (wxl::LogThrottle("s23.col.size")) {
+                    wxl::Log("[Shader23] FillColorStream: colour array has %zu entries, %u needed", colors.size(), total);
+                }
+
+                return false;
+            }
+
+            CImVector* v = reinterpret_cast<CImVector*>(g_theGxDevicePtr->BufLock(buf));
+            Mark("FillColorStream", first, total, 0, v);
+
+            if (!v) {
+                return false;
+            }
+
+            const bool swapRb = g_theGxDevicePtr->Caps().m_colorFormat == GxCF_rgba;
+
+            for (uint32_t i = first; i < total; i++) {
+                CImVector c = colors[i];
+                c.a = 0xFF;
+
+                if (swapRb) {
+                    std::swap(c.r, c.b);
+                }
+
+                v[i] = c;
+            }
+
+            g_theGxDevicePtr->BufUnlock(buf, 0);
+            buf->m_hasData = 1;
+            buf->m_valid = 1;
+            return true;
+        }
+
+        // Baked colours of a group (indoor groups, unlit materials): never change, shared by every layer combination.
+        CGxBuf* BaseColorBuffer(GroupData& gd, const CMapObjGroup* group)
+        {
+            LayerVB& vb = gd.baseColors;
+            const uint32_t total = gd.first + gd.count;
+
+            if (!vb.buf) {
+                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CImVector));
+                vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_col");
+
+                if (!vb.pool) {
+                    return nullptr;
+                }
+
+                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(CImVector), total, 0);
+
+                if (!vb.buf) {
+                    wxl::Log("[Shader23] BaseColorBuffer: BufCreate failed (%u vertices)", total);
+                    FreeVB(vb);
+                    return nullptr;
+                }
+            }
+
+            Mark("BaseColorBuffer", gd.first, gd.count, 0, vb.buf);
+            gd.lastUsedMs = s_now;
+
+            if ((!vb.buf->m_hasData || !vb.buf->m_valid) && !FillColorStream(vb.buf, LayerColors(gd, group, 1u, 0), gd.first, total)) {
+                return nullptr;
+            }
+
+            return vb.buf;
+        }
+
+        // Lit colours of an outdoor group for one placement orientation: refilled in place when the light changed (dynamic
+        // pool, like the stock group buffers), within the same per-frame budget as the other lit buffers.
+        CGxBuf* LitColorBuffer(GroupData& gd, LitSlot& slot)
+        {
+            LayerVB& vb = slot.colorVb;
+            const uint32_t total = gd.first + gd.count;
+
+            if (!vb.buf) {
+                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CImVector));
+                vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Dynamic, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_litcol");
+
+                if (!vb.pool) {
+                    return nullptr;
+                }
+
+                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(CImVector), total, 0);
+                vb.gen = 0;
+
+                if (!vb.buf) {
+                    wxl::Log("[Shader23] LitColorBuffer: BufCreate failed (%u vertices)", total);
+                    FreeVB(vb);
+                    return nullptr;
+                }
+            }
+
+            Mark("LitColorBuffer", gd.first, gd.count, slot.gen, vb.buf);
+
+            gd.lastUsedMs = s_now;
+
+            const bool fresh = !vb.buf->m_hasData || !vb.buf->m_valid;
+
+            if (fresh || vb.gen != slot.gen) {
+                const int32_t frame = g_theGxDevicePtr->m_frameCount;
+
+                if (frame != s_budgetFrame) {
+                    s_budgetFrame = frame;
+                    s_budgetLeft = kRefillBudget;
+                }
+
+                const uint32_t cost = gd.count / 8 + 1; // 4 bytes per vertex against the 36 of the per layer buffers
+
+                if (fresh || s_budgetLeft >= cost) {
+                    if (!fresh) {
+                        s_budgetLeft -= cost;
+                    }
+
+                    if (!FillColorStream(vb.buf, slot.lit, gd.first, total)) {
+                        return nullptr;
+                    }
+
+                    vb.gen = slot.gen;
+                }
+            }
+
+            return vb.buf;
+        }
+
+        // The single pass draw of one batch. Returns false (nothing drawn, no render state left behind) when it cannot be used, so
+        // the caller falls back to the per layer draw.
+        bool DrawSinglePass(GroupData& gd, const CMapObjGroup* group, uint32_t mask, bool lit, LitSlot* slot, CGxTex* const* gxTex, CGxShader* blend, CGxBatch& draw)
+        {
+            CGxBuf* geom = BlendGeometry(gd, group, mask);
+            CGxBuf* col = geom ? (lit ? LitColorBuffer(gd, *slot) : BaseColorBuffer(gd, group)) : nullptr;
+
+            if (!geom || !col) {
+                return false;
+            }
+
+            // the device binds the D3D buffer of each stream's pool: both must exist, or the draw would run on a missing stream
+            if (!geom->m_pool || !geom->m_pool->m_apiSpecific || !col->m_pool || !col->m_pool->m_apiSpecific) {
+                if (wxl::LogThrottle("s23.sp.pool")) {
+                    wxl::Log("[Shader23] single pass: a stream has no device buffer (geom pool %p, colour pool %p), using one pass per layer", geom->m_pool, col->m_pool);
+                }
+
+                return false;
+            }
+
+            // a layer the material does not have still needs a texture bound (its weight is 0): reuse a present one
+            CGxTex* anyTex = nullptr;
+
+            for (uint32_t k = 0; k < S23_LAYERS && !anyTex; k++) {
+                anyTex = gxTex[k];
+            }
+
+            if (!anyTex) {
+                return false;
+            }
+
+            Mark("SP:textures", mask, 0, 0, anyTex);
+
+            for (uint32_t k = 0; k < S23_LAYERS; k++) {
+                CGxTex* tex = gxTex[k] ? gxTex[k] : anyTex;
+                GxTexSetWrap(tex, GxTex_Wrap, GxTex_Wrap); // the layers tile
+                g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_Texture0 + k), tex);
+            }
+
+            // the shader reads UV set k as texture coordinate k (and the weights as 4 and 5): plain pass through
+            for (uint32_t tmu = 1; tmu <= 5; tmu++) {
+                g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TextureShader0 + tmu), 0);
+                g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TexGen0 + tmu), 0);
+                g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TextureCoord0 + tmu), static_cast<int32_t>(tmu));
+            }
+
+            Mark("SP:shader", 0, 0, 0, blend);
+            g_theGxDevicePtr->RsSet(GxRs_PixelShader, static_cast<void*>(blend));
+            g_theGxDevicePtr->RsSet(GxRs_BlendingMode, static_cast<int32_t>(GxBlend_Opaque));
+
+            const uint32_t stride = static_cast<uint32_t>(sizeof(BlendVertex));
+            const CGxVertexAttrib geomAttribs[7] = {
+                { GxVA_Position, 4, static_cast<uint32_t>(offsetof(BlendVertex, pos)), stride },
+                { GxVA_TexCoord0, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv)), stride },
+                { GxVA_TexCoord1, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + sizeof(C2Vector)), stride },
+                { GxVA_TexCoord2, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + 2 * sizeof(C2Vector)), stride },
+                { GxVA_TexCoord3, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + 3 * sizeof(C2Vector)), stride },
+                { GxVA_TexCoord4, 3, static_cast<uint32_t>(offsetof(BlendVertex, w)), stride },
+                { GxVA_TexCoord5, 3, static_cast<uint32_t>(offsetof(BlendVertex, w) + sizeof(C2Vector)), stride }
+            };
+            const CGxVertexAttrib colorAttrib = { GxVA_Color0, 0, 0, static_cast<uint32_t>(sizeof(CImVector)) };
+
+            Mark("SP:format", 0, 0, 0, geom);
+            g_theGxDevicePtr->PrimVertexFormat(geom, geomAttribs, 7);
+            g_theGxDevicePtr->PrimVertexFormat(col, &colorAttrib, 1);
+            g_theGxDevicePtr->PrimVertexMask((1u << GxVA_Position) | (1u << GxVA_Color0) | (0x3Fu << GxVA_TexCoord0));
+
+            Mark("SP:draw", static_cast<uint32_t>(draw.m_start), static_cast<uint32_t>(draw.m_count), static_cast<uint32_t>(draw.m_maxIndex), col);
+            g_theGxDevicePtr->Draw(&draw, 1);
+            Mark("SP:done");
+
+            if (DebugOn() && wxl::LogThrottle("s23.sp.draw", 16, 5000)) {
+                wxl::Log("[Shader23] single pass draw: mask=%u lit=%d indices=%u..+%u vertices=%u..%u", mask, lit ? 1 : 0, static_cast<uint32_t>(draw.m_start),
+                         static_cast<uint32_t>(draw.m_count), static_cast<uint32_t>(draw.m_minIndex), static_cast<uint32_t>(draw.m_maxIndex));
+            }
+
+            return true;
+        }
+
+        // Back to the fixed-function state the per layer path expects, after the single pass was abandoned half way.
+        void RestoreFixedFunction()
+        {
+            g_theGxDevicePtr->RsSet(GxRs_PixelShader, static_cast<void*>(nullptr));
+            g_theGxDevicePtr->RsSet(GxRs_Texture1, static_cast<void*>(nullptr));
+            g_theGxDevicePtr->RsSet(GxRs_Texture2, static_cast<void*>(nullptr));
+            g_theGxDevicePtr->RsSet(GxRs_Texture3, static_cast<void*>(nullptr));
+        }
+
+#ifdef _MSC_VER
+        int SinglePassFilter(unsigned long code, EXCEPTION_POINTERS* ep)
+        {
+            if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR && code != EXCEPTION_ILLEGAL_INSTRUCTION) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+
+            const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
+            wxl::Log("[Shader23] exception 0x%08lX at %p inside the single pass draw (fault address 0x%llX): single pass switched off, falling back to one pass per layer", code,
+                     rec->ExceptionAddress, rec->NumberParameters >= 2 ? static_cast<unsigned long long>(rec->ExceptionInformation[1]) : 0ull);
+            return EXCEPTION_EXECUTE_HANDLER;
+        }
+#endif
+
+        bool SinglePassGuardEnabled()
+        {
+            static const bool enabled = wxl::ini::GetBool("WMO", "Shader23SinglePassGuard", true);
+            return enabled;
+        }
+
+        bool GuardedSinglePass(GroupData& gd, const CMapObjGroup* group, uint32_t mask, bool lit, LitSlot* slot, CGxTex* const* gxTex, CGxShader* blend, CGxBatch& draw)
+        {
+#ifdef _MSC_VER
+            if (SinglePassGuardEnabled()) {
+                __try {
+                    return DrawSinglePass(gd, group, mask, lit, slot, gxTex, blend, draw);
+                } __except (SinglePassFilter(GetExceptionCode(), GetExceptionInformation())) {
+                    s_faulted = true;
+                    s_blendShader = nullptr;
+                    RestoreFixedFunction();
+                    return false;
+                }
+            }
+#endif
+            return DrawSinglePass(gd, group, mask, lit, slot, gxTex, blend, draw);
         }
 
         void AsyncFailedCallback(CAsyncObject* object)
@@ -583,13 +1314,15 @@ namespace wxl::shader23
         // frees the buffers of groups that have not been drawn for a while (out of range / behind walls)
         s_now = OsGetAsyncTimeMs();
 
-        if (s_now - s_lastSweep > kVbSweepMs) {
+        RefreshSweepSettings();
+
+        if (s_vbIdleMs && s_now - s_lastSweep > s_vbSweepMs) {
             s_lastSweep = s_now;
 
             for (auto& entry : s_roots) {
                 for (auto& gd : entry.second->groupData) {
                     if (gd) {
-                        FreeLayerBuffers(*gd, kVbIdleMs, s_now);
+                        FreeLayerBuffers(*gd, s_vbIdleMs, s_now);
                     }
                 }
             }
@@ -680,7 +1413,7 @@ namespace wxl::shader23
         g_theGxDevicePtr->RsSet(GxRs_AlphaRef, 0);
 
         // Outdoor groups (0x8 exterior, 0x40 exterior lit) are drawn the way the stock outdoor path draws them: lit by
-        // the day/night sun and ambient (see LightGroup), always with the exterior fog and ignoring the "unfogged"
+        // the day/night sun and ambient (see ComputeLightState), always with the exterior fog and ignoring the "unfogged"
         // flag. A material with the unlit flag (0x1) and every indoor group keep the baked colours only.
         const bool outdoor = (group->m_flags & 0x48) != 0;
         const bool lit = outdoor && !(material.m_flags & 0x1) && group->m_normalList && static_cast<int32_t>(gd.first + gd.count) <= group->m_normalListCount;
@@ -725,12 +1458,38 @@ namespace wxl::shader23
         const uint32_t rangeCount = static_cast<uint32_t>(batch.m_vertexEnd) - firstVertex + 1;
         bool firstLayer = true;
 
-        // outdoor: the group's lit colours (rebuilt only when the light changed); only the alpha differs per layer
+        // outdoor: lit colours for this placement orientation (rebuilt only when the light changed); only the alpha differs
+        // per layer. With no free slot (more orientations than slots in one frame) just this batch is lit and streamed.
+        LitSlot* slot = nullptr;
+
         if (lit) {
-            LightGroup(group, gd, LayerColors(gd, group, mask, 0)); // the group's baked colours (alpha unused)
+            LightState ls;
+            ComputeLightState(ls);
+            const std::vector<CImVector>& baked = LayerColors(gd, group, mask, 0); // the group's baked colours (alpha unused)
+            slot = AcquireLitSlot(group, gd, baked, ls);
+
+            if (!slot) {
+                const uint32_t end = static_cast<uint32_t>(batch.m_vertexEnd) + 1;
+
+                if (s_lit.size() < end) {
+                    s_lit.resize(end);
+                }
+
+                LightRange(group, baked, ls, firstVertex, end, s_lit.data());
+            }
         }
 
-        for (uint32_t k = 0; k < S23_LAYERS; k++) {
+        // Single pass: one draw for the whole batch, the pixel shader blends the layers. Needs the shader, the batch's
+        // geometry stream and a colour stream; otherwise (or with the caps missing) the layer loop below draws it.
+        bool drawn = false;
+        CGxShader* blend = BlendShader();
+
+        if (blend && (!lit || slot)) {
+            Mark("DrawBatch", mask, gd.first, gd.count, group);
+            drawn = GuardedSinglePass(gd, group, mask, lit, slot, gxTex, blend, draw);
+        }
+
+        for (uint32_t k = 0; k < S23_LAYERS && !drawn; k++) {
             if (!(mask & (1u << k))) {
                 continue;
             }
@@ -739,8 +1498,9 @@ namespace wxl::shader23
             g_theGxDevicePtr->RsSet(GxRs_Texture0, gxTex[k]);
             g_theGxDevicePtr->RsSet(GxRs_BlendingMode, static_cast<int32_t>(firstLayer ? GxBlend_Opaque : GxBlend_Alpha));
 
-            // constant colours (indoor group / unlit material): the layer's persistent buffer, no per-frame copy at all
-            CGxBuf* persistent = lit ? nullptr : LayerBuffer(gd, group, mask, k);
+            // the layer's persistent buffer: no per-frame copy at all (constant colours: indoor group / unlit material; outdoor: the
+            // slot's lit colours, refilled only when the light changed)
+            CGxBuf* persistent = !lit ? LayerBuffer(gd, group, mask, k) : (slot ? LayerBufferLit(gd, *slot, group, mask, k) : nullptr);
 
             if (persistent) {
                 GxPrimVertexPtr(persistent, GxVBF_PNCT);
@@ -749,7 +1509,7 @@ namespace wxl::shader23
 
                 if (lit) {
                     // each draw streams its vertices right away, so the layer's alpha can be written over the shared array
-                    std::vector<CImVector>& litColors = gd.lit;
+                    std::vector<CImVector>& litColors = slot ? slot->lit : s_lit;
 
                     for (uint32_t v = firstVertex; v < firstVertex + rangeCount; v++) {
                         litColors[v].a = (*colors)[v].a;

@@ -1,0 +1,48 @@
+--- a/WoW/Source/WorldClient/MapObjShader23.cpp
++++ b/WoW/Source/WorldClient/MapObjShader23.cpp
+@@ -64,7 +64,14 @@
+         uint32_t gen = 0; // lit buffers: the LitSlot::gen its contents were built from
+     };
+ 
+-    constexpr uint32_t kLitSlots = 2;
++    // [WMO] NumWMOSpecialS23 in WXLSetup.ini: how many placement orientations of one group get the persistent outdoor
++    // lighting (the sun/ambient path of shader 23). Further orientations seen in the same frame fall back to the usual
++    // lit-and-stream treatment. Default 2 (the former fixed value), clamped to 1..64. Read when a group's data is built.
++    inline uint32_t NumLitSlots()
++    {
++        const int n = wxl::ini::GetInt("WMO", "NumWMOSpecialS23", 2);
++        return static_cast<uint32_t>(n < 1 ? 1 : (n > 64 ? 64 : n));
++    }
+ 
+     // Vertex of the single pass blend: position, the four layer UV sets, and the normalised layer weights carried as two more
+     // UV sets (the fixed-function vertex stage passes every UV set to the pixel shader untouched). The vertex colour comes
+@@ -107,7 +114,9 @@
+         LayerVB baseColors;               // single pass: baked colours (alpha 1) for indoor groups / unlit materials, static
+         uint32_t lastUsedMs = 0;          // last time one of the vb buffers was drawn (see Find: unused ones are freed)
+ 
+-        LitSlot slot[kLitSlots];          // outdoor lighting per placement orientation
++        std::vector<LitSlot> slot;        // outdoor lighting per placement orientation, NumWMOSpecialS23 of them
++
++        GroupData() : slot(NumLitSlots()) {}
+     };
+ 
+     // One root WMO's sidecar. The file is read by the async file queue; the root is only used once `ready`.
+@@ -691,7 +700,7 @@
+ 
+         std::vector<CImVector> s_lit; // scratch for the streaming fallback
+ 
+-        // The slot for this placement orientation, with up to date lit colours; null when more than kLitSlots orientations
++        // The slot for this placement orientation, with up to date lit colours; null when more than NumWMOSpecialS23 orientations
+         // of this group are drawn in the same frame (the caller then lights and streams just its batch).
+         LitSlot* AcquireLitSlot(const CMapObjGroup* group, GroupData& gd, const std::vector<CImVector>& baked, const LightState& ls)
+         {
+--- a/WoW/Source/WorldClient/MapObjShader23.h
++++ b/WoW/Source/WorldClient/MapObjShader23.h
+@@ -14,6 +14,7 @@
+ // Without a sidecar nothing changes: every call below returns "not handled" and the stock draw runs.
+ //
+ // [WMO] Shader23=0 in WXLSetup.ini turns it off (default 1).
++// [WMO] NumWMOSpecialS23=N (default 2): placement orientations per group lit with the persistent outdoor path.
+ #pragma once
+ 
+ #include <cstdint>

@@ -99,6 +99,8 @@ namespace wxl
             }
         }
 
+        void (*g_contextCallback)() = nullptr;
+
         LONG CALLBACK Handler(PEXCEPTION_POINTERS info)
         {
             const EXCEPTION_RECORD* rec = info->ExceptionRecord;
@@ -134,6 +136,11 @@ namespace wxl
                             static_cast<unsigned long long>(rec->ExceptionInformation[1]));
             }
 
+            if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+            {
+                if (void (*callback)() = g_contextCallback) callback();
+            }
+
             void* frames[32] = {};
             const USHORT count = CaptureStackBackTrace(1, 32, frames, nullptr);
             for (USHORT i = 0; i < count; ++i)
@@ -144,6 +151,11 @@ namespace wxl
             }
             return EXCEPTION_CONTINUE_SEARCH;
         }
+    }
+
+    void SetCrashContextCallback(void (*callback)())
+    {
+        g_contextCallback = callback;
     }
 
     void InstallCrashLogger()
@@ -161,6 +173,7 @@ namespace wxl
 namespace wxl
 {
     void InstallCrashLogger() {}
+    void SetCrashContextCallback(void (*)()) {}
 }
 
 #endif

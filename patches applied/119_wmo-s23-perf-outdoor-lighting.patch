@@ -1,0 +1,454 @@
+diff --git a/WoW/Source/WorldClient/MapObjShader23.cpp b/WoW/Source/WorldClient/MapObjShader23.cpp
+--- a/WoW/Source/WorldClient/MapObjShader23.cpp	2026-11-28 13:40:51.268102791 +0000
++++ b/WoW/Source/WorldClient/MapObjShader23.cpp	2026-11-28 13:40:51.273070838 +0000
+@@ -52,6 +52,23 @@
+     {
+         CGxPool* pool = nullptr;
+         CGxBuf* buf = nullptr;
++        uint32_t gen = 0; // lit buffers: the LitSlot::gen its contents were built from
++    };
++
++    constexpr uint32_t kLitSlots = 2;
++
++    // Outdoor lighting of one group for one placement orientation (copies of a WMO placed with different rotations see the
++    // sun from different directions in the group's space, so they cannot share lit colours).
++    struct LitSlot
++    {
++        int32_t rotKey[9] = {};        // quantised world rotation this slot belongs to
++        int32_t lightKey[9] = {};      // quantised world sun direction + ambient/diffuse bytes `lit` was built for
++        bool used = false;
++        bool lightValid = false;
++        int32_t lastFrame = -1;        // last frame a batch selected this slot
++        uint32_t gen = 1;              // bumped whenever `lit` is recomputed
++        std::vector<CImVector> lit;    // lit rgb for the stored range, indexed by absolute vertex number
++        LayerVB vb[16][S23_LAYERS];    // persistent buffers: lit rgb + layer alpha, current while vb.gen == gen
+     };
+ 
+     // Everything computed for one group record, built the first time a batch of that group is drawn.
+@@ -65,11 +82,7 @@
+         LayerVB vb[16][S23_LAYERS];       // [layer mask][layer], built when first drawn with constant colours
+         uint32_t lastUsedMs = 0;          // last time one of the vb buffers was drawn (see Find: unused ones are freed)
+ 
+-        // Outdoor lighting of the whole stored range, rebuilt only when the sun / ambient / diffuse (or the group's
+-        // orientation) changed: litKey holds the quantised light direction in the group's space and the 6 colour bytes.
+-        std::vector<CImVector> lit;
+-        int32_t litKey[9] = {};
+-        bool litValid = false;
++        LitSlot slot[kLitSlots];          // outdoor lighting per placement orientation
+     };
+ 
+     // One root WMO's sidecar. The file is read by the async file queue; the root is only used once `ready`.
+@@ -300,6 +313,30 @@
+         uint32_t s_now = 0;
+         uint32_t s_lastSweep = 0;
+ 
++        void FreeVB(LayerVB& vb)
++        {
++            if (vb.buf) {
++                g_theGxDevicePtr->BufDestroy(vb.buf);
++            }
++
++            if (vb.pool) {
++                g_theGxDevicePtr->PoolDestroy(vb.pool);
++            }
++
++            vb.buf = nullptr;
++            vb.pool = nullptr;
++            vb.gen = 0;
++        }
++
++        void FreeSlotBuffers(LitSlot& slot)
++        {
++            for (auto& perMask : slot.vb) {
++                for (LayerVB& vb : perMask) {
++                    FreeVB(vb);
++                }
++            }
++        }
++
+         void FreeLayerBuffers(GroupData& gd, uint32_t olderThanMs, uint32_t now)
+         {
+             if (olderThanMs && now - gd.lastUsedMs < olderThanMs) {
+@@ -308,18 +345,13 @@
+ 
+             for (auto& perMask : gd.vb) {
+                 for (LayerVB& vb : perMask) {
+-                    if (vb.buf) {
+-                        g_theGxDevicePtr->BufDestroy(vb.buf);
+-                    }
+-
+-                    if (vb.pool) {
+-                        g_theGxDevicePtr->PoolDestroy(vb.pool);
+-                    }
+-
+-                    vb.buf = nullptr;
+-                    vb.pool = nullptr;
++                    FreeVB(vb);
+                 }
+             }
++
++            for (LitSlot& slot : gd.slot) {
++                FreeSlotBuffers(slot);
++            }
+         }
+ 
+         // The persistent vertex buffer of layer `k`: position, normal, baked colour with the layer's blend alpha, UV set k.
+@@ -374,6 +406,83 @@
+ 
+             return vb.buf;
+         }
++
++        // At most this many vertices of lit buffers are refilled per frame when the sun moved; the rest keep their previous
++        // (one colour level off) contents for a few frames. A buffer without any data is always filled.
++        constexpr uint32_t kRefillBudget = 120000;
++        int32_t s_budgetFrame = -1;
++        uint32_t s_budgetLeft = 0;
++
++        // Like LayerBuffer, for outdoor draws: the layer's vertices with the slot's lit colours. Dynamic pool, refilled in
++        // place when the light changed (the stock group buffers are locked the same way; a one-level colour difference
++        // on a frame in flight is not visible).
++        CGxBuf* LayerBufferLit(GroupData& gd, LitSlot& slot, const CMapObjGroup* group, uint32_t mask, uint32_t k)
++        {
++            LayerVB& vb = slot.vb[mask & 15][k];
++            const uint32_t total = gd.first + gd.count;
++
++            if (!vb.buf) {
++                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(CGxVertexPNCT));
++                vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Dynamic, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_lit");
++
++                if (!vb.pool) {
++                    return nullptr;
++                }
++
++                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(CGxVertexPNCT), total, 0);
++                vb.gen = 0;
++            }
++
++            gd.lastUsedMs = s_now;
++
++            const bool fresh = !vb.buf->m_hasData || !vb.buf->m_valid;
++
++            if (fresh || vb.gen != slot.gen) {
++                const int32_t frame = g_theGxDevicePtr->m_frameCount;
++
++                if (frame != s_budgetFrame) {
++                    s_budgetFrame = frame;
++                    s_budgetLeft = kRefillBudget;
++                }
++
++                if (fresh || s_budgetLeft >= gd.count) {
++                    if (!fresh) {
++                        s_budgetLeft -= gd.count;
++                    }
++
++                    const std::vector<CImVector>& colors = LayerColors(gd, group, mask, k); // alpha = layer weight
++                    CGxVertexPNCT* v = reinterpret_cast<CGxVertexPNCT*>(g_theGxDevicePtr->BufLock(vb.buf));
++
++                    if (!v) {
++                        return nullptr;
++                    }
++
++                    const bool swapRb = g_theGxDevicePtr->Caps().m_colorFormat == GxCF_rgba;
++                    const C3Vector up(0.0f, 0.0f, 1.0f);
++
++                    for (uint32_t i = gd.first; i < total; i++) {
++                        v[i].m_position = group->m_vertexList[i];
++                        v[i].m_normal = group->m_normalList ? group->m_normalList[i] : up;
++                        CImVector c = slot.lit[i];
++                        c.a = colors[i].a;
++
++                        if (swapRb) {
++                            std::swap(c.r, c.b);
++                        }
++
++                        v[i].m_color = c;
++                        v[i].m_texture = gd.uv[k][i];
++                    }
++
++                    g_theGxDevicePtr->BufUnlock(vb.buf, 0);
++                    vb.buf->m_hasData = 1;
++                    vb.buf->m_valid = 1;
++                    vb.gen = slot.gen;
++                }
++            }
++
++            return vb.buf;
++        }
+     }
+ 
+     namespace
+@@ -388,79 +497,169 @@
+         // The sun direction is a world-space direction; the vertex normals are in the group's space, so it is brought
+         // into that space with the current world matrix (a rotation, possibly with a uniform scale).
+         //
+-        // The result only depends on the sun direction in the group's space and on the ambient/diffuse bytes, so the whole
+-        // stored range is lit once and reused until one of those changes (the direction is compared at 1/1024 steps, well
+-        // under one colour level). Before, every batch re-lit its vertices every frame.
+-        void LightGroup(const CMapObjGroup* group, GroupData& gd, const std::vector<CImVector>& baked)
++        // The result depends on the sun direction in the group's space and on the ambient/diffuse bytes. It is computed once
++        // per placement orientation (LitSlot) for the whole stored range, and again only when the sun / ambient / diffuse
++        // changed (the world direction is compared at 1/256 steps: at most half a colour level).
++        struct LightState
++        {
++            float lx, ly, lz, len;    // toSun in the group's space (unit length when len > 0)
++            float amb[3];
++            float dif[3];
++            int32_t rotKey[9];
++            int32_t lightKey[9];
++        };
++
++        void ComputeLightState(LightState& ls)
+         {
+             DayNight::DNInfo* info = DayNight::GetInfo();
+             const float k = 0.0039215689f;
+-            const float m = 127.0f * k;
+             const C3Vector& sun = CMap::s_mapLight->m_light.m_dir; // the direction the sunlight travels
+             const CGxMatrixStack& stack = g_theGxDevicePtr->m_xforms[GxXform_World];
+             const C44Matrix& w = stack.m_mtx[stack.m_level];
+             const bool identity = (stack.m_flags[stack.m_level] & CGxMatrixStack::F_Identity) != 0;
+ 
+-            // toSun in the group's space: (row-vector matrices) n_world = n * M3, so n_world . L = n . (M3 * L)
+-            float lx = -sun.x, ly = -sun.y, lz = -sun.z;
++            const float wx = -sun.x, wy = -sun.y, wz = -sun.z;
++            float lx = wx, ly = wy, lz = wz;
+ 
++            // toSun in the group's space: (row-vector matrices) n_world = n * M3, so n_world . L = n . (M3 * L)
+             if (!identity) {
+-                const float ox = w.a0 * lx + w.a1 * ly + w.a2 * lz;
+-                const float oy = w.b0 * lx + w.b1 * ly + w.b2 * lz;
+-                const float oz = w.c0 * lx + w.c1 * ly + w.c2 * lz;
+-                lx = ox;
+-                ly = oy;
+-                lz = oz;
+-            }
+-
+-            const float len = std::sqrt(lx * lx + ly * ly + lz * lz);
+-
+-            if (len > 0.0f) {
+-                lx /= len;
+-                ly /= len;
+-                lz /= len;
+-            }
+-
+-            const int32_t key[9] = {
+-                static_cast<int32_t>(std::lround(lx * 1024.0f)), static_cast<int32_t>(std::lround(ly * 1024.0f)), static_cast<int32_t>(std::lround(lz * 1024.0f)),
+-                info->m_light1.m_ambient.r, info->m_light1.m_ambient.g, info->m_light1.m_ambient.b,
+-                info->m_light1.m_diffuse.r, info->m_light1.m_diffuse.g, info->m_light1.m_diffuse.b
+-            };
+-
+-            const size_t total = static_cast<size_t>(gd.first) + gd.count;
++                lx = w.a0 * wx + w.a1 * wy + w.a2 * wz;
++                ly = w.b0 * wx + w.b1 * wy + w.b2 * wz;
++                lz = w.c0 * wx + w.c1 * wy + w.c2 * wz;
++            }
++
++            ls.len = std::sqrt(lx * lx + ly * ly + lz * lz);
++
++            if (ls.len > 0.0f) {
++                lx /= ls.len;
++                ly /= ls.len;
++                lz /= ls.len;
++            }
++
++            ls.lx = lx;
++            ls.ly = ly;
++            ls.lz = lz;
++
++            ls.amb[0] = info->m_light1.m_ambient.r * k;
++            ls.amb[1] = info->m_light1.m_ambient.g * k;
++            ls.amb[2] = info->m_light1.m_ambient.b * k;
++            ls.dif[0] = info->m_light1.m_diffuse.r * k;
++            ls.dif[1] = info->m_light1.m_diffuse.g * k;
++            ls.dif[2] = info->m_light1.m_diffuse.b * k;
++
++            // orientation identity: the world 3x3 divided by its (uniform) scale
++            if (identity) {
++                const int32_t id[9] = { 256, 0, 0, 0, 256, 0, 0, 0, 256 };
++                std::memcpy(ls.rotKey, id, sizeof(id));
++            } else {
++                float scale = std::sqrt(w.a0 * w.a0 + w.a1 * w.a1 + w.a2 * w.a2);
+ 
+-            if (gd.litValid && gd.lit.size() >= total && std::memcmp(key, gd.litKey, sizeof(key)) == 0) {
+-                return;
+-            }
++                if (scale <= 0.0f) {
++                    scale = 1.0f;
++                }
+ 
+-            std::memcpy(gd.litKey, key, sizeof(key));
+-            gd.litValid = true;
++                const float inv = 256.0f / scale;
++                const float rot[9] = { w.a0, w.a1, w.a2, w.b0, w.b1, w.b2, w.c0, w.c1, w.c2 };
+ 
+-            if (gd.lit.size() < total) {
+-                gd.lit.resize(total);
++                for (int i = 0; i < 9; i++) {
++                    ls.rotKey[i] = static_cast<int32_t>(std::lround(rot[i] * inv));
++                }
+             }
+ 
+-            const float amb[3] = { info->m_light1.m_ambient.r * k, info->m_light1.m_ambient.g * k, info->m_light1.m_ambient.b * k };
+-            const float dif[3] = { info->m_light1.m_diffuse.r * k, info->m_light1.m_diffuse.g * k, info->m_light1.m_diffuse.b * k };
++            ls.lightKey[0] = static_cast<int32_t>(std::lround(wx * 256.0f));
++            ls.lightKey[1] = static_cast<int32_t>(std::lround(wy * 256.0f));
++            ls.lightKey[2] = static_cast<int32_t>(std::lround(wz * 256.0f));
++            ls.lightKey[3] = info->m_light1.m_ambient.r;
++            ls.lightKey[4] = info->m_light1.m_ambient.g;
++            ls.lightKey[5] = info->m_light1.m_ambient.b;
++            ls.lightKey[6] = info->m_light1.m_diffuse.r;
++            ls.lightKey[7] = info->m_light1.m_diffuse.g;
++            ls.lightKey[8] = info->m_light1.m_diffuse.b;
++        }
++
++        // Lights vertices [from, to) into `out` (indexed by absolute vertex number).
++        void LightRange(const CMapObjGroup* group, const std::vector<CImVector>& baked, const LightState& ls, uint32_t from, uint32_t to, CImVector* out)
++        {
++            const float k = 0.0039215689f;
++            const float m = 127.0f * k;
+ 
+-            for (uint32_t v = gd.first; v < total; v++) {
++            for (uint32_t v = from; v < to; v++) {
+                 const C3Vector& n = group->m_normalList[v];
+-                const float ndl = len > 0.0f ? std::max(0.0f, n.x * lx + n.y * ly + n.z * lz) : 0.0f;
++                const float ndl = ls.len > 0.0f ? std::max(0.0f, n.x * ls.lx + n.y * ls.ly + n.z * ls.lz) : 0.0f;
+                 const CImVector& c = baked[v];
+                 const float in[3] = { c.r * k, c.g * k, c.b * k };
+-                float out[3];
++                float o[3];
+ 
+                 for (int i = 0; i < 3; i++) {
+-                    out[i] = std::min(1.0f, in[i] + m * (amb[i] + dif[i] * ndl));
++                    o[i] = std::min(1.0f, in[i] + m * (ls.amb[i] + ls.dif[i] * ndl));
+                 }
+ 
+-                gd.lit[v].r = static_cast<uint8_t>(out[0] * 255.0f + 0.5f);
+-                gd.lit[v].g = static_cast<uint8_t>(out[1] * 255.0f + 0.5f);
+-                gd.lit[v].b = static_cast<uint8_t>(out[2] * 255.0f + 0.5f);
+-                gd.lit[v].a = 0xFF; // the layer alpha is written per pass
++                out[v].r = static_cast<uint8_t>(o[0] * 255.0f + 0.5f);
++                out[v].g = static_cast<uint8_t>(o[1] * 255.0f + 0.5f);
++                out[v].b = static_cast<uint8_t>(o[2] * 255.0f + 0.5f);
++                out[v].a = 0xFF; // the layer alpha is written per pass
+             }
+         }
+ 
++        std::vector<CImVector> s_lit; // scratch for the streaming fallback
++
++        // The slot for this placement orientation, with up to date lit colours; null when more than kLitSlots orientations
++        // of this group are drawn in the same frame (the caller then lights and streams just its batch).
++        LitSlot* AcquireLitSlot(const CMapObjGroup* group, GroupData& gd, const std::vector<CImVector>& baked, const LightState& ls)
++        {
++            const int32_t frame = g_theGxDevicePtr->m_frameCount;
++            LitSlot* slot = nullptr;
++
++            for (LitSlot& s : gd.slot) {
++                if (s.used && std::memcmp(s.rotKey, ls.rotKey, sizeof(s.rotKey)) == 0) {
++                    slot = &s;
++                    break;
++                }
++            }
++
++            if (!slot) {
++                LitSlot* victim = nullptr;
++
++                for (LitSlot& s : gd.slot) {
++                    if (!s.used) {
++                        victim = &s;
++                        break;
++                    }
++
++                    if (s.lastFrame != frame && (!victim || s.lastFrame < victim->lastFrame)) {
++                        victim = &s;
++                    }
++                }
++
++                if (!victim) {
++                    return nullptr;
++                }
++
++                FreeSlotBuffers(*victim);
++                victim->used = true;
++                victim->lightValid = false;
++                std::memcpy(victim->rotKey, ls.rotKey, sizeof(victim->rotKey));
++                slot = victim;
++            }
++
++            slot->lastFrame = frame;
++            const size_t total = static_cast<size_t>(gd.first) + gd.count;
++
++            if (!slot->lightValid || slot->lit.size() < total || std::memcmp(slot->lightKey, ls.lightKey, sizeof(slot->lightKey)) != 0) {
++                std::memcpy(slot->lightKey, ls.lightKey, sizeof(slot->lightKey));
++                slot->lightValid = true;
++
++                if (slot->lit.size() < total) {
++                    slot->lit.resize(total);
++                }
++
++                LightRange(group, baked, ls, gd.first, static_cast<uint32_t>(total), slot->lit.data());
++                slot->gen++;
++            }
++
++            return slot;
++        }
++
+         void AsyncFailedCallback(CAsyncObject* object)
+         {
+             void* buffer = object->m_buffer;
+@@ -680,7 +879,7 @@
+         g_theGxDevicePtr->RsSet(GxRs_AlphaRef, 0);
+ 
+         // Outdoor groups (0x8 exterior, 0x40 exterior lit) are drawn the way the stock outdoor path draws them: lit by
+-        // the day/night sun and ambient (see LightGroup), always with the exterior fog and ignoring the "unfogged"
++        // the day/night sun and ambient (see ComputeLightState), always with the exterior fog and ignoring the "unfogged"
+         // flag. A material with the unlit flag (0x1) and every indoor group keep the baked colours only.
+         const bool outdoor = (group->m_flags & 0x48) != 0;
+         const bool lit = outdoor && !(material.m_flags & 0x1) && group->m_normalList && static_cast<int32_t>(gd.first + gd.count) <= group->m_normalListCount;
+@@ -725,9 +924,25 @@
+         const uint32_t rangeCount = static_cast<uint32_t>(batch.m_vertexEnd) - firstVertex + 1;
+         bool firstLayer = true;
+ 
+-        // outdoor: the group's lit colours (rebuilt only when the light changed); only the alpha differs per layer
++        // outdoor: lit colours for this placement orientation (rebuilt only when the light changed); only the alpha differs
++        // per layer. With no free slot (more orientations than slots in one frame) just this batch is lit and streamed.
++        LitSlot* slot = nullptr;
++
+         if (lit) {
+-            LightGroup(group, gd, LayerColors(gd, group, mask, 0)); // the group's baked colours (alpha unused)
++            LightState ls;
++            ComputeLightState(ls);
++            const std::vector<CImVector>& baked = LayerColors(gd, group, mask, 0); // the group's baked colours (alpha unused)
++            slot = AcquireLitSlot(group, gd, baked, ls);
++
++            if (!slot) {
++                const uint32_t end = static_cast<uint32_t>(batch.m_vertexEnd) + 1;
++
++                if (s_lit.size() < end) {
++                    s_lit.resize(end);
++                }
++
++                LightRange(group, baked, ls, firstVertex, end, s_lit.data());
++            }
+         }
+ 
+         for (uint32_t k = 0; k < S23_LAYERS; k++) {
+@@ -739,8 +954,9 @@
+             g_theGxDevicePtr->RsSet(GxRs_Texture0, gxTex[k]);
+             g_theGxDevicePtr->RsSet(GxRs_BlendingMode, static_cast<int32_t>(firstLayer ? GxBlend_Opaque : GxBlend_Alpha));
+ 
+-            // constant colours (indoor group / unlit material): the layer's persistent buffer, no per-frame copy at all
+-            CGxBuf* persistent = lit ? nullptr : LayerBuffer(gd, group, mask, k);
++            // the layer's persistent buffer: no per-frame copy at all (constant colours: indoor group / unlit material; outdoor: the
++            // slot's lit colours, refilled only when the light changed)
++            CGxBuf* persistent = !lit ? LayerBuffer(gd, group, mask, k) : (slot ? LayerBufferLit(gd, *slot, group, mask, k) : nullptr);
+ 
+             if (persistent) {
+                 GxPrimVertexPtr(persistent, GxVBF_PNCT);
+@@ -749,7 +965,7 @@
+ 
+                 if (lit) {
+                     // each draw streams its vertices right away, so the layer's alpha can be written over the shared array
+-                    std::vector<CImVector>& litColors = gd.lit;
++                    std::vector<CImVector>& litColors = slot ? slot->lit : s_lit;
+ 
+                     for (uint32_t v = firstVertex; v < firstVertex + rangeCount; v++) {
+                         litColors[v].a = (*colors)[v].a;

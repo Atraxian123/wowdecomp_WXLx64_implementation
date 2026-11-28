@@ -1,0 +1,16 @@
+--- a/WoW/Source/WorldClient/MapObjShader23.cpp
++++ b/WoW/Source/WorldClient/MapObjShader23.cpp
+@@ -66,11 +66,11 @@
+ 
+     // [WMO] NumWMOSpecialS23 in WXLSetup.ini: how many placement orientations of one group get the persistent outdoor
+     // lighting (the sun/ambient path of shader 23). Further orientations seen in the same frame fall back to the usual
+-    // lit-and-stream treatment. Default 2 (the former fixed value), clamped to 1..64. Read when a group's data is built.
++    // lit-and-stream treatment. Default 2 (the former fixed value), clamped to 1..256. Read when a group's data is built.
+     inline uint32_t NumLitSlots()
+     {
+         const int n = wxl::ini::GetInt("WMO", "NumWMOSpecialS23", 2);
+-        return static_cast<uint32_t>(n < 1 ? 1 : (n > 64 ? 64 : n));
++        return static_cast<uint32_t>(n < 1 ? 1 : (n > 256 ? 256 : n));
+     }
+ 
+     // Vertex of the single pass blend: position, the four layer UV sets, and the normalised layer weights carried as two more

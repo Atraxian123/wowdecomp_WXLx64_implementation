@@ -14,6 +14,9 @@
 // Without a sidecar nothing changes: every call below returns "not handled" and the stock draw runs.
 //
 // [WMO] Shader23=0 in WXLSetup.ini turns it off (default 1).
+// [WMO] NumWMOSpecialS23=N (default 2): placement orientations per group lit with the persistent outdoor path.
+// [WMO] Shader23IdleMs=N (default 20000, 0 = never): idle time before a group's GPU buffers are freed.
+// [WMO] Shader23SweepMs=N (default 2000): how often that idle check runs.
 #pragma once
 
 #include <cstdint>

@@ -1,0 +1,464 @@
+diff --git a/WoW/Source/WorldClient/MapObjShader23.cpp b/WoW/Source/WorldClient/MapObjShader23.cpp
+--- a/WoW/Source/WorldClient/MapObjShader23.cpp
++++ b/WoW/Source/WorldClient/MapObjShader23.cpp
+@@ -14,6 +14,10 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#ifdef _MSC_VER
++#include <windows.h>
++#endif
++
+ #include "Engine/Source/Base/Handle.h"
+ #include "Engine/Source/Services/AsyncFile.h"
+ #include "Engine/Source/Gx/CGxBuf.h"
+@@ -34,6 +38,7 @@
+ #include "Engine/Source/Tempest/C2Vector.h"
+ #include "Engine/Source/Tempest/C3Vector.h"
+ #include "Engine/Source/Tempest/CImVector.h"
++#include "Engine/Source/WXL/Crash.h"
+ #include "Engine/Source/WXL/Ini.h"
+ #include "Engine/Source/WXL/Log.h"
+ #include "WoW/Source/WorldClient/DayNight.h"
+@@ -328,6 +333,57 @@
+ 
+     namespace
+     {
++        // ---- diagnostics ---------------------------------------------------------------------------------------------
++        // The breadcrumb ring is always kept (a few stores per call). The crash logger writes it to WXL.log when an access
++        // violation happens, so the last steps before a crash are on record. [WMO] Shader23Debug=1 additionally logs buffer
++        // creation and the first draws. [WMO] Shader23SinglePassGuard=1 (default) turns an exception inside the single pass
++        // into a logged event and a fallback to the per layer draw instead of a crash.
++        struct Crumb
++        {
++            const char* stage;
++            uint32_t a, b, c;
++            const void* p;
++        };
++
++        constexpr uint32_t kCrumbCount = 64; // power of two
++        Crumb s_crumbs[kCrumbCount] = {};
++        uint32_t s_crumbNext = 0;
++        int s_debug = -1;
++        bool s_faulted = false; // the single pass raised an exception: it stays off for the rest of the session
++
++        bool DebugOn()
++        {
++            if (s_debug < 0) {
++                s_debug = wxl::ini::GetInt("WMO", "Shader23Debug", 0);
++            }
++
++            return s_debug > 0;
++        }
++
++        void Mark(const char* stage, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, const void* p = nullptr)
++        {
++            Crumb& cr = s_crumbs[s_crumbNext++ & (kCrumbCount - 1)];
++            cr.stage = stage;
++            cr.a = a;
++            cr.b = b;
++            cr.c = c;
++            cr.p = p;
++        }
++
++        // Called by the crash logger (see wxl::SetCrashContextCallback): plain reads and log lines only.
++        void DumpCrumbs()
++        {
++            wxl::LogCat("CRASH", "  [Shader23] last steps before the fault, oldest first (a/b/c are stage specific, see MapObjShader23.cpp):");
++
++            for (uint32_t i = 0; i < kCrumbCount; i++) {
++                const Crumb& cr = s_crumbs[(s_crumbNext + i) & (kCrumbCount - 1)];
++
++                if (cr.stage) {
++                    wxl::LogCat("CRASH", "    %s a=%u b=%u c=%u p=%p", cr.stage, cr.a, cr.b, cr.c, cr.p);
++                }
++            }
++        }
++
+         constexpr uint32_t kVbIdleMs = 20000;    // a layer buffer not drawn for this long is freed (rebuilt on demand)
+         constexpr uint32_t kVbSweepMs = 2000;
+         uint32_t s_now = 0;
+@@ -335,6 +391,10 @@
+ 
+         void FreeVB(LayerVB& vb)
+         {
++            if (vb.buf || vb.pool) {
++                Mark("FreeVB", 0, 0, 0, vb.buf);
++            }
++
+             if (vb.buf) {
+                 g_theGxDevicePtr->BufDestroy(vb.buf);
+             }
+@@ -703,16 +763,19 @@
+         {
+             CGxDevice* dev = g_theGxDevicePtr;
+ 
+-            if (!dev) {
++            if (!dev || s_faulted) {
+                 return nullptr;
+             }
+ 
+             if (s_blendShaderDevice != dev) {
+                 s_blendShaderDevice = dev;
++                wxl::SetCrashContextCallback(&DumpCrumbs);
+                 s_blendShader = nullptr; // a shader of a previous device object is simply forgotten
+                 s_singlePassEnabled = wxl::ini::GetBool("WMO", "Shader23SinglePass", true);
+                 const CGxCaps& caps = dev->Caps();
+                 const bool d3d = dev->m_api == GxApi_D3d9 || dev->m_api == GxApi_D3d9Ex;
++                wxl::Log("[Shader23] single pass: enabled=%d api=%d pixelTarget=%d tmus=%d streams=%d", s_singlePassEnabled ? 1 : 0, static_cast<int>(dev->m_api),
++                         static_cast<int>(caps.m_shaderTargets[GxSh_Pixel]), static_cast<int>(caps.m_numTmus), static_cast<int>(caps.m_numStreams));
+ 
+                 if (s_singlePassEnabled && d3d && caps.m_shaderTargets[GxSh_Pixel] >= 3 && caps.m_numTmus >= 6 && caps.m_numStreams >= 2) {
+                     CGxShader* shader = new CGxShader();
+@@ -738,6 +801,25 @@
+         {
+             LayerVB& vb = gd.blendGeom[mask & 15];
+             const uint32_t total = gd.first + gd.count;
++            Mark("BlendGeometry", mask, gd.first, gd.count, &vb);
++
++            if (!group->m_vertexList || group->m_vertexListCount < static_cast<int32_t>(total)) {
++                if (wxl::LogThrottle("s23.geom.verts")) {
++                    wxl::Log("[Shader23] BlendGeometry: group vertex list missing or short (%d < %u)", group->m_vertexList ? group->m_vertexListCount : -1, total);
++                }
++
++                return nullptr;
++            }
++
++            for (uint32_t k = 0; k < S23_LAYERS; k++) {
++                if (gd.uv[k].size() < total) {
++                    if (wxl::LogThrottle("s23.geom.uv")) {
++                        wxl::Log("[Shader23] BlendGeometry: UV set %u has %zu entries, %u needed", k, gd.uv[k].size(), total);
++                    }
++
++                    return nullptr;
++                }
++            }
+ 
+             if (!vb.buf) {
+                 const uint32_t bytes = total * static_cast<uint32_t>(sizeof(BlendVertex));
+@@ -748,14 +830,29 @@
+                 }
+ 
+                 vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(BlendVertex), total, 0);
++
++                if (!vb.buf) {
++                    wxl::Log("[Shader23] BlendGeometry: BufCreate failed (%u vertices)", total);
++                    FreeVB(vb); // releases the pool
++                    return nullptr;
++                }
++
++                if (DebugOn()) {
++                    wxl::Log("[Shader23] blend geometry buffer: group first=%u count=%u mask=%u -> %u bytes", gd.first, gd.count, mask, total * static_cast<uint32_t>(sizeof(BlendVertex)));
++                }
+             }
+ 
+             gd.lastUsedMs = s_now;
+ 
+             if (!vb.buf->m_hasData || !vb.buf->m_valid) {
+                 BlendVertex* v = reinterpret_cast<BlendVertex*>(g_theGxDevicePtr->BufLock(vb.buf));
++                Mark("BlendGeometry:locked", mask, total, 0, v);
+ 
+                 if (!v) {
++                    if (wxl::LogThrottle("s23.geom.lock")) {
++                        wxl::Log("[Shader23] BlendGeometry: BufLock returned null (%u vertices)", total);
++                    }
++
+                     return nullptr;
+                 }
+ 
+@@ -817,7 +914,16 @@
+         // Writes `colors[first, total)` (alpha forced to 1) into a freshly locked colour stream.
+         bool FillColorStream(CGxBuf* buf, const std::vector<CImVector>& colors, uint32_t first, uint32_t total)
+         {
++            if (!buf || colors.size() < total) {
++                if (wxl::LogThrottle("s23.col.size")) {
++                    wxl::Log("[Shader23] FillColorStream: colour array has %zu entries, %u needed", colors.size(), total);
++                }
++
++                return false;
++            }
++
+             CImVector* v = reinterpret_cast<CImVector*>(g_theGxDevicePtr->BufLock(buf));
++            Mark("FillColorStream", first, total, 0, v);
+ 
+             if (!v) {
+                 return false;
+@@ -857,8 +963,15 @@
+                 }
+ 
+                 vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(CImVector), total, 0);
++
++                if (!vb.buf) {
++                    wxl::Log("[Shader23] BaseColorBuffer: BufCreate failed (%u vertices)", total);
++                    FreeVB(vb);
++                    return nullptr;
++                }
+             }
+ 
++            Mark("BaseColorBuffer", gd.first, gd.count, 0, vb.buf);
+             gd.lastUsedMs = s_now;
+ 
+             if ((!vb.buf->m_hasData || !vb.buf->m_valid) && !FillColorStream(vb.buf, LayerColors(gd, group, 1u, 0), gd.first, total)) {
+@@ -885,8 +998,16 @@
+ 
+                 vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(CImVector), total, 0);
+                 vb.gen = 0;
++
++                if (!vb.buf) {
++                    wxl::Log("[Shader23] LitColorBuffer: BufCreate failed (%u vertices)", total);
++                    FreeVB(vb);
++                    return nullptr;
++                }
+             }
+ 
++            Mark("LitColorBuffer", gd.first, gd.count, slot.gen, vb.buf);
++
+             gd.lastUsedMs = s_now;
+ 
+             const bool fresh = !vb.buf->m_hasData || !vb.buf->m_valid;
+@@ -917,6 +1038,131 @@
+             return vb.buf;
+         }
+ 
++        // The single pass draw of one batch. Returns false (nothing drawn, no render state left behind) when it cannot be used, so
++        // the caller falls back to the per layer draw.
++        bool DrawSinglePass(GroupData& gd, const CMapObjGroup* group, uint32_t mask, bool lit, LitSlot* slot, CGxTex* const* gxTex, CGxShader* blend, CGxBatch& draw)
++        {
++            CGxBuf* geom = BlendGeometry(gd, group, mask);
++            CGxBuf* col = geom ? (lit ? LitColorBuffer(gd, *slot) : BaseColorBuffer(gd, group)) : nullptr;
++
++            if (!geom || !col) {
++                return false;
++            }
++
++            // the device binds the D3D buffer of each stream's pool: both must exist, or the draw would run on a missing stream
++            if (!geom->m_pool || !geom->m_pool->m_apiSpecific || !col->m_pool || !col->m_pool->m_apiSpecific) {
++                if (wxl::LogThrottle("s23.sp.pool")) {
++                    wxl::Log("[Shader23] single pass: a stream has no device buffer (geom pool %p, colour pool %p), using one pass per layer", geom->m_pool, col->m_pool);
++                }
++
++                return false;
++            }
++
++            // a layer the material does not have still needs a texture bound (its weight is 0): reuse a present one
++            CGxTex* anyTex = nullptr;
++
++            for (uint32_t k = 0; k < S23_LAYERS && !anyTex; k++) {
++                anyTex = gxTex[k];
++            }
++
++            if (!anyTex) {
++                return false;
++            }
++
++            Mark("SP:textures", mask, 0, 0, anyTex);
++
++            for (uint32_t k = 0; k < S23_LAYERS; k++) {
++                CGxTex* tex = gxTex[k] ? gxTex[k] : anyTex;
++                GxTexSetWrap(tex, GxTex_Wrap, GxTex_Wrap); // the layers tile
++                g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_Texture0 + k), tex);
++            }
++
++            // the shader reads UV set k as texture coordinate k (and the weights as 4 and 5): plain pass through
++            for (uint32_t tmu = 1; tmu <= 5; tmu++) {
++                g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TextureShader0 + tmu), 0);
++                g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TexGen0 + tmu), 0);
++                g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TextureCoord0 + tmu), static_cast<int32_t>(tmu));
++            }
++
++            Mark("SP:shader", 0, 0, 0, blend);
++            g_theGxDevicePtr->RsSet(GxRs_PixelShader, static_cast<void*>(blend));
++            g_theGxDevicePtr->RsSet(GxRs_BlendingMode, static_cast<int32_t>(GxBlend_Opaque));
++
++            const uint32_t stride = static_cast<uint32_t>(sizeof(BlendVertex));
++            const CGxVertexAttrib geomAttribs[7] = {
++                { GxVA_Position, 4, static_cast<uint32_t>(offsetof(BlendVertex, pos)), stride },
++                { GxVA_TexCoord0, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv)), stride },
++                { GxVA_TexCoord1, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + sizeof(C2Vector)), stride },
++                { GxVA_TexCoord2, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + 2 * sizeof(C2Vector)), stride },
++                { GxVA_TexCoord3, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + 3 * sizeof(C2Vector)), stride },
++                { GxVA_TexCoord4, 3, static_cast<uint32_t>(offsetof(BlendVertex, w)), stride },
++                { GxVA_TexCoord5, 3, static_cast<uint32_t>(offsetof(BlendVertex, w) + sizeof(C2Vector)), stride }
++            };
++            const CGxVertexAttrib colorAttrib = { GxVA_Color0, 0, 0, static_cast<uint32_t>(sizeof(CImVector)) };
++
++            Mark("SP:format", 0, 0, 0, geom);
++            g_theGxDevicePtr->PrimVertexFormat(geom, geomAttribs, 7);
++            g_theGxDevicePtr->PrimVertexFormat(col, &colorAttrib, 1);
++            g_theGxDevicePtr->PrimVertexMask((1u << GxVA_Position) | (1u << GxVA_Color0) | (0x3Fu << GxVA_TexCoord0));
++
++            Mark("SP:draw", static_cast<uint32_t>(draw.m_start), static_cast<uint32_t>(draw.m_count), static_cast<uint32_t>(draw.m_maxIndex), col);
++            g_theGxDevicePtr->Draw(&draw, 1);
++            Mark("SP:done");
++
++            if (DebugOn() && wxl::LogThrottle("s23.sp.draw", 16, 5000)) {
++                wxl::Log("[Shader23] single pass draw: mask=%u lit=%d indices=%u..+%u vertices=%u..%u", mask, lit ? 1 : 0, static_cast<uint32_t>(draw.m_start),
++                         static_cast<uint32_t>(draw.m_count), static_cast<uint32_t>(draw.m_minIndex), static_cast<uint32_t>(draw.m_maxIndex));
++            }
++
++            return true;
++        }
++
++        // Back to the fixed-function state the per layer path expects, after the single pass was abandoned half way.
++        void RestoreFixedFunction()
++        {
++            g_theGxDevicePtr->RsSet(GxRs_PixelShader, static_cast<void*>(nullptr));
++            g_theGxDevicePtr->RsSet(GxRs_Texture1, static_cast<void*>(nullptr));
++            g_theGxDevicePtr->RsSet(GxRs_Texture2, static_cast<void*>(nullptr));
++            g_theGxDevicePtr->RsSet(GxRs_Texture3, static_cast<void*>(nullptr));
++        }
++
++#ifdef _MSC_VER
++        int SinglePassFilter(unsigned long code, EXCEPTION_POINTERS* ep)
++        {
++            if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR && code != EXCEPTION_ILLEGAL_INSTRUCTION) {
++                return EXCEPTION_CONTINUE_SEARCH;
++            }
++
++            const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
++            wxl::Log("[Shader23] exception 0x%08lX at %p inside the single pass draw (fault address 0x%llX): single pass switched off, falling back to one pass per layer", code,
++                     rec->ExceptionAddress, rec->NumberParameters >= 2 ? static_cast<unsigned long long>(rec->ExceptionInformation[1]) : 0ull);
++            return EXCEPTION_EXECUTE_HANDLER;
++        }
++#endif
++
++        bool SinglePassGuardEnabled()
++        {
++            static const bool enabled = wxl::ini::GetBool("WMO", "Shader23SinglePassGuard", true);
++            return enabled;
++        }
++
++        bool GuardedSinglePass(GroupData& gd, const CMapObjGroup* group, uint32_t mask, bool lit, LitSlot* slot, CGxTex* const* gxTex, CGxShader* blend, CGxBatch& draw)
++        {
++#ifdef _MSC_VER
++            if (SinglePassGuardEnabled()) {
++                __try {
++                    return DrawSinglePass(gd, group, mask, lit, slot, gxTex, blend, draw);
++                } __except (SinglePassFilter(GetExceptionCode(), GetExceptionInformation())) {
++                    s_faulted = true;
++                    s_blendShader = nullptr;
++                    RestoreFixedFunction();
++                    return false;
++                }
++            }
++#endif
++            return DrawSinglePass(gd, group, mask, lit, slot, gxTex, blend, draw);
++        }
++
+         void AsyncFailedCallback(CAsyncObject* object)
+         {
+             void* buffer = object->m_buffer;
+@@ -1208,51 +1454,8 @@
+         CGxShader* blend = BlendShader();
+ 
+         if (blend && (!lit || slot)) {
+-            CGxBuf* geom = BlendGeometry(gd, group, mask);
+-            CGxBuf* col = geom ? (lit ? LitColorBuffer(gd, *slot) : BaseColorBuffer(gd, group)) : nullptr;
+-
+-            if (geom && col) {
+-                // a layer the material does not have still needs a texture bound (its weight is 0): reuse a present one
+-                CGxTex* anyTex = nullptr;
+-
+-                for (uint32_t k = 0; k < S23_LAYERS && !anyTex; k++) {
+-                    anyTex = gxTex[k];
+-                }
+-
+-                for (uint32_t k = 0; k < S23_LAYERS; k++) {
+-                    CGxTex* tex = gxTex[k] ? gxTex[k] : anyTex;
+-                    GxTexSetWrap(tex, GxTex_Wrap, GxTex_Wrap); // the layers tile
+-                    g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_Texture0 + k), tex);
+-                }
+-
+-                // the shader reads UV set k as texture coordinate k (and the weights as 4 and 5): plain pass through
+-                for (uint32_t tmu = 1; tmu <= 5; tmu++) {
+-                    g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TextureShader0 + tmu), 0);
+-                    g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TexGen0 + tmu), 0);
+-                    g_theGxDevicePtr->RsSet(static_cast<EGxRenderState>(GxRs_TextureCoord0 + tmu), static_cast<int32_t>(tmu));
+-                }
+-
+-                g_theGxDevicePtr->RsSet(GxRs_PixelShader, static_cast<void*>(blend));
+-                g_theGxDevicePtr->RsSet(GxRs_BlendingMode, static_cast<int32_t>(GxBlend_Opaque));
+-
+-                const uint32_t stride = static_cast<uint32_t>(sizeof(BlendVertex));
+-                const CGxVertexAttrib geomAttribs[7] = {
+-                    { GxVA_Position, 4, static_cast<uint32_t>(offsetof(BlendVertex, pos)), stride },
+-                    { GxVA_TexCoord0, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv)), stride },
+-                    { GxVA_TexCoord1, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + sizeof(C2Vector)), stride },
+-                    { GxVA_TexCoord2, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + 2 * sizeof(C2Vector)), stride },
+-                    { GxVA_TexCoord3, 3, static_cast<uint32_t>(offsetof(BlendVertex, uv) + 3 * sizeof(C2Vector)), stride },
+-                    { GxVA_TexCoord4, 3, static_cast<uint32_t>(offsetof(BlendVertex, w)), stride },
+-                    { GxVA_TexCoord5, 3, static_cast<uint32_t>(offsetof(BlendVertex, w) + sizeof(C2Vector)), stride }
+-                };
+-                const CGxVertexAttrib colorAttrib = { GxVA_Color0, 0, 0, static_cast<uint32_t>(sizeof(CImVector)) };
+-
+-                g_theGxDevicePtr->PrimVertexFormat(geom, geomAttribs, 7);
+-                g_theGxDevicePtr->PrimVertexFormat(col, &colorAttrib, 1);
+-                g_theGxDevicePtr->PrimVertexMask((1u << GxVA_Position) | (1u << GxVA_Color0) | (0x3Fu << GxVA_TexCoord0));
+-                g_theGxDevicePtr->Draw(&draw, 1);
+-                drawn = true;
+-            }
++            Mark("DrawBatch", mask, gd.first, gd.count, group);
++            drawn = GuardedSinglePass(gd, group, mask, lit, slot, gxTex, blend, draw);
+         }
+ 
+         for (uint32_t k = 0; k < S23_LAYERS && !drawn; k++) {
+diff --git a/Engine/Source/WXL/Crash.cpp b/Engine/Source/WXL/Crash.cpp
+--- a/Engine/Source/WXL/Crash.cpp
++++ b/Engine/Source/WXL/Crash.cpp
+@@ -99,6 +99,8 @@
+             }
+         }
+ 
++        void (*g_contextCallback)() = nullptr;
++
+         LONG CALLBACK Handler(PEXCEPTION_POINTERS info)
+         {
+             const EXCEPTION_RECORD* rec = info->ExceptionRecord;
+@@ -134,6 +136,11 @@
+                             static_cast<unsigned long long>(rec->ExceptionInformation[1]));
+             }
+ 
++            if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
++            {
++                if (void (*callback)() = g_contextCallback) callback();
++            }
++
+             void* frames[32] = {};
+             const USHORT count = CaptureStackBackTrace(1, 32, frames, nullptr);
+             for (USHORT i = 0; i < count; ++i)
+@@ -146,6 +153,11 @@
+         }
+     }
+ 
++    void SetCrashContextCallback(void (*callback)())
++    {
++        g_contextCallback = callback;
++    }
++
+     void InstallCrashLogger()
+     {
+         static bool s_done = false;
+@@ -161,6 +173,7 @@
+ namespace wxl
+ {
+     void InstallCrashLogger() {}
++    void SetCrashContextCallback(void (*)()) {}
+ }
+ 
+ #endif
+diff --git a/Engine/Source/WXL/Crash.h b/Engine/Source/WXL/Crash.h
+--- a/Engine/Source/WXL/Crash.h
++++ b/Engine/Source/WXL/Crash.h
+@@ -13,4 +13,12 @@
+      * distinct faulting address is logged only a limited number of times and marked as possibly handled.
+      */
+     void InstallCrashLogger();
++
++    /**
++     * @brief Registers a function the crash logger calls when it logs an access violation, right after the faulting address.
++     *
++     * Lets a module add its own context (for example the last steps it took) to the crash record. The function runs inside
++     * the exception handler: it must only read plain memory and write log lines.
++     */
++    void SetCrashContextCallback(void (*callback)());
+ }
