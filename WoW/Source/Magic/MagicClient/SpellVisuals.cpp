@@ -1,4 +1,5 @@
 #include "SpellVisuals.h"
+#include "Engine/Source/WXLApi/SpellVisualRender.h"
 #include <new>
 #include <typeinfo>
 #include "Engine/Source/Base/CDataAllocator.h"
@@ -296,6 +297,7 @@ void SpellVisualsInitialize() {
 // VERIFY: 1702458f manual
 // OFFSET: 0x007FC9F0
 void SpellVisualsClear() {
+    wxl::api::spellvisualhost::Reset();   // WXL: the effects are going away with the world: the spell visual extra module forgets them
     s_lightningObjects.Clear();
 
     BlizzardObject* object;
@@ -692,6 +694,7 @@ void SpellVisualsGetMountTransitionTransform(const MountTransitionObject* transi
 // OFFSET: 0x007FCA30
 void SpellVisualsTick() {
     uint32_t time = OsGetAsyncTimeMs();
+    wxl::api::spellvisualhost::Tick(time);   // WXL: the spell visual extra module's per-frame tick
     LightningObject* lightning = s_lightningObjects.Head();
 
     while (!s_lightningObjects.IsEnd(lightning)) {

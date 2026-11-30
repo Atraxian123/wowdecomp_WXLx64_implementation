@@ -1,0 +1,17 @@
+# SpellVisualExtra.csv: put it in the WXL folder beside the client executable (WXL\SpellVisualExtra.csv; the name can be changed
+# with [SpellVisualExtra] File). Read again whenever it is saved. See SpellVisualExtra.md.
+#
+# One line per SpellVisual.dbc id (the SpellVisualID of the spell in Spell.dbc). Every other column is a SpellVisualKit.dbc id;
+# 0 or empty = no kit for that moment. The separator can be ';', ',' or a tab.
+#
+# TargetPrecastKit      drawn on the target(s) of the spell while the caster is precasting (the cast bar filling)
+# TargetCastKit         drawn once on every unit the spell hit, when it goes off
+# TargetChannelKit      drawn on the target of the channel while the caster is channeling
+# TargetPrecastAreaKit  drawn on the target area (the ground point, else under the target, else around the caster) while the
+#                       caster is precasting, like the area kit of Blizzard or Consecration
+#
+# Examples (these ids are placeholders, replace them):
+#   100001;5001;5002;0;0        a kit on the target while the caster casts and another when the spell lands
+#   100002;0;0;5003;0           a kit on the target of a channel
+#   100003;0;0;0;5004           a ground kit under a spell's area while it is cast
+ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit

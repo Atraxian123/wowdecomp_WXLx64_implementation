@@ -84,6 +84,8 @@ the world frame it acts at). It starts only with `[Water] Enabled=1`.
 The listfile (`Engine/Source/WXLModules/Listfile`) is the fourth module: a file id -> path service (`"wxl.listfile.v1"`, `wxl_listfile_api.h`) other modules call.
 The modern M2 reader (`Engine/Source/WXLModules/ModernM2`) is the fifth: the client's M2 loader calls it through `"wxl.modernm2.v1"` (`wxl_modernm2_api.h`) at the load steps of `CM2Shared`, handing it the memory it may use (`WxlM2Alloc`); it names `TXID` textures through the listfile service.
 
+The spell visual extra module (`Engine/Source/WXLModules/SpellVisualExtra`) draws extra `SpellVisualKit.dbc` kits on the targets of a spell from a `SpellVisualExtra.csv` sidecar. It reads the casting units, a cast's targets and radii through the spell area members of the table, and plays and clears kits through `spellVisualPlayKit` / `spellVisualClearKit` (the client's own kit player, `WXLApi/SpellVisualHost.cpp`); the core calls its tick once per frame (`setSpellVisualTicker`).
+
 ### Moving code that was written inside the client
 
 `wxl_module.hpp` is a header-only C++ layer over the table that keeps the names the in-tree code used

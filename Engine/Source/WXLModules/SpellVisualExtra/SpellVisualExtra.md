@@ -1,0 +1,127 @@
+# Spell visual extra (`wxl_spellvisualextra.dll`)
+
+Draws **extra spell visual kits on the targets of a spell**, from a sidecar file, without touching the DBCs. The client plays a spell's
+visuals as *kits*: `SpellVisual.dbc` points to `SpellVisualKit.dbc` rows by moment (precast, cast, state ...), and each kit points to
+`SpellVisualEffectName.dbc` rows that name a model and its scale. The client already draws a spell's own kits on its **caster** and
+its impact kit on the targets. This module adds kits on the **targets** at moments the DBC has no column for.
+
+## The sidecar: `SpellVisualExtra.csv`
+
+Put it in `<client folder>\WXL\` (or beside the client executable). It is read again whenever it is saved, no restart needed.
+
+| Column | Kit drawn | When | Where |
+|---|---|---|---|
+| `ID` | | | a `SpellVisual.dbc` id (the `SpellVisualID` of the spell in `Spell.dbc`) |
+| `TargetPrecastKit` | looping | while the caster is precasting (the cast bar is filling); removed when the cast ends | on the target of the cast |
+| `TargetCastKit` | once | when the spell goes off (`SMSG_SPELL_GO`) | on **every unit the spell hit** |
+| `TargetChannelKit` | looping | while the caster channels; removed when the channel ends | on the target of the channel |
+| `TargetPrecastAreaKit` | looping | while the caster is precasting; removed when the cast ends | on the target area (ground kit, see below) |
+
+Each kit column holds a `SpellVisualKit.dbc` id; **0 or empty means no kit**. A row whose kit columns are all empty is ignored.
+The file may have a header line (names in any order and any case, `Target_Precast_Kit` works too) or none (then the order is the one
+above). The separator is `;`, `,` or a tab, taken from the first line. Lines starting with `#` or `//` and empty lines are skipped.
+Numbers are decimal or `0x` hex. A bad cell is read as "no kit" and a bad row is skipped; each one is named in `WXL.log` with its line
+number. A kit id that `SpellVisualKit.dbc` does not have is logged once and draws nothing.
+
+The row of a spell is found through its SpellVisual ids: `Spell.dbc` keeps two (`SpellVisualID[0]`, `[1]`) and the first one that has
+a row in the sidecar is used.
+
+```csv
+ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit
+100001;5001;5002;0;0
+100002;0;0;5003;0
+100003;0;0;0;5004
+```
+
+### Who is "the target"
+
+* **Precast**: the unit the cast is aimed at. A cast with no target at all (a self buff, an aura around the caster) is aimed at the
+  caster, so the kit is drawn on the caster. A ground-targeted cast (Blizzard, Flamestrike) has no unit target: no unit kit.
+* **Cast**: the units in the spell-go packet's hit list, at most `MaxTargets` (16) per cast. Units the spell missed get nothing.
+* **Channel**: the channel's target object. It follows the target if it changes; nothing is drawn for a channel without one.
+* **Target area**: the ground point of the cast if it has one; else the spot where the target unit stands when the precast begins; else
+  around the caster. The kit is placed once and does not follow a moving target.
+
+All casters are looked at: the active player, other players, NPCs. `Own` and `Others` choose which.
+
+### The target area kit
+
+It is drawn like the area kit of a dynamic object (Blizzard, Consecration, Death and Decay): a **world effect** placed on the ground.
+Use a kit whose **world effect** (`WorldEffect`) or **base effect** column is set. When the spell has an area radius, every ground effect
+of the kit is **scaled to cover that radius**, exactly as a dynamic object is: the model is scaled by `radius / the model's own bounding
+radius` (or `radius / AreaEffectSize` of the effect name if the model has none), times the effect name's `Scale`. Without a radius the model
+is drawn at the `Scale` of the effect name. Effects of the kit that
+attach to a unit's bones (head, chest, hands, weapons) would attach to the caster; leave those columns empty in an area kit.
+
+### What a kit may contain
+
+The module plays the kit with the client's own kit player, so models, scales, attachments, particles, **sounds and camera shakes** are
+the ones the DBCs say. One thing is left out on purpose: the kit's **animation ids** (`StartAnimID`, `AnimID`) are never played, because
+they are the caster's cast animations and would otherwise be played by every target.
+
+## Settings (`WXL\WXLSetup.ini`)
+
+```ini
+[SpellVisualExtra]
+Enabled=1            ; 0 = draw nothing (the sidecar is still read)
+File=SpellVisualExtra.csv
+Own=1                ; the active player's casts
+Others=1             ; every other visible unit's casts
+Precast=1            ; TargetPrecastKit
+Cast=1               ; TargetCastKit
+Channel=1            ; TargetChannelKit
+Area=1               ; TargetPrecastAreaKit
+PollMs=33            ; how often the casting units are looked at
+MaxEffects=64        ; looping kits drawn at the same time; more are skipped (logged)
+MaxTargets=16        ; units one cast's cast kit is drawn on
+DecayOnClear=1       ; 1 = a kit's model plays its decay animation when the kit is taken off; 0 = it vanishes at once
+Debug=0              ; 1 = log what is decided and what the client answered (see "When a kit does not show")
+```
+
+Saved while the client runs, the ini is read again. With no sidecar, or an empty one, the module costs one comparison per frame.
+Everything is logged under the category `SVX` (WXL.log is itself opt-in: `[Log] Enabled=1`).
+
+## Things to know
+
+* A cast's precast is **while its cast bar runs**: the kits come off when the bar's end time passes (the client can keep a unit's
+  casting spell set a little longer), when the cast is stopped or goes off, or when the client drops the cast's targets. A pushback does
+  not restart the kits. The same goes for a channel and its end time.
+* **Decay animations.** When a looping kit is taken off (the cast bar ends, the channel ends, the target changes), a model that has a decay
+  animation (sequence 159 in the M2) plays it and goes when it ends, the way the client ends a spell's effects when its aura fades; a model
+  without one goes at once. `DecayOnClear=0` makes every kit vanish at once. A one-shot kit (`TargetCastKit`) is not taken off: it ends
+  by itself, with its decay animation if it has one.
+* A kit's **character procedures** (the `CharProc` columns of `SpellVisualKit.dbc`: a tint, an alpha fade ...) live on the unit, apart
+  from its effects. They are released with the kit, by spell id as the client does it, so if the client itself tints or fades that unit
+  for the same spell, that goes too. A flash and a sheathe change a spell's attributes ask for are not undone: they end by themselves.
+* The first time a kit is played the log says what it holds (`SpellVisualKit N holds: effect names ... character procedures ...`).
+* The looping kits are taken off by **kit id and spell id**: the module removes the effects of that kit that belong to that spell from
+  that unit. A kit that the client itself plays for the same spell on the same unit would be removed with it, so use a kit of your own.
+* The cast kit starts when the client handles the spell-go packet, not when a missile lands.
+* The precast and area kits start once the client knows the cast's targets (a poll or two after the cast starts).
+* When the world is left (loading screen, logout) the module forgets what it played: the effects are gone with their objects.
+* A fault inside the client's kit code is caught, logged and the kit is skipped; a fault inside the module itself switches it off for
+  the session (logged).
+
+## When a kit does not show
+
+Set `[SpellVisualExtra] Debug=1` and cast the spell; `WXL.log` (`[Log] Enabled=1`) then has `SVX` lines that follow the cast:
+`precast begins`, `targets: flags ... object ... ground point ...` (what the client knows of the cast), the area found, and for each
+kit `play kit N ...: handed to the client` or `REFUSED` with the reason on the line before. Typical causes:
+
+* **No `SVX` line for the spell at all**: the sidecar has no row for the spell's SpellVisual ids (check `ID` against `SpellVisualID` in
+  `Spell.dbc`), the kit column is empty, or the switch for that moment (`Precast`, `Area` ...) is 0.
+* **`was played but created no effect on the ground`**: the kit has no world effect (or base effect) in `SpellVisualKit.dbc`, or its
+  effect name has no model. A ground kit is placed with those only; head, chest and hand effects are not placed on the ground.
+* **`target area NOT FOUND`**: the cast has no ground point and the client has no position for its target.
+* **`the client does not know the cast's targets yet`** repeating until the cast ends: the cast has no pending data (some casts of
+  other units); the precast and area kits need it.
+* **`kit ... is not in SpellVisualKit.dbc`**: the id is wrong for this client's DBC.
+
+## How it fits the client
+
+The module is a DLL built against `Engine/Source/WXL/Sdk` only. It reads what the spell area module reads (`spellAreaCasters`,
+`spellAreaPendingCast`, `spellAreaEffects`, `spellAreaObjectPose`) and uses six more members of the API table
+(`spellVisualIds`, `spellVisualKitExists`, `spellVisualPlayKit`, `spellVisualClearKit`, `spellVisualGoEvents`, `setSpellVisualTicker`),
+implemented in `Engine/Source/WXLApi/SpellVisualHost.cpp`. The core calls the module's tick once per frame from `SpellVisualsTick`,
+and notes the units hit by a spell in `PendingSpellCast::OnSpellGo`. `Tools/WxlModuleTest/run_spell_visual_extra_tests.sh` builds the
+module and tests it off Windows against a fake core.

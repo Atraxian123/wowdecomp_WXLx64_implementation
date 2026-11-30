@@ -429,6 +429,57 @@ typedef struct WxlSpellAreaAura
  * drawn twice). Draw from it with spellAreaDraw, nowhere else. */
 typedef void (*WxlSpellAreaRenderFn)(void* user, uint32_t triFlags, uint32_t projectFlags, uint32_t nowMs);
 
+/* ---- engine access for the spell visual extra module ------------------------------------------------------------ */
+/* The client plays a spell's visuals as "kits": rows of SpellVisualKit.dbc that name models for the head, chest, hands, the
+ * ground ... (SpellVisualEffectName.dbc gives each its file and scale). The module decides which kit goes on which unit or
+ * ground point and when; the core plays and clears it with the client's own kit code, so models, scales, attachments,
+ * animations and sounds are exactly what the DBCs say. Guids are the game's 64-bit guids. */
+/* The client's kit types (SPELL_VISUAL_KIT_TYPE) a module may ask for. They decide how long the effects live. */
+#define WXL_SPELLVISUAL_KIT_ONCE       0u   /* plays once and fades, on a unit (what a cast kit does) */
+#define WXL_SPELLVISUAL_KIT_AREA_ONCE  3u   /* plays once and fades, at a ground point */
+#define WXL_SPELLVISUAL_KIT_LOOP       4u   /* loops until cleared, on a unit (what a precast kit does) */
+#define WXL_SPELLVISUAL_KIT_AREA_LOOP  7u   /* loops until cleared, at a ground point */
+#define WXL_SPELLVISUAL_MAX_HITS       32
+/* spellVisualClearKitEx flags */
+#define WXL_SPELLVISUAL_CLEAR_DECAY    0x1u /* an effect whose model has a decay animation plays it before it goes (what the client does when
+                                               an aura ends); without it every effect vanishes at once */
+/* spellVisualPlayKit's request. The effects belong to `hostGuid`'s object (they are drawn on it and die with it). With
+ * atPosition = 0 they are drawn on that object: a unit's head, hands, base ... With atPosition = 1 they are drawn at pos
+ * (world coordinates) and `hostGuid` is only the object that carries them (use the caster). The kit's own animation ids are
+ * never played: they belong to the caster of a spell, not to its targets. */
+typedef struct WxlSpellVisualPlay
+{
+    uint32_t structSize;        /* sizeof(WxlSpellVisualPlay), set by the caller */
+    uint32_t spellId;           /* the spell the kit is played for (the sound, flags and clearing key on it) */
+    uint32_t kitId;             /* SpellVisualKit.dbc id */
+    uint32_t kitType;           /* WXL_SPELLVISUAL_KIT_* */
+    uint64_t hostGuid;
+    uint32_t atPosition;
+    float    pos[3];
+    float    radius;            /* ground kits: yards. The kit's effects on the ground are scaled so their model covers this radius,
+                                   the way a dynamic object (Blizzard, Consecration) is: radius over the model's bounding radius
+                                   (or the effect name's AreaEffectSize), times the effect name's scale. 0 = no scaling */
+    uint32_t reserved;
+} WxlSpellVisualPlay;
+/* A spell that has just gone off (SMSG_SPELL_GO), with the units it hit. The core keeps the last 64. sequence counts up from 1. */
+typedef struct WxlSpellVisualGoEvent
+{
+    uint64_t sequence;
+    uint64_t casterGuid;
+    uint64_t objectTarget;      /* what the cast was aimed at, 0 for none */
+    uint32_t spellId;
+    uint32_t targetFlags;       /* WXL_SPELLAREA_TARGET_DEST set: dest is the ground point */
+    float    dest[3];
+    uint32_t atMs;              /* the client's millisecond clock when the packet was handled */
+    uint32_t casterIsPlayer;    /* 1 when the caster is the active player */
+    uint32_t hitCount;          /* entries used in hit[] (the packet's hit targets, at most WXL_SPELLVISUAL_MAX_HITS) */
+    uint32_t reserved;
+    uint64_t hit[WXL_SPELLVISUAL_MAX_HITS];
+} WxlSpellVisualGoEvent;
+/* The module's per-frame tick, called once per frame from the client's spell visual update with the client's millisecond
+ * clock. reset = 1 instead when the world is being left (loading screen, logout): the effects are gone with their objects, so
+ * the module forgets what it played and calls nothing back. Everything else of the module runs from here. */
+typedef void (*WxlSpellVisualTickFn)(void* user, uint32_t nowMs, uint32_t reset);
 /* ---- the table -------------------------------------------------------------------------------- */
 
 typedef struct WxlApi
@@ -634,6 +685,25 @@ typedef struct WxlApi
     /* The auras of the visible units whose spell casts another periodically, up to `max`, returned as the count.
      * Check WXL_API_HAS(api, spellAreaTriggerAuras) once. */
     uint32_t (*spellAreaTriggerAuras)(WxlSpellAreaAura* out, uint32_t max);
+    /* ---- engine access for the spell visual extra module: check WXL_API_HAS(api, setSpellVisualTicker) once ---- */
+    /* The SpellVisual.dbc ids of a spell (Spell.dbc SpellVisualID[0..1]); out2 receives both, 0 for none. Returns how many
+     * are not 0. */
+    uint32_t (*spellVisualIds)(uint32_t spellId, uint32_t* out2);
+    /* 1 when SpellVisualKit.dbc has the row. */
+    int      (*spellVisualKitExists)(uint32_t kitId);
+    /* Plays a kit with the client's own code (see WxlSpellVisualPlay). 1 when the request was valid and the kit was handed to
+     * the client, 0 when the spell, the kit or the object is not there. */
+    int      (*spellVisualPlayKit)(const WxlSpellVisualPlay* play);
+    /* Removes the effects of that kit and spell from the object's effect list. Returns how many were removed (0 when the
+     * object is gone: its effects went with it). Only effects with that kit id and spell id are touched. */
+    int      (*spellVisualClearKit)(uint64_t hostGuid, uint32_t spellId, uint32_t kitId);
+    /* The spells that went off after `afterSequence` (0 for all that are kept), oldest first, up to `max`; returns the count. */
+    uint32_t (*spellVisualGoEvents)(uint64_t afterSequence, WxlSpellVisualGoEvent* out, uint32_t max);
+    /* The one tick the client calls (see WxlSpellVisualTickFn); a later call replaces the earlier, NULL removes it. */
+    void     (*setSpellVisualTicker)(WxlSpellVisualTickFn fn, void* user);
+    /* spellVisualClearKit with flags (WXL_SPELLVISUAL_CLEAR_*). With flags 0 it is spellVisualClearKit. Added after the first release
+     * of the spell visual members: check WXL_API_HAS(api, spellVisualClearKitEx) and fall back to spellVisualClearKit. */
+    int      (*spellVisualClearKitEx)(uint64_t hostGuid, uint32_t spellId, uint32_t kitId, uint32_t flags);
 } WxlApi;
 
 #define WXL_API_HAS(api, member) \

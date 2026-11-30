@@ -13,6 +13,7 @@ Modules ported and credits:
 
 Additional things:
 - Spell AoE indicators (WIP, but serviceable at the moment)
+- Extra spell visuals through a `SpellVisualExtra.csv` sidecar (module `wxl_spellvisualextra.dll`): per SpellVisual.dbc id, SpellVisualKit.dbc kits drawn on the targets while the caster precasts, when the spell goes off, while it channels, and on the target area during the precast. See `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`
 - Item model physics through individual .phy2 files (you can extract .phy2 files by using this extractor https://github.com/Atraxian123/WoW_Phys_Extractor_Phy2 on unconverted RETAIL models and placing them in thesame folder as the converted model)
 - Physics override by item or creature display ID
 - configurable items physics through WXLSettings.ini

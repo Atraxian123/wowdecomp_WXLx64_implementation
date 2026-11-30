@@ -1,0 +1,384 @@
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -52,6 +52,7 @@
+             bool        cast       = true;     // TargetCastKit
+             bool        channel    = true;     // TargetChannelKit
+             bool        area       = true;     // TargetPrecastAreaKit
++            bool        debug      = false;    // log what is decided and what the client answered (Debug=1)
+             int         pollMs     = 33;       // how often the casters are looked at
+             int         maxEffects = 64;       // kits drawn at the same time (the looping ones); one-shot kits are not counted
+             int         maxTargets = 16;       // units a single spell's cast kit is drawn on
+@@ -61,11 +62,12 @@
+         // A kit the module has played and must take off again: it belongs to `host`'s object.
+         struct Played { uint64_t host; uint32_t spell; uint32_t kit; };
+ 
+-        // One cast being watched (a caster, its spell and the time it began identify it: a second cast is a new one).
++        // One cast being watched: a caster and its spell. A pushback moves the cast's start and end, so neither identifies it;
++        // a new cast of the same spell is told by starting after the old one's end.
+         struct CastState
+         {
+             uint64_t caster = 0;
+-            uint32_t spell = 0, startMs = 0;
++            uint32_t spell = 0, endMs = 0;
+             bool     unitDone = false, areaDone = false;   // each kit is played once per cast, when the cast's targets are known
+             uint32_t seen = 0;
+             std::vector<Played> played;
+@@ -94,6 +96,12 @@
+ 
+         const WxlApi* Api() { return wxl::module::Api(); }
+ 
++        // The decisions and what the client answered, when [SpellVisualExtra] Debug=1.
++        template <typename... Args> void Dbg(const char* fmt, Args... args)
++        {
++            if (g_cfg.debug) wxl::LogCat(kLog, fmt, args...);
++        }
++
+         // ------------------------------------------------------------------------------------------ files and ini
+         bool FolderPath(const std::string& name, char* path, size_t cap)
+         {
+@@ -147,6 +155,7 @@
+             c.cast       = IniInt("Cast", 1) != 0;
+             c.channel    = IniInt("Channel", 1) != 0;
+             c.area       = IniInt("Area", 1) != 0;
++            c.debug      = IniInt("Debug", 0) != 0;
+             c.pollMs     = std::max(0, std::min(500, IniInt("PollMs", c.pollMs)));
+             c.maxEffects = std::max(1, std::min(512, IniInt("MaxEffects", c.maxEffects)));
+             c.maxTargets = std::max(1, std::min(static_cast<int>(WXL_SPELLVISUAL_MAX_HITS), IniInt("MaxTargets", c.maxTargets)));
+@@ -263,14 +272,22 @@
+                 p.pos[0] = pos[0]; p.pos[1] = pos[1]; p.pos[2] = pos[2];
+                 p.radius = radius;
+             }
+-            if (!Api()->spellVisualPlayKit(&p)) return false;
++            const int ok = Api()->spellVisualPlayKit(&p);
++            Dbg("play kit %u (type %u) of spell %u on %llx%s: %s", kit, type, spell, static_cast<unsigned long long>(host),
++                pos ? " at the ground point" : "", ok ? "handed to the client" : "REFUSED by the core (see the SVX lines above it)");
++            if (!ok) return false;
+             track.push_back({ host, spell, kit });
+             return true;
+         }
+ 
+         void ClearPlayed(std::vector<Played>& track)
+         {
+-            for (const Played& p : track) Api()->spellVisualClearKit(p.host, p.spell, p.kit);
++            for (const Played& p : track)
++            {
++                const int removed = Api()->spellVisualClearKit(p.host, p.spell, p.kit);
++                Dbg("clear kit %u of spell %u on %llx: %d effect(s) removed%s", p.kit, p.spell, static_cast<unsigned long long>(p.host), removed,
++                    removed ? "" : " (none left: the object is gone or the effects ended by themselves)");
++            }
+             track.clear();
+         }
+ 
+@@ -289,24 +306,32 @@
+         }
+ 
+         // ------------------------------------------------------------------------------------------ precast
+-        CastState* FindCast(uint64_t caster, uint32_t spell, uint32_t startMs)
++        CastState* FindCast(uint64_t caster, uint32_t spell)
+         {
+-            for (CastState& c : g_casts) if (c.caster == caster && c.spell == spell && c.startMs == startMs) return &c;
++            for (CastState& c : g_casts) if (c.caster == caster && c.spell == spell) return &c;
+             return nullptr;
+         }
+ 
+         void StartCastKits(const WxlSpellAreaCaster& c, const Row& row, CastState& st, bool wantUnit, bool wantArea)
+         {
+             WxlSpellAreaPending p = {};
+-            if (!Api()->spellAreaPendingCast(c.guid, c.castSpell, &p)) return;   // the client does not know the targets yet: next poll
++            if (!Api()->spellAreaPendingCast(c.guid, c.castSpell, &p))
++            {
++                Dbg("spell %u of %llx: the client does not know the cast's targets yet, trying again", c.castSpell, static_cast<unsigned long long>(c.guid));
++                return;                                                           // not known yet: next poll
++            }
+             const bool dest = (p.targetFlags & WXL_SPELLAREA_TARGET_DEST) != 0;
++            Dbg("spell %u of %llx: targets: flags 0x%x, object %llx, ground point %s (%.1f, %.1f, %.1f); row: precast %u, area %u", c.castSpell,
++                static_cast<unsigned long long>(c.guid), p.targetFlags, static_cast<unsigned long long>(p.objectTarget), dest ? "yes" : "no", p.dest[0], p.dest[1], p.dest[2],
++                row.precast, row.area);
+ 
+             if (wantUnit && !st.unitDone)
+             {
+                 st.unitDone = true;
+                 // the unit the cast is aimed at; a cast with no target at all (a self buff, an area around the caster) is aimed at the caster
+                 const uint64_t target = p.objectTarget ? p.objectTarget : (dest ? 0 : c.guid);
+-                if (target && KitUsable(row.precast, c.castSpell))
++                if (!target) Dbg("spell %u: a ground cast has no unit target: no precast kit", c.castSpell);
++                else if (KitUsable(row.precast, c.castSpell))
+                     PlayTracked(st.played, target, c.castSpell, row.precast, WXL_SPELLVISUAL_KIT_LOOP, nullptr, 0.0f);
+             }
+ 
+@@ -318,11 +343,20 @@
+                 bool placed = false;
+                 if (dest) { pos[0] = p.dest[0]; pos[1] = p.dest[1]; pos[2] = p.dest[2]; placed = true; }
+                 else placed = Api()->spellAreaObjectPose(p.objectTarget ? p.objectTarget : c.guid, pos, &facing) != 0;
++                const float radius = AreaRadius(c.castSpell, c.guid);
++                Dbg("spell %u: target area %s at (%.1f, %.1f, %.1f), radius %.1f", c.castSpell, placed ? "found" : "NOT FOUND (no ground point, no pose of the target)", pos[0], pos[1], pos[2], radius);
+                 if (placed && KitUsable(row.area, c.castSpell))
+-                    PlayTracked(st.played, c.guid, c.castSpell, row.area, WXL_SPELLVISUAL_KIT_AREA_LOOP, pos, AreaRadius(c.castSpell, c.guid));
++                    PlayTracked(st.played, c.guid, c.castSpell, row.area, WXL_SPELLVISUAL_KIT_AREA_LOOP, pos, radius);
+             }
+         }
+ 
++        // True while the client still has the cast's targets: a cast whose pending data is gone was stopped, failed or has gone off.
++        bool CastStillPending(const WxlSpellAreaCaster& c)
++        {
++            WxlSpellAreaPending p = {};
++            return Api()->spellAreaPendingCast(c.guid, c.castSpell, &p) != 0;
++        }
++
+         void HandleCast(const WxlSpellAreaCaster& c, uint32_t nowMs)
+         {
+             const Row* row = RowFor(c.castSpell);
+@@ -330,15 +364,34 @@
+             const bool wantArea = g_cfg.area && row && row->area;
+             if (!wantUnit && !wantArea) return;
+ 
+-            CastState* st = FindCast(c.guid, c.castSpell, c.castStartMs);
++            // The client leaves a unit's casting spell set until something clears it, so "casting" is "the cast bar has not run out":
++            // a cast whose end time has passed is not in its precast any more, and its kits are taken off.
++            const bool running = static_cast<int32_t>(nowMs - c.castEndMs) < 0;
++
++            CastState* st = FindCast(c.guid, c.castSpell);
++            if (st && st->endMs && c.castStartMs >= st->endMs)    // the same spell cast again, after the earlier cast ended
++            {
++                Dbg("spell %u of %llx: cast again: the earlier cast's kits are taken off first", c.castSpell, static_cast<unsigned long long>(c.guid));
++                ClearPlayed(st->played);
++                g_casts.erase(g_casts.begin() + (st - g_casts.data()));
++                st = nullptr;
++            }
++            if (!running) return;      // over: whatever it has up stays unseen this poll and is taken off below
++
+             if (!st)
+             {
+-                if (static_cast<int32_t>(c.castEndMs - nowMs) <= 0) return;      // a cast that has already run out is not started
+                 g_casts.push_back(CastState());
+                 st = &g_casts.back();
+                 st->caster = c.guid;
+                 st->spell = c.castSpell;
+-                st->startMs = c.castStartMs;
++                Dbg("spell %u of %llx: precast begins (cast bar ends in %d ms)", c.castSpell, static_cast<unsigned long long>(c.guid), static_cast<int>(c.castEndMs - nowMs));
++            }
++            st->endMs = c.castEndMs;                                // a pushback moves it
++
++            if ((st->unitDone || st->areaDone) && !CastStillPending(c))
++            {
++                Dbg("spell %u of %llx: the client dropped the cast's targets: the cast is over", c.castSpell, static_cast<unsigned long long>(c.guid));
++                return;                                             // left unseen: cleared below
+             }
+             st->seen = g_pollId;
+             if ((wantUnit && !st->unitDone) || (wantArea && !st->areaDone)) StartCastKits(c, *row, *st, wantUnit, wantArea);
+@@ -350,11 +403,13 @@
+             const Row* row = RowFor(c.channelSpell);
+             if (!g_cfg.channel || !row || !row->channel) return;
+ 
++            // like a cast, a channel is over once its end time has passed, whatever the unit still says
++            if (static_cast<int32_t>(nowMs - c.channelEndMs) >= 0) return;      // left unseen: cleared at the end of the poll
++
+             ChannelState* st = nullptr;
+             for (ChannelState& s : g_channels) if (s.caster == c.guid && s.spell == c.channelSpell) { st = &s; break; }
+             if (!st)
+             {
+-                if (static_cast<int32_t>(c.channelEndMs - nowMs) <= 0) return;
+                 g_channels.push_back(ChannelState());
+                 st = &g_channels.back();
+                 st->caster = c.guid;
+@@ -368,6 +423,7 @@
+                 ClearPlayed(st->played);
+                 st->evaluated = true;
+                 st->target = c.channelObject;
++                Dbg("spell %u of %llx: channel target %llx, channel kit %u", c.channelSpell, static_cast<unsigned long long>(c.guid), static_cast<unsigned long long>(st->target), row->channel);
+                 if (st->target && KitUsable(row->channel, c.channelSpell))
+                     PlayTracked(st->played, st->target, c.channelSpell, row->channel, WXL_SPELLVISUAL_KIT_LOOP, nullptr, 0.0f);
+             }
+@@ -402,6 +458,7 @@
+             if (!g_cfg.cast || !row || !row->cast || !KitUsable(row->cast, e.spellId)) return;
+ 
+             const uint32_t count = std::min<uint32_t>(std::min<uint32_t>(e.hitCount, WXL_SPELLVISUAL_MAX_HITS), static_cast<uint32_t>(g_cfg.maxTargets));
++            Dbg("spell %u went off: %u unit(s) hit, the cast kit %u goes on %u of them", e.spellId, e.hitCount, row->cast, count);
+             for (uint32_t i = 0; i < count; ++i)
+             {
+                 WxlSpellVisualPlay p = {};
+@@ -410,7 +467,8 @@
+                 p.kitId      = row->cast;
+                 p.kitType    = WXL_SPELLVISUAL_KIT_ONCE;
+                 p.hostGuid   = e.hit[i];
+-                Api()->spellVisualPlayKit(&p);                // plays once and fades by itself: nothing to remember
++                const int ok = Api()->spellVisualPlayKit(&p);   // plays once and fades by itself: nothing to remember
++                Dbg("cast kit %u of spell %u on %llx: %s", row->cast, e.spellId, static_cast<unsigned long long>(e.hit[i]), ok ? "handed to the client" : "REFUSED by the core");
+             }
+         }
+ 
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -73,6 +73,7 @@
+ PollMs=33            ; how often the casting units are looked at
+ MaxEffects=64        ; looping kits drawn at the same time; more are skipped (logged)
+ MaxTargets=16        ; units one cast's cast kit is drawn on
++Debug=0              ; 1 = log what is decided and what the client answered (see "When a kit does not show")
+ ```
+ 
+ Saved while the client runs, the ini is read again. With no sidecar, or an empty one, the module costs one comparison per frame.
+@@ -80,6 +81,9 @@
+ 
+ ## Things to know
+ 
++* A cast's precast is **while its cast bar runs**: the kits come off when the bar's end time passes (the client can keep a unit's
++  casting spell set a little longer), when the cast is stopped or goes off, or when the client drops the cast's targets. A pushback does
++  not restart the kits. The same goes for a channel and its end time.
+ * The looping kits are taken off by **kit id and spell id**: the module removes the effects of that kit that belong to that spell from
+   that unit. A kit that the client itself plays for the same spell on the same unit would be removed with it, so use a kit of your own.
+ * The cast kit starts when the client handles the spell-go packet, not when a missile lands.
+@@ -88,6 +92,21 @@
+ * A fault inside the client's kit code is caught, logged and the kit is skipped; a fault inside the module itself switches it off for
+   the session (logged).
+ 
++## When a kit does not show
++
++Set `[SpellVisualExtra] Debug=1` and cast the spell; `WXL.log` (`[Log] Enabled=1`) then has `SVX` lines that follow the cast:
++`precast begins`, `targets: flags ... object ... ground point ...` (what the client knows of the cast), the area found, and for each
++kit `play kit N ...: handed to the client` or `REFUSED` with the reason on the line before. Typical causes:
++
++* **No `SVX` line for the spell at all**: the sidecar has no row for the spell's SpellVisual ids (check `ID` against `SpellVisualID` in
++  `Spell.dbc`), the kit column is empty, or the switch for that moment (`Precast`, `Area` ...) is 0.
++* **`was played but created no effect on the ground`**: the kit has no world effect (or base effect) in `SpellVisualKit.dbc`, or its
++  effect name has no model. A ground kit is placed with those only; head, chest and hand effects are not placed on the ground.
++* **`target area NOT FOUND`**: the cast has no ground point and the client has no position for its target.
++* **`the client does not know the cast's targets yet`** repeating until the cast ends: the cast has no pending data (some casts of
++  other units); the precast and area kits need it.
++* **`kit ... is not in SpellVisualKit.dbc`**: the id is wrong for this client's DBC.
++
+ ## How it fits the client
+ 
+ The module is a DLL built against `Engine/Source/WXL/Sdk` only. It reads what the spell area module reads (`spellAreaCasters`,
+diff --git a/Engine/Source/WXLApi/SpellVisualHost.cpp b/Engine/Source/WXLApi/SpellVisualHost.cpp
+--- a/Engine/Source/WXLApi/SpellVisualHost.cpp
++++ b/Engine/Source/WXLApi/SpellVisualHost.cpp
+@@ -153,11 +153,29 @@
+         }
+ 
+         SpellRec spell;
+-        if (!g_spellDB.GetRecord(static_cast<int32_t>(p->spellId), &spell)) return 0;
++        if (!g_spellDB.GetRecord(static_cast<int32_t>(p->spellId), &spell))
++        {
++            if (wxl::LogThrottle("svx.play.spell", 4, 500)) wxl::LogCat("SVX", "play kit %u: spell %u is not in Spell.dbc", p->kitId, p->spellId);
++            return 0;
++        }
+         const SpellVisualKitRec* kit = g_spellVisualKitDB.GetRecord(static_cast<int32_t>(p->kitId));
+-        if (!kit) return 0;
++        if (!kit)
++        {
++            if (wxl::LogThrottle("svx.play.kit", 4, 500)) wxl::LogCat("SVX", "play kit %u (spell %u): the kit is not in SpellVisualKit.dbc", p->kitId, p->spellId);
++            return 0;
++        }
+         CGObject_C* host = Object(WOWGUID{ p->hostGuid });
+-        if (!host || !host->m_obj) return 0;
++        if (!host || !host->m_obj)
++        {
++            if (wxl::LogThrottle("svx.play.host", 4, 500)) wxl::LogCat("SVX", "play kit %u (spell %u): the object %llx is not there (out of range?)", p->kitId, p->spellId, static_cast<unsigned long long>(p->hostGuid));
++            return 0;
++        }
++        // a ground kit hangs on the caster's effect list and the client wants a unit there (CEffect::InitFromUnit)
++        if (p->atPosition && !(host->m_obj->m_type & 0x8))
++        {
++            if (wxl::LogThrottle("svx.play.unit", 4, 500)) wxl::LogCat("SVX", "play kit %u (spell %u) at a ground point: the carrying object %llx is not a unit", p->kitId, p->spellId, static_cast<unsigned long long>(p->hostGuid));
++            return 0;
++        }
+ 
+         // what the object already carries, so the effects this call adds can be told apart afterwards
+         std::vector<const CEffect*> before;
+@@ -180,16 +198,24 @@
+             return 0;
+         }
+ 
+-        // A ground kit with a radius: scale the world effect so its area size covers it, as a dynamic object (Blizzard,
+-        // Consecration) is scaled. Only effects without an area size, or that this call did not add, are left alone.
+-        if (p->atPosition && p->radius > 0.0f)
+-        {
+-            for (CEffect* e = host->m_effectList; e; e = e->m_next)
+-            {
+-                if (std::find(before.begin(), before.end(), e) != before.end()) continue;
+-                if (e->m_kitRec != kit || !e->m_effectNameRec || !(e->m_effectNameRec->m_areaEffectSize > 0.0f)) continue;
++        // What the call added to the object: a ground kit with a radius gets its world effect scaled so its area size covers it, as
++        // a dynamic object (Blizzard, Consecration) is scaled; effects without an area size, or that this call did not add, are left alone.
++        uint32_t added = 0, onGround = 0;      // effects this call created; of them, the ones placed in the world (CEffect::InitFromUnit sets 0x8000)
++        for (CEffect* e = host->m_effectList; e; e = e->m_next)
++        {
++            if (e->m_kitRec != kit || std::find(before.begin(), before.end(), e) != before.end()) continue;
++            ++added;
++            if (!(e->m_flags & 0x8000)) continue;
++            ++onGround;
++            if (p->atPosition && p->radius > 0.0f && e->m_effectNameRec && e->m_effectNameRec->m_areaEffectSize > 0.0f)
+                 e->m_wxlAreaScale = std::max(0.05f, std::min(100.0f, p->radius / e->m_effectNameRec->m_areaEffectSize));
+-            }
++        }
++        if (p->atPosition ? !onGround : !added)
++        {
++            if (wxl::LogThrottle("svx.play.none", 4, 500))
++                wxl::LogCat("SVX", "kit %u (spell %u, type %u) was played but created no effect %s", p->kitId, p->spellId, p->kitType,
++                            p->atPosition ? "on the ground: a ground kit needs a world effect (or a base effect) in SpellVisualKit.dbc, and its effect name needs a model; head, chest and hand effects are not placed on the ground"
++                                          : "(the kit names no effect for this object, or its effect names have no model)");
+         }
+         return 1;
+     }
+diff --git a/Tools/WxlModuleTest/spell_visual_extra_test.cpp b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+--- a/Tools/WxlModuleTest/spell_visual_extra_test.cpp
++++ b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+@@ -383,6 +383,57 @@
+     g_casters.clear(); Tick();
+     g_ini.erase("MaxEffects"); ++g_iniStamp; Tick(1000);
+ 
++    // 12b. when a cast is over: the cast bar running out, a pushback, a cast the client dropped, the same spell again
++    std::printf("end of a cast\n");
++    p = {}; p.objectTarget = 2; g_pending[1] = p;
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    Check(HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "a precast is up");
++    g_casters[0].castStartMs += 300; g_casters[0].castEndMs += 300;       // a pushback moves both
++    Reset(); Tick();
++    Check(g_plays.empty() && g_clears.empty(), "a pushback is the same cast: no second kit, nothing taken off");
++    g_casters[0].castEndMs = g_now - 10;                                  // the bar has run out, the unit still says it is casting
++    Reset(); Tick();
++    Check(HasClear(2, 100, 11), "the cast bar ran out while the unit still lists the spell: the kit is taken off");
++    Reset(); Tick();
++    Check(g_plays.empty(), "and it is not played again");
++    g_casters.clear(); Tick();
++
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    Check(HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "another precast is up");
++    g_pending.erase(1);                                                   // the client dropped the cast (stopped, failed, gone off)
++    Reset(); Tick();
++    Check(HasClear(2, 100, 11), "the client dropped the cast's targets while the unit still lists the spell: the kit is taken off");
++    g_casters.clear(); g_pending[1] = p; Tick();
++
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    uint32_t oldEnd = g_casters[0].castEndMs;
++    g_casters[0].castStartMs = oldEnd + 10; g_casters[0].castEndMs = oldEnd + 2010;   // the same spell, cast again after the first one ended
++    Reset(); Tick(2050);
++    Check(HasClear(2, 100, 11) && HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "the same spell cast again: the first cast's kit comes off and the new cast gets its own");
++    g_casters.clear(); Tick();
++
++    g_casters = { Caster(1, 0, 300, 5) };
++    Reset(); Tick();
++    Check(HasPlay(5, 33, WXL_SPELLVISUAL_KIT_LOOP), "a channel is up");
++    g_casters[0].channelEndMs = g_now - 10;
++    Reset(); Tick();
++    Check(HasClear(5, 300, 33), "the channel's end time passed while the unit still lists it: the kit is taken off");
++    g_casters.clear(); Tick();
++
++    // 12c. Debug=1 says what it decides
++    std::printf("debug\n");
++    g_ini["Debug"] = 1; ++g_iniStamp;
++    g_log.clear();
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick(1000);
++    Check(LogHas("precast begins") && LogHas("targets: flags") && LogHas("play kit 11"), "Debug=1: the cast, its targets and the play are logged");
++    g_casters.clear(); g_log.clear(); Tick();
++    Check(LogHas("clear kit 11 of spell 100"), "Debug=1: the clear and how many effects it removed are logged");
++    g_ini.erase("Debug"); ++g_iniStamp; Tick(1000);
++
+     // 13. leaving the world forgets without calling back
+     std::printf("world leave\n");
+     g_casters = { Caster(1, 100) };

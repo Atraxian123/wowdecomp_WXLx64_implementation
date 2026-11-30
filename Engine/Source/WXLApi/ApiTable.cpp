@@ -16,6 +16,7 @@
 #include "Engine/Source/WXLApi/ModelAccess.h"
 #include "Engine/Source/WXLApi/OutlineHost.h"
 #include "Engine/Source/WXLApi/SpellAreaHost.h"
+#include "Engine/Source/WXLApi/SpellVisualHost.h"
 #include "Engine/Source/WXLEquip/VirtualPath.hpp"
 
 #include <array>
@@ -255,6 +256,14 @@ namespace wxl::api
             &wxl::api::spellareahost::CastEvents,
             &wxl::api::spellareahost::Triggers,
             &wxl::api::spellareahost::TriggerAuras,
+            // spell visual kits for the spell visual extra module (SpellVisualHost.cpp)
+            &wxl::api::spellvisualhost::VisualIds,
+            &wxl::api::spellvisualhost::KitExists,
+            &wxl::api::spellvisualhost::PlayKit,
+            &wxl::api::spellvisualhost::ClearKit,
+            &wxl::api::spellvisualhost::GoEvents,
+            &wxl::api::spellvisualhost::SetTicker,
+            &wxl::api::spellvisualhost::ClearKitEx,
         };
     }
 

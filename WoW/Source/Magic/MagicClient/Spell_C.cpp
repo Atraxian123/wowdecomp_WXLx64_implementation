@@ -1,4 +1,5 @@
 #include "Engine/Source/WXLApi/SpellAreaRender.h"
+#include "Engine/Source/WXLApi/SpellVisualRender.h"
 #include "Spell_C.h"
 #include "WoW/Source/Magic/Types.h"
 #include "Engine/Source/Base/CDataStore.h"
@@ -1904,6 +1905,15 @@ void PendingSpellCast::OnSpellGo(CDataStore* msg) {
         wxl::api::spellareahost::NoteSpellGo(caster.m_guid, static_cast<uint32_t>(this->m_data.m_spellId), this->m_data.m_castFlags,
                                              this->m_data.m_targetFlags, (this->m_data.m_targetFlags & 0x40) ? destPos : nullptr,
                                              this->m_data.m_objectTarget.m_guid, (castFlags & 0x20000) ? delay : 0);
+
+        // WXL: the units the spell hit, for the spell visual extra module (its TargetCastKit)
+        uint64_t hitGuids[32];
+        const uint32_t hitN = hitCount < 32 ? hitCount : 32;
+        for (uint32_t i = 0; i < hitN; i++) {
+            hitGuids[i] = hits.m_data[i].m_guid;
+        }
+        wxl::api::spellvisualhost::NoteSpellGo(caster.m_guid, static_cast<uint32_t>(this->m_data.m_spellId), this->m_data.m_targetFlags,
+                                               (this->m_data.m_targetFlags & 0x40) ? destPos : nullptr, this->m_data.m_objectTarget.m_guid, hitGuids, hitN);
     }
 
     CGUnit_C* unit = static_cast<CGUnit_C*>(ClntObjMgrObjectPtr(caster, TYPEMASK_UNIT, __FILE__, __LINE__));

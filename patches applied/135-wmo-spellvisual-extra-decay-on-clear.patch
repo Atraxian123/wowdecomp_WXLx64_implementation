@@ -1,0 +1,203 @@
+diff --git a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -440,6 +440,9 @@
+ #define WXL_SPELLVISUAL_KIT_LOOP       4u   /* loops until cleared, on a unit (what a precast kit does) */
+ #define WXL_SPELLVISUAL_KIT_AREA_LOOP  7u   /* loops until cleared, at a ground point */
+ #define WXL_SPELLVISUAL_MAX_HITS       32
++/* spellVisualClearKitEx flags */
++#define WXL_SPELLVISUAL_CLEAR_DECAY    0x1u /* an effect whose model has a decay animation plays it before it goes (what the client does when
++                                               an aura ends); without it every effect vanishes at once */
+ /* spellVisualPlayKit's request. The effects belong to `hostGuid`'s object (they are drawn on it and die with it). With
+  * atPosition = 0 they are drawn on that object: a unit's head, hands, base ... With atPosition = 1 they are drawn at pos
+  * (world coordinates) and `hostGuid` is only the object that carries them (use the caster). The kit's own animation ids are
+@@ -698,6 +701,9 @@
+     uint32_t (*spellVisualGoEvents)(uint64_t afterSequence, WxlSpellVisualGoEvent* out, uint32_t max);
+     /* The one tick the client calls (see WxlSpellVisualTickFn); a later call replaces the earlier, NULL removes it. */
+     void     (*setSpellVisualTicker)(WxlSpellVisualTickFn fn, void* user);
++    /* spellVisualClearKit with flags (WXL_SPELLVISUAL_CLEAR_*). With flags 0 it is spellVisualClearKit. Added after the first release
++     * of the spell visual members: check WXL_API_HAS(api, spellVisualClearKitEx) and fall back to spellVisualClearKit. */
++    int      (*spellVisualClearKitEx)(uint64_t hostGuid, uint32_t spellId, uint32_t kitId, uint32_t flags);
+ } WxlApi;
+ 
+ #define WXL_API_HAS(api, member) \
+diff --git a/Engine/Source/WXLApi/ApiTable.cpp b/Engine/Source/WXLApi/ApiTable.cpp
+--- a/Engine/Source/WXLApi/ApiTable.cpp
++++ b/Engine/Source/WXLApi/ApiTable.cpp
+@@ -263,6 +263,7 @@
+             &wxl::api::spellvisualhost::ClearKit,
+             &wxl::api::spellvisualhost::GoEvents,
+             &wxl::api::spellvisualhost::SetTicker,
++            &wxl::api::spellvisualhost::ClearKitEx,
+         };
+     }
+ 
+diff --git a/Engine/Source/WXLApi/SpellVisualHost.h b/Engine/Source/WXLApi/SpellVisualHost.h
+--- a/Engine/Source/WXLApi/SpellVisualHost.h
++++ b/Engine/Source/WXLApi/SpellVisualHost.h
+@@ -18,6 +18,7 @@
+     int      KitExists(uint32_t kitId);
+     int      PlayKit(const WxlSpellVisualPlay* play);
+     int      ClearKit(uint64_t hostGuid, uint32_t spellId, uint32_t kitId);
++    int      ClearKitEx(uint64_t hostGuid, uint32_t spellId, uint32_t kitId, uint32_t flags);
+     uint32_t GoEvents(uint64_t afterSequence, WxlSpellVisualGoEvent* out, uint32_t max);
+     void     SetTicker(WxlSpellVisualTickFn fn, void* user);
+ }
+diff --git a/Engine/Source/WXLApi/SpellVisualHost.cpp b/Engine/Source/WXLApi/SpellVisualHost.cpp
+--- a/Engine/Source/WXLApi/SpellVisualHost.cpp
++++ b/Engine/Source/WXLApi/SpellVisualHost.cpp
+@@ -14,6 +14,7 @@
+     int      KitExists(uint32_t) { return 0; }
+     int      PlayKit(const WxlSpellVisualPlay*) { return 0; }
+     int      ClearKit(uint64_t, uint32_t, uint32_t) { return 0; }
++    int      ClearKitEx(uint64_t, uint32_t, uint32_t, uint32_t) { return 0; }
+     uint32_t GoEvents(uint64_t, WxlSpellVisualGoEvent*, uint32_t) { return 0; }
+     void     SetTicker(WxlSpellVisualTickFn, void*) {}
+     void     Tick(uint32_t) {}
+@@ -76,7 +77,7 @@
+ #endif
+         }
+ 
+-        int ClearGuarded(CGObject_C* object, int32_t kitId, uint32_t spellId)
++        int ClearGuarded(CGObject_C* object, int32_t kitId, uint32_t spellId, bool decay)
+         {
+             int removed = 0;
+ #ifdef _MSC_VER
+@@ -89,7 +90,10 @@
+                     CEffect* next = effect->m_next;       // MoveToDestroyList unlinks the effect
+                     if (effect->m_kitRec && effect->m_kitRec->m_id == kitId && effect->m_spellId == spellId)
+                     {
+-                        effect->MoveToDestroyList();
++                        // The client's own way to end a spell's effect when its aura goes: a model with a decay animation (sequence 159)
++                        // plays it and is destroyed when it ends, any other is destroyed at once. Without `decay` it is always at once.
++                        if (decay) object->OnSpellEffectClear(effect);
++                        else       effect->MoveToDestroyList();
+                         ++removed;
+                     }
+                     effect = next;
+@@ -257,10 +261,15 @@
+ 
+     int ClearKit(uint64_t hostGuid, uint32_t spellId, uint32_t kitId)
+     {
++        return ClearKitEx(hostGuid, spellId, kitId, 0);
++    }
++
++    int ClearKitEx(uint64_t hostGuid, uint32_t spellId, uint32_t kitId, uint32_t flags)
++    {
+         if (!hostGuid || !spellId || !kitId) return 0;
+         CGObject_C* object = Object(WOWGUID{ hostGuid });
+         if (!object || !object->m_obj) return 0;       // gone: its effects went with it
+-        const int removed = ClearGuarded(object, static_cast<int32_t>(kitId), spellId);
++        const int removed = ClearGuarded(object, static_cast<int32_t>(kitId), spellId, (flags & WXL_SPELLVISUAL_CLEAR_DECAY) != 0);
+         if (removed < 0)
+         {
+             if (wxl::LogThrottle("svx.clear.fault", 4, 500)) wxl::LogCat("SVX", "clearing SpellVisualKit %u of spell %u faulted inside the client", kitId, spellId);
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -52,6 +52,7 @@
+             bool        cast       = true;     // TargetCastKit
+             bool        channel    = true;     // TargetChannelKit
+             bool        area       = true;     // TargetPrecastAreaKit
++            bool        decay      = true;     // DecayOnClear: a kit's model plays its decay animation when the kit is taken off
+             bool        debug      = false;    // log what is decided and what the client answered (Debug=1)
+             int         pollMs     = 33;       // how often the casters are looked at
+             int         maxEffects = 64;       // kits drawn at the same time (the looping ones); one-shot kits are not counted
+@@ -155,6 +156,7 @@
+             c.cast       = IniInt("Cast", 1) != 0;
+             c.channel    = IniInt("Channel", 1) != 0;
+             c.area       = IniInt("Area", 1) != 0;
++            c.decay      = IniInt("DecayOnClear", 1) != 0;
+             c.debug      = IniInt("Debug", 0) != 0;
+             c.pollMs     = std::max(0, std::min(500, IniInt("PollMs", c.pollMs)));
+             c.maxEffects = std::max(1, std::min(512, IniInt("MaxEffects", c.maxEffects)));
+@@ -284,9 +286,12 @@
+         {
+             for (const Played& p : track)
+             {
+-                const int removed = Api()->spellVisualClearKit(p.host, p.spell, p.kit);
+-                Dbg("clear kit %u of spell %u on %llx: %d effect(s) removed%s", p.kit, p.spell, static_cast<unsigned long long>(p.host), removed,
+-                    removed ? "" : " (none left: the object is gone or the effects ended by themselves)");
++                // with the flag, an effect whose model has a decay animation plays it and goes when it ends; an older core only knows the plain clear
++                const uint32_t flags = g_cfg.decay ? WXL_SPELLVISUAL_CLEAR_DECAY : 0u;
++                const int removed = WXL_API_HAS(Api(), spellVisualClearKitEx) ? Api()->spellVisualClearKitEx(p.host, p.spell, p.kit, flags)
++                                                                              : Api()->spellVisualClearKit(p.host, p.spell, p.kit);
++                Dbg("clear kit %u of spell %u on %llx%s: %d effect(s) %s%s", p.kit, p.spell, static_cast<unsigned long long>(p.host), flags ? " (decay animation allowed)" : "", removed,
++                    flags ? "ended" : "removed", removed ? "" : " (none left: the object is gone or the effects ended by themselves)");
+             }
+             track.clear();
+         }
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -74,6 +74,7 @@
+ PollMs=33            ; how often the casting units are looked at
+ MaxEffects=64        ; looping kits drawn at the same time; more are skipped (logged)
+ MaxTargets=16        ; units one cast's cast kit is drawn on
++DecayOnClear=1       ; 1 = a kit's model plays its decay animation when the kit is taken off; 0 = it vanishes at once
+ Debug=0              ; 1 = log what is decided and what the client answered (see "When a kit does not show")
+ ```
+ 
+@@ -85,6 +86,10 @@
+ * A cast's precast is **while its cast bar runs**: the kits come off when the bar's end time passes (the client can keep a unit's
+   casting spell set a little longer), when the cast is stopped or goes off, or when the client drops the cast's targets. A pushback does
+   not restart the kits. The same goes for a channel and its end time.
++* **Decay animations.** When a looping kit is taken off (the cast bar ends, the channel ends, the target changes), a model that has a decay
++  animation (sequence 159 in the M2) plays it and goes when it ends, the way the client ends a spell's effects when its aura fades; a model
++  without one goes at once. `DecayOnClear=0` makes every kit vanish at once. A one-shot kit (`TargetCastKit`) is not taken off: it ends
++  by itself, with its decay animation if it has one.
+ * A kit's **character procedures** (the `CharProc` columns of `SpellVisualKit.dbc`: a tint, an alpha fade ...) live on the unit, apart
+   from its effects. They are released with the kit, by spell id as the client does it, so if the client itself tints or fades that unit
+   for the same spell, that goes too. A flash and a sheathe change a spell's attributes ask for are not undone: they end by themselves.
+diff --git a/Tools/WxlModuleTest/spell_visual_extra_test.cpp b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+--- a/Tools/WxlModuleTest/spell_visual_extra_test.cpp
++++ b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+@@ -34,7 +34,7 @@
+     WxlSpellVisualTickFn g_tick = nullptr;
+ 
+     struct PlayCall { WxlSpellVisualPlay p; };
+-    struct ClearCall { uint64_t host; uint32_t spell, kit; };
++    struct ClearCall { uint64_t host; uint32_t spell, kit, flags; };
+     std::vector<PlayCall> g_plays;
+     std::vector<ClearCall> g_clears;
+ 
+@@ -103,7 +103,8 @@
+         return 1;
+     }
+     int ApiPlay(const WxlSpellVisualPlay* p) { g_plays.push_back({ *p }); return 1; }
+-    int ApiClear(uint64_t host, uint32_t spell, uint32_t kit) { g_clears.push_back({ host, spell, kit }); return 1; }
++    int ApiClear(uint64_t host, uint32_t spell, uint32_t kit) { g_clears.push_back({ host, spell, kit, 0xFFFFFFFFu }); return 1; }   // 0xFFFFFFFF: the plain clear, no flags
++    int ApiClearEx(uint64_t host, uint32_t spell, uint32_t kit, uint32_t flags) { g_clears.push_back({ host, spell, kit, flags }); return 1; }
+     uint32_t ApiGoEvents(uint64_t after, WxlSpellVisualGoEvent* out, uint32_t max)
+     {
+         uint32_t n = 0;
+@@ -121,7 +122,7 @@
+         a.workingDirectory = ApiWorkingDirectory;
+         a.spellAreaCasters = ApiCasters; a.spellAreaPendingCast = ApiPending; a.spellAreaEffects = ApiEffects; a.spellAreaObjectPose = ApiPose;
+         a.spellVisualIds = ApiVisualIds; a.spellVisualKitExists = ApiKitExists; a.spellVisualPlayKit = ApiPlay; a.spellVisualClearKit = ApiClear;
+-        a.spellVisualGoEvents = ApiGoEvents; a.setSpellVisualTicker = ApiSetTicker;
++        a.spellVisualGoEvents = ApiGoEvents; a.setSpellVisualTicker = ApiSetTicker; a.spellVisualClearKitEx = ApiClearEx;
+         return a;
+     }
+ 
+@@ -434,6 +435,20 @@
+     Check(LogHas("clear kit 11 of spell 100"), "Debug=1: the clear and how many effects it removed are logged");
+     g_ini.erase("Debug"); ++g_iniStamp; Tick(1000);
+ 
++    // 12d. decay animations: a kit is taken off with the decay flag unless DecayOnClear=0
++    std::printf("decay on clear\n");
++    p = {}; p.objectTarget = 2; g_pending[1] = p;
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    g_casters.clear(); Reset(); Tick();
++    Check(g_clears.size() == 1 && g_clears[0].flags == WXL_SPELLVISUAL_CLEAR_DECAY, "default: the kit is cleared with the decay flag, so a decay animation plays");
++    g_ini["DecayOnClear"] = 0; ++g_iniStamp; Tick(1000);
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    g_casters.clear(); Reset(); Tick();
++    Check(g_clears.size() == 1 && g_clears[0].flags == 0, "DecayOnClear=0: cleared without the flag, the kit vanishes at once");
++    g_ini.erase("DecayOnClear"); ++g_iniStamp; Tick(1000);
++
+     // 13. leaving the world forgets without calling back
+     std::printf("world leave\n");
+     g_casters = { Caster(1, 100) };

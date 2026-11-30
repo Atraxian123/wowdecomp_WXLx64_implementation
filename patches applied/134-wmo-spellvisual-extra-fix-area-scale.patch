@@ -1,0 +1,113 @@
+diff --git a/WoW/Source/Object/ObjectClient/Effect_C.h b/WoW/Source/Object/ObjectClient/Effect_C.h
+--- a/WoW/Source/Object/ObjectClient/Effect_C.h
++++ b/WoW/Source/Object/ObjectClient/Effect_C.h
+@@ -83,7 +83,7 @@
+     /* 0104 */ CEffect** m_prevLink;
+     /* 0108 */ CEffect* m_next;
+     /* 010C */ uint32_t unused_010C;
+-    /* WXL */ float m_wxlAreaScale;   // extra scale of a ground effect, set by the spell visual host so an area kit covers its radius; 1 = none
++    /* WXL */ float m_wxlAreaRadius;  // yards a ground effect is to cover, set by the spell visual host (an area kit of a spell with a radius); 0 = none
+ 
+     CEffect();
+     ~CEffect();
+diff --git a/WoW/Source/Object/ObjectClient/Effect_C.cpp b/WoW/Source/Object/ObjectClient/Effect_C.cpp
+--- a/WoW/Source/Object/ObjectClient/Effect_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Effect_C.cpp
+@@ -308,7 +308,7 @@
+     this->m_attachRec = nullptr;
+     this->m_prevLink = nullptr;
+     this->m_next = nullptr;
+-    this->m_wxlAreaScale = 1.0f;
++    this->m_wxlAreaRadius = 0.0f;
+ }
+ 
+ // VERIFY: c30a71c8 auto
+@@ -1054,7 +1054,30 @@
+         scale = 1.0f;
+     }
+ 
+-    scale *= this->m_wxlAreaScale;   // WXL: 1 unless a ground kit was asked to cover a radius
++    // WXL: a ground effect asked to cover a radius (an area kit of a spell with one) is scaled the way a dynamic object (Blizzard,
++    // Consecration) is: radius over the model's own bounding radius, or over the effect name's AreaEffectSize when the model has
++    // none, times the effect name's scale. The model's size is only known once it has loaded, which is when a ground effect is first placed.
++    if (this->m_wxlAreaRadius > 0.0f && (this->m_flags & 0x8000)) {
++        float cover = 0.0f;
++
++        if (this->m_model && this->m_model->IsLoaded(0, 0)) {
++            CAaSphere sphere = this->m_model->GetBoundingSphere();
++
++            if (sphere.r > 0.001f) {
++                cover = this->m_wxlAreaRadius / sphere.r;
++            }
++        }
++
++        if (cover <= 0.0f && this->m_effectNameRec && this->m_effectNameRec->m_areaEffectSize > 0.0f) {
++            cover = this->m_wxlAreaRadius / this->m_effectNameRec->m_areaEffectSize;
++        }
++
++        if (cover > 0.0f) {
++            const float nameScale = (this->m_effectNameRec && this->m_effectNameRec->m_scale > 0.0f) ? this->m_effectNameRec->m_scale : 1.0f;
++            scale = cover * nameScale;
++        }
++    }
++
+     matrix->Scale(scale);
+ 
+     if (this->m_attachRec) {
+diff --git a/Engine/Source/WXLApi/SpellVisualHost.cpp b/Engine/Source/WXLApi/SpellVisualHost.cpp
+--- a/Engine/Source/WXLApi/SpellVisualHost.cpp
++++ b/Engine/Source/WXLApi/SpellVisualHost.cpp
+@@ -233,8 +233,8 @@
+             return 0;
+         }
+ 
+-        // What the call added to the object: a ground kit with a radius gets its world effect scaled so its area size covers it, as
+-        // a dynamic object (Blizzard, Consecration) is scaled; effects without an area size, or that this call did not add, are left alone.
++        // What the call added to the object: the effects of a ground kit with a radius are told to cover it, as a dynamic object
++        // (Blizzard, Consecration) is scaled; effects this call did not add are left alone.
+         uint32_t added = 0, onGround = 0;      // effects this call created; of them, the ones placed in the world (CEffect::InitFromUnit sets 0x8000)
+         for (CEffect* e = host->m_effectList; e; e = e->m_next)
+         {
+@@ -242,8 +242,8 @@
+             ++added;
+             if (!(e->m_flags & 0x8000)) continue;
+             ++onGround;
+-            if (p->atPosition && p->radius > 0.0f && e->m_effectNameRec && e->m_effectNameRec->m_areaEffectSize > 0.0f)
+-                e->m_wxlAreaScale = std::max(0.05f, std::min(100.0f, p->radius / e->m_effectNameRec->m_areaEffectSize));
++            if (p->atPosition && p->radius > 0.0f)
++                e->m_wxlAreaRadius = std::max(0.1f, std::min(100.0f, p->radius));   // CEffect::TransformPosition scales the model to cover it once it has loaded
+         }
+         if (p->atPosition ? !onGround : !added)
+         {
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -47,9 +47,10 @@
+ ### The target area kit
+ 
+ It is drawn like the area kit of a dynamic object (Blizzard, Consecration, Death and Decay): a **world effect** placed on the ground.
+-Use a kit whose **world effect** (`WorldEffect`) or **base effect** column is set. If the effect name's `AreaEffectSize` (in
+-`SpellVisualEffectName.dbc`) is above 0 and the spell has an area radius, the model is **scaled so it covers that radius**, exactly as a
+-dynamic object is: `scale = radius / AreaEffectSize`. Otherwise it is drawn at the `Scale` of the effect name. Effects of the kit that
++Use a kit whose **world effect** (`WorldEffect`) or **base effect** column is set. When the spell has an area radius, every ground effect
++of the kit is **scaled to cover that radius**, exactly as a dynamic object is: the model is scaled by `radius / the model's own bounding
++radius` (or `radius / AreaEffectSize` of the effect name if the model has none), times the effect name's `Scale`. Without a radius the model
++is drawn at the `Scale` of the effect name. Effects of the kit that
+ attach to a unit's bones (head, chest, hands, weapons) would attach to the caster; leave those columns empty in an area kit.
+ 
+ ### What a kit may contain
+diff --git a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -453,8 +453,9 @@
+     uint64_t hostGuid;
+     uint32_t atPosition;
+     float    pos[3];
+-    float    radius;            /* ground kits: yards. A world effect whose SpellVisualEffectName has an area size is scaled to
+-                                   cover this radius, the way a dynamic object (Blizzard, Consecration) is. 0 = no scaling */
++    float    radius;            /* ground kits: yards. The kit's effects on the ground are scaled so their model covers this radius,
++                                   the way a dynamic object (Blizzard, Consecration) is: radius over the model's bounding radius
++                                   (or the effect name's AreaEffectSize), times the effect name's scale. 0 = no scaling */
+     uint32_t reserved;
+ } WxlSpellVisualPlay;
+ /* A spell that has just gone off (SMSG_SPELL_GO), with the units it hit. The core keeps the last 64. sequence counts up from 1. */

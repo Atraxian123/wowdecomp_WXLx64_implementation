@@ -308,6 +308,7 @@ CEffect::CEffect() {
     this->m_attachRec = nullptr;
     this->m_prevLink = nullptr;
     this->m_next = nullptr;
+    this->m_wxlAreaRadius = 0.0f;
 }
 
 // VERIFY: c30a71c8 auto
@@ -1051,6 +1052,30 @@ C44Matrix* CEffect::TransformPosition(C44Matrix* matrix, CGObject_C* object) {
 
     if (scale <= 0.0f) {
         scale = 1.0f;
+    }
+
+    // WXL: a ground effect asked to cover a radius (an area kit of a spell with one) is scaled the way a dynamic object (Blizzard,
+    // Consecration) is: radius over the model's own bounding radius, or over the effect name's AreaEffectSize when the model has
+    // none, times the effect name's scale. The model's size is only known once it has loaded, which is when a ground effect is first placed.
+    if (this->m_wxlAreaRadius > 0.0f && (this->m_flags & 0x8000)) {
+        float cover = 0.0f;
+
+        if (this->m_model && this->m_model->IsLoaded(0, 0)) {
+            CAaSphere sphere = this->m_model->GetBoundingSphere();
+
+            if (sphere.r > 0.001f) {
+                cover = this->m_wxlAreaRadius / sphere.r;
+            }
+        }
+
+        if (cover <= 0.0f && this->m_effectNameRec && this->m_effectNameRec->m_areaEffectSize > 0.0f) {
+            cover = this->m_wxlAreaRadius / this->m_effectNameRec->m_areaEffectSize;
+        }
+
+        if (cover > 0.0f) {
+            const float nameScale = (this->m_effectNameRec && this->m_effectNameRec->m_scale > 0.0f) ? this->m_effectNameRec->m_scale : 1.0f;
+            scale = cover * nameScale;
+        }
     }
 
     matrix->Scale(scale);

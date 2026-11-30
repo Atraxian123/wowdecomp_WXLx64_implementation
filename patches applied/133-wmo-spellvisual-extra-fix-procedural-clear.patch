@@ -1,0 +1,73 @@
+diff --git a/Engine/Source/WXLApi/SpellVisualHost.cpp b/Engine/Source/WXLApi/SpellVisualHost.cpp
+--- a/Engine/Source/WXLApi/SpellVisualHost.cpp
++++ b/Engine/Source/WXLApi/SpellVisualHost.cpp
+@@ -32,6 +32,7 @@
+ #include "WoW/Source/Object/ObjectClient/Effect_C.h"
+ #include "WoW/Source/Object/ObjectClient/Object_C.h"
+ #include "WoW/Source/Object/ObjectClient/Player_C.h"
++#include "WoW/Source/Object/ObjectClient/Unit_C.h"
+ #include "WoW/Source/ObjectMgrClient/ObjectMgrClient.h"
+ 
+ #include <algorithm>
+@@ -93,6 +94,28 @@
+                     }
+                     effect = next;
+                 }
++
++                // A kit's "character procedures" (SpellVisualKit.dbc CharProc columns) are kept on the unit apart from its effect list:
++                // a tint (1) in the unit's proc effects, an alpha fade (14) in its aura effects. They stay until released, by spell id
++                // (that is how the client itself releases them), so a kit that has them is released here too.
++                if (object->m_obj->m_type & 0x8)
++                {
++                    CGUnit_C* unit = static_cast<CGUnit_C*>(object);
++                    const SpellVisualKitRec* kit = g_spellVisualKitDB.GetRecord(kitId);
++                    for (int i = 0; kit && i < 4; ++i)
++                    {
++                        if (kit->m_charProc[i] == 1)
++                        {
++                            for (const CEffect* e = unit->m_procEffects; e; e = e->m_next) if (e->m_spellId == spellId) ++removed;
++                            unit->ReleaseEffectsBySpell(static_cast<int32_t>(spellId));
++                        }
++                        else if (kit->m_charProc[i] == 14)
++                        {
++                            for (const CEffect* e = unit->m_auraEffects; e; e = e->m_next) if (e->m_spellId == spellId) ++removed;
++                            unit->ReleaseAurasBySpell(static_cast<int32_t>(spellId));
++                        }
++                    }
++                }
+             }
+ #ifdef _MSC_VER
+             __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+@@ -177,6 +200,18 @@
+             return 0;
+         }
+ 
++        // what the kit holds, once per kit: the first thing to look at when a kit does not behave
++        static std::vector<int32_t> described;
++        if (std::find(described.begin(), described.end(), kit->m_id) == described.end())
++        {
++            described.push_back(kit->m_id);
++            wxl::LogCat("SVX", "SpellVisualKit %d holds: effect names head %d chest %d base %d hands %d/%d breath %d weapons %d/%d special %d/%d/%d world %d; sound %d, shake %d; "
++                        "character procedures %d %d %d %d (1 = tint, 14 = alpha fade, 13 = flash); anim %d/%d; flags 0x%x", kit->m_id, kit->m_headEffect, kit->m_chestEffect,
++                        kit->m_baseEffect, kit->m_leftHandEffect, kit->m_rightHandEffect, kit->m_breathEffect, kit->m_leftWeaponEffect, kit->m_rightWeaponEffect,
++                        kit->m_specialEffect[0], kit->m_specialEffect[1], kit->m_specialEffect[2], kit->m_worldEffect, kit->m_soundID, kit->m_shakeID,
++                        kit->m_charProc[0], kit->m_charProc[1], kit->m_charProc[2], kit->m_charProc[3], kit->m_startAnimID, kit->m_animID, static_cast<uint32_t>(kit->m_flags));
++        }
++
+         // what the object already carries, so the effects this call adds can be told apart afterwards
+         std::vector<const CEffect*> before;
+         for (const CEffect* e = host->m_effectList; e; e = e->m_next) before.push_back(e);
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -84,6 +84,10 @@
+ * A cast's precast is **while its cast bar runs**: the kits come off when the bar's end time passes (the client can keep a unit's
+   casting spell set a little longer), when the cast is stopped or goes off, or when the client drops the cast's targets. A pushback does
+   not restart the kits. The same goes for a channel and its end time.
++* A kit's **character procedures** (the `CharProc` columns of `SpellVisualKit.dbc`: a tint, an alpha fade ...) live on the unit, apart
++  from its effects. They are released with the kit, by spell id as the client does it, so if the client itself tints or fades that unit
++  for the same spell, that goes too. A flash and a sheathe change a spell's attributes ask for are not undone: they end by themselves.
++* The first time a kit is played the log says what it holds (`SpellVisualKit N holds: effect names ... character procedures ...`).
+ * The looping kits are taken off by **kit id and spell id**: the module removes the effects of that kit that belong to that spell from
+   that unit. A kit that the client itself plays for the same spell on the same unit would be removed with it, so use a kit of your own.
+ * The cast kit starts when the client handles the spell-go packet, not when a missile lands.

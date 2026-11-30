@@ -83,6 +83,7 @@ class CEffect {
     /* 0104 */ CEffect** m_prevLink;
     /* 0108 */ CEffect* m_next;
     /* 010C */ uint32_t unused_010C;
+    /* WXL */ float m_wxlAreaRadius;  // yards a ground effect is to cover, set by the spell visual host (an area kit of a spell with a radius); 0 = none
 
     CEffect();
     ~CEffect();

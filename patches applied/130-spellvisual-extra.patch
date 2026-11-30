@@ -1,0 +1,1856 @@
+diff --git a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -429,6 +429,53 @@
+  * drawn twice). Draw from it with spellAreaDraw, nowhere else. */
+ typedef void (*WxlSpellAreaRenderFn)(void* user, uint32_t triFlags, uint32_t projectFlags, uint32_t nowMs);
+ 
++/* ---- engine access for the spell visual extra module ------------------------------------------------------------ */
++/* The client plays a spell's visuals as "kits": rows of SpellVisualKit.dbc that name models for the head, chest, hands, the
++ * ground ... (SpellVisualEffectName.dbc gives each its file and scale). The module decides which kit goes on which unit or
++ * ground point and when; the core plays and clears it with the client's own kit code, so models, scales, attachments,
++ * animations and sounds are exactly what the DBCs say. Guids are the game's 64-bit guids. */
++/* The client's kit types (SPELL_VISUAL_KIT_TYPE) a module may ask for. They decide how long the effects live. */
++#define WXL_SPELLVISUAL_KIT_ONCE       0u   /* plays once and fades, on a unit (what a cast kit does) */
++#define WXL_SPELLVISUAL_KIT_AREA_ONCE  3u   /* plays once and fades, at a ground point */
++#define WXL_SPELLVISUAL_KIT_LOOP       4u   /* loops until cleared, on a unit (what a precast kit does) */
++#define WXL_SPELLVISUAL_KIT_AREA_LOOP  7u   /* loops until cleared, at a ground point */
++#define WXL_SPELLVISUAL_MAX_HITS       32
++/* spellVisualPlayKit's request. The effects belong to `hostGuid`'s object (they are drawn on it and die with it). With
++ * atPosition = 0 they are drawn on that object: a unit's head, hands, base ... With atPosition = 1 they are drawn at pos
++ * (world coordinates) and `hostGuid` is only the object that carries them (use the caster). The kit's own animation ids are
++ * never played: they belong to the caster of a spell, not to its targets. */
++typedef struct WxlSpellVisualPlay
++{
++    uint32_t structSize;        /* sizeof(WxlSpellVisualPlay), set by the caller */
++    uint32_t spellId;           /* the spell the kit is played for (the sound, flags and clearing key on it) */
++    uint32_t kitId;             /* SpellVisualKit.dbc id */
++    uint32_t kitType;           /* WXL_SPELLVISUAL_KIT_* */
++    uint64_t hostGuid;
++    uint32_t atPosition;
++    float    pos[3];
++    float    radius;            /* ground kits: yards. A world effect whose SpellVisualEffectName has an area size is scaled to
++                                   cover this radius, the way a dynamic object (Blizzard, Consecration) is. 0 = no scaling */
++    uint32_t reserved;
++} WxlSpellVisualPlay;
++/* A spell that has just gone off (SMSG_SPELL_GO), with the units it hit. The core keeps the last 64. sequence counts up from 1. */
++typedef struct WxlSpellVisualGoEvent
++{
++    uint64_t sequence;
++    uint64_t casterGuid;
++    uint64_t objectTarget;      /* what the cast was aimed at, 0 for none */
++    uint32_t spellId;
++    uint32_t targetFlags;       /* WXL_SPELLAREA_TARGET_DEST set: dest is the ground point */
++    float    dest[3];
++    uint32_t atMs;              /* the client's millisecond clock when the packet was handled */
++    uint32_t casterIsPlayer;    /* 1 when the caster is the active player */
++    uint32_t hitCount;          /* entries used in hit[] (the packet's hit targets, at most WXL_SPELLVISUAL_MAX_HITS) */
++    uint32_t reserved;
++    uint64_t hit[WXL_SPELLVISUAL_MAX_HITS];
++} WxlSpellVisualGoEvent;
++/* The module's per-frame tick, called once per frame from the client's spell visual update with the client's millisecond
++ * clock. reset = 1 instead when the world is being left (loading screen, logout): the effects are gone with their objects, so
++ * the module forgets what it played and calls nothing back. Everything else of the module runs from here. */
++typedef void (*WxlSpellVisualTickFn)(void* user, uint32_t nowMs, uint32_t reset);
+ /* ---- the table -------------------------------------------------------------------------------- */
+ 
+ typedef struct WxlApi
+@@ -634,6 +681,22 @@
+     /* The auras of the visible units whose spell casts another periodically, up to `max`, returned as the count.
+      * Check WXL_API_HAS(api, spellAreaTriggerAuras) once. */
+     uint32_t (*spellAreaTriggerAuras)(WxlSpellAreaAura* out, uint32_t max);
++    /* ---- engine access for the spell visual extra module: check WXL_API_HAS(api, setSpellVisualTicker) once ---- */
++    /* The SpellVisual.dbc ids of a spell (Spell.dbc SpellVisualID[0..1]); out2 receives both, 0 for none. Returns how many
++     * are not 0. */
++    uint32_t (*spellVisualIds)(uint32_t spellId, uint32_t* out2);
++    /* 1 when SpellVisualKit.dbc has the row. */
++    int      (*spellVisualKitExists)(uint32_t kitId);
++    /* Plays a kit with the client's own code (see WxlSpellVisualPlay). 1 when the request was valid and the kit was handed to
++     * the client, 0 when the spell, the kit or the object is not there. */
++    int      (*spellVisualPlayKit)(const WxlSpellVisualPlay* play);
++    /* Removes the effects of that kit and spell from the object's effect list. Returns how many were removed (0 when the
++     * object is gone: its effects went with it). Only effects with that kit id and spell id are touched. */
++    int      (*spellVisualClearKit)(uint64_t hostGuid, uint32_t spellId, uint32_t kitId);
++    /* The spells that went off after `afterSequence` (0 for all that are kept), oldest first, up to `max`; returns the count. */
++    uint32_t (*spellVisualGoEvents)(uint64_t afterSequence, WxlSpellVisualGoEvent* out, uint32_t max);
++    /* The one tick the client calls (see WxlSpellVisualTickFn); a later call replaces the earlier, NULL removes it. */
++    void     (*setSpellVisualTicker)(WxlSpellVisualTickFn fn, void* user);
+ } WxlApi;
+ 
+ #define WXL_API_HAS(api, member) \
+diff --git a/Engine/Source/WXL/Sdk/README.md b/Engine/Source/WXL/Sdk/README.md
+--- a/Engine/Source/WXL/Sdk/README.md
++++ b/Engine/Source/WXL/Sdk/README.md
+@@ -84,6 +84,8 @@
+ The listfile (`Engine/Source/WXLModules/Listfile`) is the fourth module: a file id -> path service (`"wxl.listfile.v1"`, `wxl_listfile_api.h`) other modules call.
+ The modern M2 reader (`Engine/Source/WXLModules/ModernM2`) is the fifth: the client's M2 loader calls it through `"wxl.modernm2.v1"` (`wxl_modernm2_api.h`) at the load steps of `CM2Shared`, handing it the memory it may use (`WxlM2Alloc`); it names `TXID` textures through the listfile service.
+ 
++The spell visual extra module (`Engine/Source/WXLModules/SpellVisualExtra`) draws extra `SpellVisualKit.dbc` kits on the targets of a spell from a `SpellVisualExtra.csv` sidecar. It reads the casting units, a cast's targets and radii through the spell area members of the table, and plays and clears kits through `spellVisualPlayKit` / `spellVisualClearKit` (the client's own kit player, `WXLApi/SpellVisualHost.cpp`); the core calls its tick once per frame (`setSpellVisualTicker`).
++
+ ### Moving code that was written inside the client
+ 
+ `wxl_module.hpp` is a header-only C++ layer over the table that keeps the names the in-tree code used
+diff --git a/Engine/Source/WXLApi/ApiTable.cpp b/Engine/Source/WXLApi/ApiTable.cpp
+--- a/Engine/Source/WXLApi/ApiTable.cpp
++++ b/Engine/Source/WXLApi/ApiTable.cpp
+@@ -16,6 +16,7 @@
+ #include "Engine/Source/WXLApi/ModelAccess.h"
+ #include "Engine/Source/WXLApi/OutlineHost.h"
+ #include "Engine/Source/WXLApi/SpellAreaHost.h"
++#include "Engine/Source/WXLApi/SpellVisualHost.h"
+ #include "Engine/Source/WXLEquip/VirtualPath.hpp"
+ 
+ #include <array>
+@@ -255,6 +256,13 @@
+             &wxl::api::spellareahost::CastEvents,
+             &wxl::api::spellareahost::Triggers,
+             &wxl::api::spellareahost::TriggerAuras,
++            // spell visual kits for the spell visual extra module (SpellVisualHost.cpp)
++            &wxl::api::spellvisualhost::VisualIds,
++            &wxl::api::spellvisualhost::KitExists,
++            &wxl::api::spellvisualhost::PlayKit,
++            &wxl::api::spellvisualhost::ClearKit,
++            &wxl::api::spellvisualhost::GoEvents,
++            &wxl::api::spellvisualhost::SetTicker,
+         };
+     }
+ 
+diff --git a/WoW/Source/Magic/MagicClient/SpellVisuals.cpp b/WoW/Source/Magic/MagicClient/SpellVisuals.cpp
+--- a/WoW/Source/Magic/MagicClient/SpellVisuals.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellVisuals.cpp
+@@ -1,4 +1,5 @@
+ #include "SpellVisuals.h"
++#include "Engine/Source/WXLApi/SpellVisualRender.h"
+ #include <new>
+ #include <typeinfo>
+ #include "Engine/Source/Base/CDataAllocator.h"
+@@ -296,6 +297,7 @@
+ // VERIFY: 1702458f manual
+ // OFFSET: 0x007FC9F0
+ void SpellVisualsClear() {
++    wxl::api::spellvisualhost::Reset();   // WXL: the effects are going away with the world: the spell visual extra module forgets them
+     s_lightningObjects.Clear();
+ 
+     BlizzardObject* object;
+@@ -692,6 +694,7 @@
+ // OFFSET: 0x007FCA30
+ void SpellVisualsTick() {
+     uint32_t time = OsGetAsyncTimeMs();
++    wxl::api::spellvisualhost::Tick(time);   // WXL: the spell visual extra module's per-frame tick
+     LightningObject* lightning = s_lightningObjects.Head();
+ 
+     while (!s_lightningObjects.IsEnd(lightning)) {
+diff --git a/WoW/Source/Magic/MagicClient/Spell_C.cpp b/WoW/Source/Magic/MagicClient/Spell_C.cpp
+--- a/WoW/Source/Magic/MagicClient/Spell_C.cpp
++++ b/WoW/Source/Magic/MagicClient/Spell_C.cpp
+@@ -1,4 +1,5 @@
+ #include "Engine/Source/WXLApi/SpellAreaRender.h"
++#include "Engine/Source/WXLApi/SpellVisualRender.h"
+ #include "Spell_C.h"
+ #include "WoW/Source/Magic/Types.h"
+ #include "Engine/Source/Base/CDataStore.h"
+@@ -1904,6 +1905,15 @@
+         wxl::api::spellareahost::NoteSpellGo(caster.m_guid, static_cast<uint32_t>(this->m_data.m_spellId), this->m_data.m_castFlags,
+                                              this->m_data.m_targetFlags, (this->m_data.m_targetFlags & 0x40) ? destPos : nullptr,
+                                              this->m_data.m_objectTarget.m_guid, (castFlags & 0x20000) ? delay : 0);
++
++        // WXL: the units the spell hit, for the spell visual extra module (its TargetCastKit)
++        uint64_t hitGuids[32];
++        const uint32_t hitN = hitCount < 32 ? hitCount : 32;
++        for (uint32_t i = 0; i < hitN; i++) {
++            hitGuids[i] = hits.m_data[i].m_guid;
++        }
++        wxl::api::spellvisualhost::NoteSpellGo(caster.m_guid, static_cast<uint32_t>(this->m_data.m_spellId), this->m_data.m_targetFlags,
++                                               (this->m_data.m_targetFlags & 0x40) ? destPos : nullptr, this->m_data.m_objectTarget.m_guid, hitGuids, hitN);
+     }
+ 
+     CGUnit_C* unit = static_cast<CGUnit_C*>(ClntObjMgrObjectPtr(caster, TYPEMASK_UNIT, __FILE__, __LINE__));
+diff --git a/WoW/Source/Object/ObjectClient/Effect_C.h b/WoW/Source/Object/ObjectClient/Effect_C.h
+--- a/WoW/Source/Object/ObjectClient/Effect_C.h
++++ b/WoW/Source/Object/ObjectClient/Effect_C.h
+@@ -83,6 +83,7 @@
+     /* 0104 */ CEffect** m_prevLink;
+     /* 0108 */ CEffect* m_next;
+     /* 010C */ uint32_t unused_010C;
++    /* WXL */ float m_wxlAreaScale;   // extra scale of a ground effect, set by the spell visual host so an area kit covers its radius; 1 = none
+ 
+     CEffect();
+     ~CEffect();
+diff --git a/WoW/Source/Object/ObjectClient/Effect_C.cpp b/WoW/Source/Object/ObjectClient/Effect_C.cpp
+--- a/WoW/Source/Object/ObjectClient/Effect_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Effect_C.cpp
+@@ -308,6 +308,7 @@
+     this->m_attachRec = nullptr;
+     this->m_prevLink = nullptr;
+     this->m_next = nullptr;
++    this->m_wxlAreaScale = 1.0f;
+ }
+ 
+ // VERIFY: c30a71c8 auto
+@@ -1053,6 +1054,7 @@
+         scale = 1.0f;
+     }
+ 
++    scale *= this->m_wxlAreaScale;   // WXL: 1 unless a ground kit was asked to cover a radius
+     matrix->Scale(scale);
+ 
+     if (this->m_attachRec) {
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -91,6 +91,7 @@
+ add_subdirectory(Engine/Source/WXLModules/Equip)
+ add_subdirectory(Engine/Source/WXLModules/Outline)
+ add_subdirectory(Engine/Source/WXLModules/SpellArea)
++add_subdirectory(Engine/Source/WXLModules/SpellVisualExtra)
+ add_subdirectory(Engine/Source/WXLModules/Creature)
+ add_subdirectory(Engine/Source/WXLModules/Weapon)
+ add_subdirectory(Engine/Source/WXLModules/Water)
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -13,6 +13,7 @@
+ 
+ Additional things:
+ - Spell AoE indicators (WIP, but serviceable at the moment)
++- Extra spell visuals through a `SpellVisualExtra.csv` sidecar (module `wxl_spellvisualextra.dll`): per SpellVisual.dbc id, SpellVisualKit.dbc kits drawn on the targets while the caster precasts, when the spell goes off, while it channels, and on the target area during the precast. See `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`
+ - Item model physics through individual .phy2 files (you can extract .phy2 files by using this extractor https://github.com/Atraxian123/WoW_Phys_Extractor_Phy2 on unconverted RETAIL models and placing them in thesame folder as the converted model)
+ - Physics override by item or creature display ID
+ - configurable items physics through WXLSettings.ini
+diff --git a/Engine/Source/WXLApi/SpellVisualHost.h b/Engine/Source/WXLApi/SpellVisualHost.h
+new file mode 100644
+--- /dev/null
++++ b/Engine/Source/WXLApi/SpellVisualHost.h
+@@ -0,0 +1,23 @@
++// The core's side of the spell visual extra module's engine access (Engine/Source/WXL/Sdk/wxl_api.h): a spell's SpellVisual
++// ids, playing and clearing a SpellVisualKit on an object or at a ground point with the client's own kit code, and the spells
++// that went off with the units they hit. See Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++//
++// Like SpellAreaHost.cpp this is a place that knows the object manager and the spell databases. Which kit goes where, and when,
++// is the module's business (wxl_spellvisualextra.dll). The client's own calls into this file are in SpellVisualRender.h.
++#pragma once
++
++#include "Engine/Source/WXL/Sdk/wxl_api.h"
++#include "Engine/Source/WXLApi/SpellVisualRender.h"
++
++#include <cstdint>
++
++namespace wxl::api::spellvisualhost
++{
++    uint32_t VisualIds(uint32_t spellId, uint32_t* out2);
++    int      KitExists(uint32_t kitId);
++    int      PlayKit(const WxlSpellVisualPlay* play);
++    int      ClearKit(uint64_t hostGuid, uint32_t spellId, uint32_t kitId);
++    uint32_t GoEvents(uint64_t afterSequence, WxlSpellVisualGoEvent* out, uint32_t max);
++    void     SetTicker(WxlSpellVisualTickFn fn, void* user);
++}
+diff --git a/Engine/Source/WXLApi/SpellVisualHost.cpp b/Engine/Source/WXLApi/SpellVisualHost.cpp
+new file mode 100644
+--- /dev/null
++++ b/Engine/Source/WXLApi/SpellVisualHost.cpp
+@@ -0,0 +1,257 @@
++// The core's side of the spell visual extra module's engine access. See SpellVisualHost.h.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++//
++// The module asks for a kit by its SpellVisualKit.dbc id; this file hands it to the client's own CGObject_C::PlaySpellVisualKit,
++// the function the client plays every spell's kits with (a caster's precast and cast kits, the impact kits on the targets, the
++// area kits on the ground), so the models, scales, attachments, animations and sounds are the ones the DBCs describe.
++
++#include "Engine/Source/WXLApi/SpellVisualHost.h"
++
++#ifdef WXL_ALLOW_32BIT_HEADER   // the module API is 64-bit only: a 32-bit client keeps no-ops
++namespace wxl::api::spellvisualhost
++{
++    uint32_t VisualIds(uint32_t, uint32_t*) { return 0; }
++    int      KitExists(uint32_t) { return 0; }
++    int      PlayKit(const WxlSpellVisualPlay*) { return 0; }
++    int      ClearKit(uint64_t, uint32_t, uint32_t) { return 0; }
++    uint32_t GoEvents(uint64_t, WxlSpellVisualGoEvent*, uint32_t) { return 0; }
++    void     SetTicker(WxlSpellVisualTickFn, void*) {}
++    void     Tick(uint32_t) {}
++    void     Reset() {}
++    void     NoteSpellGo(uint64_t, uint32_t, uint32_t, const float*, uint64_t, const uint64_t*, uint32_t) {}
++}
++#else
++
++#include "Engine/Source/WXL/Log.h"
++#include "Engine/Source/Os/TimeManager.h"
++#include "Engine/Source/Tempest/C3Vector.h"
++#include "WoW/Source/DB/DBClient/DBClient.h"
++#include "WoW/Source/DB/Rec/SpellRec.h"
++#include "WoW/Source/DB/Rec/SpellVisualEffectNameRec.h"
++#include "WoW/Source/DB/Rec/SpellVisualKitRec.h"
++#include "WoW/Source/Object/ObjectClient/Effect_C.h"
++#include "WoW/Source/Object/ObjectClient/Object_C.h"
++#include "WoW/Source/Object/ObjectClient/Player_C.h"
++#include "WoW/Source/ObjectMgrClient/ObjectMgrClient.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstring>
++#include <vector>
++
++#ifdef _MSC_VER
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  include <windows.h>
++#endif
++
++namespace wxl::api::spellvisualhost
++{
++    namespace
++    {
++        WxlSpellVisualTickFn g_ticker = nullptr;
++        void*                g_tickerUser = nullptr;
++
++        constexpr uint32_t kEventRing = 64;
++        WxlSpellVisualGoEvent g_events[kEventRing];
++        uint64_t              g_eventCount = 0;     // events ever noted: the newest has this sequence
++
++        CGObject_C* Object(const WOWGUID& guid)
++        {
++            return ClntObjMgrObjectPtr(guid, static_cast<TypeMask>(TYPEMASK_OBJECT), __FILE__, __LINE__);
++        }
++
++        // The calls into the client's kit code, each behind SEH: a fault in one (a model half loaded, an object being destroyed)
++        // is logged and answered with "not done" instead of taking the client down. No C++ object with a destructor lives in them.
++        bool PlayGuarded(CGObject_C* host, const PlaySpellVisuaKitData& data)
++        {
++#ifdef _MSC_VER
++            __try { host->PlaySpellVisualKit(data); return true; }
++            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
++#else
++            host->PlaySpellVisualKit(data);
++            return true;
++#endif
++        }
++
++        int ClearGuarded(CGObject_C* object, int32_t kitId, uint32_t spellId)
++        {
++            int removed = 0;
++#ifdef _MSC_VER
++            __try
++#endif
++            {
++                CEffect* effect = object->m_effectList;
++                while (effect)
++                {
++                    CEffect* next = effect->m_next;       // MoveToDestroyList unlinks the effect
++                    if (effect->m_kitRec && effect->m_kitRec->m_id == kitId && effect->m_spellId == spellId)
++                    {
++                        effect->MoveToDestroyList();
++                        ++removed;
++                    }
++                    effect = next;
++                }
++            }
++#ifdef _MSC_VER
++            __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
++#endif
++            return removed;
++        }
++
++        bool TickGuarded(uint32_t nowMs, uint32_t reset)
++        {
++#ifdef _MSC_VER
++            __try { g_ticker(g_tickerUser, nowMs, reset); return true; }
++            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
++#else
++            g_ticker(g_tickerUser, nowMs, reset);
++            return true;
++#endif
++        }
++
++        void CallTicker(uint32_t nowMs, uint32_t reset)
++        {
++            if (!g_ticker) return;
++            if (!TickGuarded(nowMs, reset))
++            {
++                // a fault inside the module: it is cut off for the session rather than faulting every frame
++                wxl::LogCat("SVX", "the spell visual extra module faulted in its tick: it is switched off until the client restarts");
++                g_ticker = nullptr;
++            }
++        }
++    }
++
++    uint32_t VisualIds(uint32_t spellId, uint32_t* out2)
++    {
++        if (!out2) return 0;
++        out2[0] = out2[1] = 0;
++        SpellRec spell;
++        if (!spellId || !g_spellDB.GetRecord(static_cast<int32_t>(spellId), &spell)) return 0;
++        uint32_t count = 0;
++        for (int i = 0; i < 2; ++i)
++        {
++            const int32_t id = spell.m_spellVisualID[i];
++            if (id > 0) { out2[i] = static_cast<uint32_t>(id); ++count; }
++        }
++        return count;
++    }
++
++    int KitExists(uint32_t kitId)
++    {
++        return kitId && g_spellVisualKitDB.GetRecord(static_cast<int32_t>(kitId)) ? 1 : 0;
++    }
++
++    int PlayKit(const WxlSpellVisualPlay* p)
++    {
++        if (!p || p->structSize < offsetof(WxlSpellVisualPlay, radius) + sizeof(p->radius) || !p->hostGuid || !p->spellId || !p->kitId) return 0;
++        switch (p->kitType)
++        {
++            case WXL_SPELLVISUAL_KIT_ONCE: case WXL_SPELLVISUAL_KIT_AREA_ONCE: case WXL_SPELLVISUAL_KIT_LOOP: case WXL_SPELLVISUAL_KIT_AREA_LOOP: break;
++            default: return 0;
++        }
++
++        SpellRec spell;
++        if (!g_spellDB.GetRecord(static_cast<int32_t>(p->spellId), &spell)) return 0;
++        const SpellVisualKitRec* kit = g_spellVisualKitDB.GetRecord(static_cast<int32_t>(p->kitId));
++        if (!kit) return 0;
++        CGObject_C* host = Object(WOWGUID{ p->hostGuid });
++        if (!host || !host->m_obj) return 0;
++
++        // what the object already carries, so the effects this call adds can be told apart afterwards
++        std::vector<const CEffect*> before;
++        for (const CEffect* e = host->m_effectList; e; e = e->m_next) before.push_back(e);
++
++        PlaySpellVisuaKitData data(&spell, kit, p->kitType);
++        data.m_playAnim = 0;                    // the kit's animation ids are for a caster, never for a target
++        C3Vector position(0.0f, 0.0f, 0.0f);
++        if (p->atPosition)
++        {
++            position = C3Vector(p->pos[0], p->pos[1], p->pos[2]);
++            data.m_position = &position;
++            data.m_someGUID = WOWGUID{ p->hostGuid };   // what the client's own targeting kit passes: the object that carries the effects
++        }
++
++        if (!PlayGuarded(host, data))
++        {
++            if (wxl::LogThrottle("svx.play.fault", 4, 500))
++                wxl::LogCat("SVX", "playing SpellVisualKit %u for spell %u faulted inside the client: skipped", p->kitId, p->spellId);
++            return 0;
++        }
++
++        // A ground kit with a radius: scale the world effect so its area size covers it, as a dynamic object (Blizzard,
++        // Consecration) is scaled. Only effects without an area size, or that this call did not add, are left alone.
++        if (p->atPosition && p->radius > 0.0f)
++        {
++            for (CEffect* e = host->m_effectList; e; e = e->m_next)
++            {
++                if (std::find(before.begin(), before.end(), e) != before.end()) continue;
++                if (e->m_kitRec != kit || !e->m_effectNameRec || !(e->m_effectNameRec->m_areaEffectSize > 0.0f)) continue;
++                e->m_wxlAreaScale = std::max(0.05f, std::min(100.0f, p->radius / e->m_effectNameRec->m_areaEffectSize));
++            }
++        }
++        return 1;
++    }
++
++    int ClearKit(uint64_t hostGuid, uint32_t spellId, uint32_t kitId)
++    {
++        if (!hostGuid || !spellId || !kitId) return 0;
++        CGObject_C* object = Object(WOWGUID{ hostGuid });
++        if (!object || !object->m_obj) return 0;       // gone: its effects went with it
++        const int removed = ClearGuarded(object, static_cast<int32_t>(kitId), spellId);
++        if (removed < 0)
++        {
++            if (wxl::LogThrottle("svx.clear.fault", 4, 500)) wxl::LogCat("SVX", "clearing SpellVisualKit %u of spell %u faulted inside the client", kitId, spellId);
++            return 0;
++        }
++        return removed;
++    }
++
++    uint32_t GoEvents(uint64_t afterSequence, WxlSpellVisualGoEvent* out, uint32_t max)
++    {
++        if (!out || !max) return 0;
++        const uint64_t oldest = g_eventCount > kEventRing ? g_eventCount - kEventRing + 1 : 1;
++        const uint64_t first = std::max(afterSequence + 1, oldest);
++        uint32_t count = 0;
++        for (uint64_t seq = first; seq <= g_eventCount && count < max; ++seq)
++            out[count++] = g_events[(seq - 1) % kEventRing];
++        return count;
++    }
++
++    void SetTicker(WxlSpellVisualTickFn fn, void* user)
++    {
++        g_ticker = fn;
++        g_tickerUser = user;
++    }
++
++    void Tick(uint32_t nowMs)
++    {
++        if (g_ticker) CallTicker(nowMs, 0);
++    }
++
++    void Reset()
++    {
++        if (g_ticker) CallTicker(OsGetAsyncTimeMs(), 1);
++    }
++
++    void NoteSpellGo(uint64_t caster, uint32_t spellId, uint32_t targetFlags, const float* dest, uint64_t objectTarget, const uint64_t* hits, uint32_t hitCount)
++    {
++        if (!g_ticker) return;      // nobody is listening: not even the ring is kept
++        WxlSpellVisualGoEvent e = {};
++        e.sequence     = g_eventCount + 1;
++        e.casterGuid   = caster;
++        e.objectTarget = objectTarget;
++        e.spellId      = spellId;
++        e.targetFlags  = targetFlags;
++        if (dest) { e.dest[0] = dest[0]; e.dest[1] = dest[1]; e.dest[2] = dest[2]; }
++        e.atMs         = OsGetAsyncTimeMs();
++        const WOWGUID player = ClntObjMgrGetActivePlayer();
++        e.casterIsPlayer = caster && player.m_guid == caster ? 1u : 0u;
++        e.hitCount     = std::min<uint32_t>(hits ? hitCount : 0, WXL_SPELLVISUAL_MAX_HITS);
++        for (uint32_t i = 0; i < e.hitCount; ++i) e.hit[i] = hits[i];
++        g_events[g_eventCount % kEventRing] = e;
++        ++g_eventCount;
++    }
++}
++#endif
+diff --git a/Engine/Source/WXLApi/SpellVisualRender.h b/Engine/Source/WXLApi/SpellVisualRender.h
+new file mode 100644
+--- /dev/null
++++ b/Engine/Source/WXLApi/SpellVisualRender.h
+@@ -0,0 +1,23 @@
++// The calls the client makes for the spell visual extra module. See SpellVisualHost.h.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++//
++// Kept apart from SpellVisualHost.h so the client's spell code can include it without the module API header (which refuses
++// a 32-bit build unless told it only declares).
++#pragma once
++
++#include <cstdint>
++
++namespace wxl::api::spellvisualhost
++{
++    /// Called once per frame from the client's spell visual update (SpellVisualsTick) with the client's millisecond clock.
++    /// Runs the module's tick when there is one; costs a pointer test when the module is not loaded.
++    void Tick(uint32_t nowMs);
++
++    /// Called when the client clears its spell visuals (the world is being left): tells the module to forget what it played.
++    void Reset();
++
++    /// Called when a spell-go packet has been read (PendingSpellCast::OnSpellGo): the caster, the spell, what it was aimed at
++    /// and the units it hit (`hits` is `hitCount` guids). `dest` is the ground point (three floats) or null. Kept for a few
++    /// seconds for the module (spellVisualGoEvents); costs a few stores when nobody asks.
++    void NoteSpellGo(uint64_t caster, uint32_t spellId, uint32_t targetFlags, const float* dest, uint64_t objectTarget, const uint64_t* hits, uint32_t hitCount);
++}
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/CMakeLists.txt b/Engine/Source/WXLModules/SpellVisualExtra/CMakeLists.txt
+new file mode 100644
+--- /dev/null
++++ b/Engine/Source/WXLModules/SpellVisualExtra/CMakeLists.txt
+@@ -0,0 +1,24 @@
++# WXL spell visual extra module: wxl_spellvisualextra.dll, loaded from <client folder>\WXL\Modules\ by the 64-bit client.
++# Built against Engine/Source/WXL/Sdk (wxl_api.h, wxl_module.hpp) and its own folder only: what the module needs of the
++# engine (the casting units, a cast's targets, playing a SpellVisualKit) comes through the module API.
++if (NOT WOWDECOMP_ARCH_64)
++    message(STATUS "WXL modules are 64-bit only: wxl_spellvisualextra is not built")
++    return()
++endif ()
++
++file(GLOB MODULE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
++
++add_library(wxl_spellvisualextra SHARED ${MODULE_SOURCES})
++
++target_include_directories(wxl_spellvisualextra
++    PRIVATE
++        ${CMAKE_CURRENT_SOURCE_DIR}
++        ${CMAKE_SOURCE_DIR}/Engine/Source/WXL/Sdk
++)
++
++set_target_properties(wxl_spellvisualextra PROPERTIES
++    PREFIX ""
++    CXX_VISIBILITY_PRESET hidden
++    VISIBILITY_INLINES_HIDDEN ON
++    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_SOURCE_DIR}/bin/Win/WXL/Modules>"
++)
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/Module.cpp b/Engine/Source/WXLModules/SpellVisualExtra/Module.cpp
+new file mode 100644
+--- /dev/null
++++ b/Engine/Source/WXLModules/SpellVisualExtra/Module.cpp
+@@ -0,0 +1,34 @@
++// The spell visual extra module's entry points. See Engine/Source/WXL/Sdk/wxl_api.h and SpellVisualExtra.md.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++
++#include "wxl_module.hpp"
++
++#include <cstring>
++
++namespace wxl::spellvisualextra
++{
++    bool Start();   // SpellVisualExtra.cpp: reads [SpellVisualExtra] and the sidecar, registers the per-frame tick
++    void Stop();    // unregisters the tick
++}
++
++WXL_DEFINE_MODULE_ABI()
++
++WXL_MODULE_API int WxlModuleInit(const WxlApi* api, WxlModuleInfo* info)
++{
++    // setSpellVisualTicker is the last member of the engine access added for this module; the spell area members it also
++    // reads (casters, pending casts, effects, object pose) come before it, so its presence means all of them are.
++    if (!api || api->abiVersion != WXL_ABI_VERSION || !WXL_API_HAS(api, setSpellVisualTicker)) return 1;
++    wxl::module::Bind(api);
++    if (info)
++    {
++        std::strncpy(info->name, "spellvisualextra", sizeof(info->name) - 1);
++        info->versionMajor = 1;
++        info->versionMinor = 0;
++    }
++    return wxl::spellvisualextra::Start() ? 0 : 1;
++}
++
++WXL_MODULE_API void WxlModuleShutdown(void)
++{
++    wxl::spellvisualextra::Stop();
++}
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+new file mode 100644
+--- /dev/null
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -0,0 +1,496 @@
++// The spell visual extra module: draws extra SpellVisualKit.dbc kits on the targets of a spell, driven by the sidecar
++// SpellVisualExtra.csv. See SpellVisualExtra.md.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++//
++// The module decides what goes where and when; the core plays the kits (spellVisualPlayKit) with the client's own code and takes
++// them off again (spellVisualClearKit). What the module watches is what the spell area module watches: the units that are
++// casting or channeling, the targets of the cast in progress and the spells that just went off.
++//
++//   TargetPrecastKit      a looping kit on the target of the cast while the caster is precasting; removed when the cast ends
++//   TargetCastKit         a one-shot kit on every unit the spell hit, when it goes off (SMSG_SPELL_GO)
++//   TargetChannelKit      a looping kit on the target of the channel while the caster channels; removed when it ends
++//   TargetPrecastAreaKit  a looping ground kit on the target area while the caster is precasting; removed when the cast ends
++#include "SpellVisualExtraCsv.h"
++#include "wxl_module.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  ifndef NOMINMAX
++#    define NOMINMAX
++#  endif
++#  include <windows.h>
++#endif
++
++namespace wxl::spellvisualextra
++{
++    namespace
++    {
++        const char* const kSection = "SpellVisualExtra";
++        const char* const kLog     = "SVX";
++        constexpr uint32_t kMaxCasters = 96;
++        constexpr uint32_t kGoBatch    = 16;
++        constexpr uint32_t kGoMaxAgeMs = 1500;   // a spell that went off longer ago than this is not drawn on (a hitch, a reload)
++
++        struct Config
++        {
++            bool        enabled    = true;
++            bool        own        = true;     // the active player's casts
++            bool        others     = true;     // every other visible unit's casts
++            bool        precast    = true;     // TargetPrecastKit
++            bool        cast       = true;     // TargetCastKit
++            bool        channel    = true;     // TargetChannelKit
++            bool        area       = true;     // TargetPrecastAreaKit
++            int         pollMs     = 33;       // how often the casters are looked at
++            int         maxEffects = 64;       // kits drawn at the same time (the looping ones); one-shot kits are not counted
++            int         maxTargets = 16;       // units a single spell's cast kit is drawn on
++            std::string file       = "SpellVisualExtra.csv";
++        };
++
++        // A kit the module has played and must take off again: it belongs to `host`'s object.
++        struct Played { uint64_t host; uint32_t spell; uint32_t kit; };
++
++        // One cast being watched (a caster, its spell and the time it began identify it: a second cast is a new one).
++        struct CastState
++        {
++            uint64_t caster = 0;
++            uint32_t spell = 0, startMs = 0;
++            bool     unitDone = false, areaDone = false;   // each kit is played once per cast, when the cast's targets are known
++            uint32_t seen = 0;
++            std::vector<Played> played;
++        };
++
++        struct ChannelState
++        {
++            uint64_t caster = 0;
++            uint32_t spell = 0;
++            uint64_t target = 0;
++            bool     evaluated = false;
++            uint32_t seen = 0;
++            std::vector<Played> played;
++        };
++
++        Config   g_cfg;
++        RowTable g_rows;
++        std::unordered_map<uint32_t, const Row*> g_rowCache;     // spell id -> its row or nullptr; dropped whenever g_rows changes
++        std::unordered_map<uint32_t, bool>       g_kitOk;        // kit id -> exists in SpellVisualKit.dbc (asked once)
++        std::vector<CastState>    g_casts;
++        std::vector<ChannelState> g_channels;
++        uint32_t g_pollId = 0, g_lastPoll = 0, g_lastCheck = 0;
++        uint64_t g_goSeq = 0;
++        bool     g_goPrimed = false, g_started = false, g_loaded = false;
++        uint64_t g_iniStamp = 0, g_csvStamp = 0;
++
++        const WxlApi* Api() { return wxl::module::Api(); }
++
++        // ------------------------------------------------------------------------------------------ files and ini
++        bool FolderPath(const std::string& name, char* path, size_t cap)
++        {
++            if (name.find(':') != std::string::npos || name.find('\\') == 0)   // a full path as it is
++                return std::snprintf(path, cap, "%s", name.c_str()) > 0;
++            std::string dir = wxl::WorkingDirectory();
++            if (dir.empty()) return false;
++            if (dir.back() != '\\' && dir.back() != '/') dir += '\\';
++            std::string full = dir + name;
++#ifndef _WIN32
++            for (char& c : full) if (c == '\\') c = '/';
++#endif
++            return std::snprintf(path, cap, "%s", full.c_str()) > 0;
++        }
++
++        uint64_t FileStamp(const char* path)
++        {
++#ifdef _WIN32
++            WIN32_FILE_ATTRIBUTE_DATA d;
++            if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return 0;
++            return (static_cast<uint64_t>(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime;
++#else
++            std::ifstream f(path, std::ios::binary | std::ios::ate);   // no timestamp without the OS: the size, so a change shows
++            return f ? static_cast<uint64_t>(f.tellg()) + 1 : 0;
++#endif
++        }
++
++        // A bare name is looked for in <client folder>\WXL first (where the module's files live), then beside the executable.
++        bool ResolvePath(const std::string& name, char* path, size_t cap)
++        {
++            const bool bare = name.find('\\') == std::string::npos && name.find('/') == std::string::npos && name.find(':') == std::string::npos;
++            if (bare && FolderPath("WXL\\" + name, path, cap) && FileStamp(path) != 0) return true;
++            return FolderPath(name, path, cap);
++        }
++
++        int IniInt(const char* key, int def) { return Api()->iniGetInt(kSection, key, def); }
++
++        std::string IniStr(const char* key)
++        {
++            char out[260] = {};
++            return Api()->iniGetString(kSection, key, out, sizeof(out)) ? std::string(out) : std::string();
++        }
++
++        void LoadConfig()
++        {
++            Config c;
++            c.enabled    = IniInt("Enabled", 1) != 0;
++            c.own        = IniInt("Own", 1) != 0;
++            c.others     = IniInt("Others", 1) != 0;
++            c.precast    = IniInt("Precast", 1) != 0;
++            c.cast       = IniInt("Cast", 1) != 0;
++            c.channel    = IniInt("Channel", 1) != 0;
++            c.area       = IniInt("Area", 1) != 0;
++            c.pollMs     = std::max(0, std::min(500, IniInt("PollMs", c.pollMs)));
++            c.maxEffects = std::max(1, std::min(512, IniInt("MaxEffects", c.maxEffects)));
++            c.maxTargets = std::max(1, std::min(static_cast<int>(WXL_SPELLVISUAL_MAX_HITS), IniInt("MaxTargets", c.maxTargets)));
++            const std::string file = IniStr("File");
++            if (!file.empty()) c.file = file;
++            const bool was = g_cfg.enabled;
++            g_cfg = c;
++            if (!g_loaded || was != c.enabled)
++                wxl::LogCat(kLog, "spell visual extra: %s (own %d, others %d, precast %d, cast %d, channel %d, area %d, poll %d ms, at most %d looping kits, %d targets per cast)",
++                            c.enabled ? "on" : "off", c.own, c.others, c.precast, c.cast, c.channel, c.area, c.pollMs, c.maxEffects, c.maxTargets);
++        }
++
++        void LogProblems(const std::string& problems)
++        {
++            size_t at = 0;
++            while (at < problems.size())
++            {
++                const size_t eol = problems.find('\n', at);
++                wxl::LogCat(kLog, "%s %s", g_cfg.file.c_str(), problems.substr(at, eol - at).c_str());
++                if (eol == std::string::npos) break;
++                at = eol + 1;
++            }
++        }
++
++        void LoadSidecar()
++        {
++            g_rowCache.clear();
++            g_kitOk.clear();
++            char path[1024] = {};
++            ResolvePath(g_cfg.file, path, sizeof(path));
++            g_csvStamp = FileStamp(path);
++            if (!g_csvStamp)
++            {
++                g_rows.clear();
++                wxl::LogCat(kLog, "%s: not found (looked in the WXL folder and the client folder: %s). Nothing is drawn until it exists.", g_cfg.file.c_str(), path);
++                return;
++            }
++            std::ifstream f(path, std::ios::binary);
++            const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++            std::string problems;
++            const size_t rows = ParseSidecar(text, g_rows, problems);
++            LogProblems(problems);
++            wxl::LogCat(kLog, "%s: %zu spell visual(s) with extra kits (%s)", g_cfg.file.c_str(), rows, path);
++        }
++
++        // ------------------------------------------------------------------------------------------ what a spell has
++        // The sidecar row of a spell: its first SpellVisual.dbc id that has one (Spell.dbc keeps two).
++        const Row* RowFor(uint32_t spell)
++        {
++            auto it = g_rowCache.find(spell);
++            if (it != g_rowCache.end()) return it->second;
++            const Row* row = nullptr;
++            uint32_t ids[2] = {};
++            Api()->spellVisualIds(spell, ids);
++            for (uint32_t id : ids)
++            {
++                if (!id) continue;
++                auto r = g_rows.find(id);
++                if (r != g_rows.end()) { row = &r->second; break; }
++            }
++            g_rowCache.emplace(spell, row);
++            return row;
++        }
++
++        bool KitUsable(uint32_t kit, uint32_t spell)
++        {
++            auto it = g_kitOk.find(kit);
++            if (it == g_kitOk.end())
++            {
++                const bool ok = Api()->spellVisualKitExists(kit) != 0;
++                if (!ok) wxl::LogCat(kLog, "%s: SpellVisualKit %u (used by spell %u) is not in SpellVisualKit.dbc: nothing is drawn for it", g_cfg.file.c_str(), kit, spell);
++                it = g_kitOk.emplace(kit, ok).first;
++            }
++            return it->second;
++        }
++
++        // The radius of the spell's area for this caster (what the targeting circle shows), 0 when it has none.
++        float AreaRadius(uint32_t spell, uint64_t caster)
++        {
++            WxlSpellAreaEffects fx = {};
++            if (!Api()->spellAreaEffects(spell, caster, &fx)) return 0.0f;
++            float r = 0.0f;
++            for (float v : fx.radius) r = std::max(r, v);
++            return std::min(r, 100.0f);
++        }
++
++        // ------------------------------------------------------------------------------------------ playing
++        size_t LoopingKits()
++        {
++            size_t n = 0;
++            for (const CastState& c : g_casts) n += c.played.size();
++            for (const ChannelState& c : g_channels) n += c.played.size();
++            return n;
++        }
++
++        // Plays a looping kit and remembers it so it can be taken off. False when it was not played (budget, or the object is gone).
++        bool PlayTracked(std::vector<Played>& track, uint64_t host, uint32_t spell, uint32_t kit, uint32_t type, const float* pos, float radius)
++        {
++            if (LoopingKits() >= static_cast<size_t>(g_cfg.maxEffects))
++            {
++                if (wxl::LogThrottle("svx.budget", 4, 500))
++                    wxl::LogCat(kLog, "spell %u: %d looping kits are already drawn (MaxEffects): this one is skipped", spell, g_cfg.maxEffects);
++                return false;
++            }
++            WxlSpellVisualPlay p = {};
++            p.structSize = sizeof(p);
++            p.spellId    = spell;
++            p.kitId      = kit;
++            p.kitType    = type;
++            p.hostGuid   = host;
++            if (pos)
++            {
++                p.atPosition = 1;
++                p.pos[0] = pos[0]; p.pos[1] = pos[1]; p.pos[2] = pos[2];
++                p.radius = radius;
++            }
++            if (!Api()->spellVisualPlayKit(&p)) return false;
++            track.push_back({ host, spell, kit });
++            return true;
++        }
++
++        void ClearPlayed(std::vector<Played>& track)
++        {
++            for (const Played& p : track) Api()->spellVisualClearKit(p.host, p.spell, p.kit);
++            track.clear();
++        }
++
++        void ForgetAll()      // the world is being left: the effects are gone with their objects
++        {
++            g_casts.clear();
++            g_channels.clear();
++            g_goPrimed = false;
++        }
++
++        void ClearAll()
++        {
++            for (CastState& c : g_casts) ClearPlayed(c.played);
++            for (ChannelState& c : g_channels) ClearPlayed(c.played);
++            ForgetAll();
++        }
++
++        // ------------------------------------------------------------------------------------------ precast
++        CastState* FindCast(uint64_t caster, uint32_t spell, uint32_t startMs)
++        {
++            for (CastState& c : g_casts) if (c.caster == caster && c.spell == spell && c.startMs == startMs) return &c;
++            return nullptr;
++        }
++
++        void StartCastKits(const WxlSpellAreaCaster& c, const Row& row, CastState& st, bool wantUnit, bool wantArea)
++        {
++            WxlSpellAreaPending p = {};
++            if (!Api()->spellAreaPendingCast(c.guid, c.castSpell, &p)) return;   // the client does not know the targets yet: next poll
++            const bool dest = (p.targetFlags & WXL_SPELLAREA_TARGET_DEST) != 0;
++
++            if (wantUnit && !st.unitDone)
++            {
++                st.unitDone = true;
++                // the unit the cast is aimed at; a cast with no target at all (a self buff, an area around the caster) is aimed at the caster
++                const uint64_t target = p.objectTarget ? p.objectTarget : (dest ? 0 : c.guid);
++                if (target && KitUsable(row.precast, c.castSpell))
++                    PlayTracked(st.played, target, c.castSpell, row.precast, WXL_SPELLVISUAL_KIT_LOOP, nullptr, 0.0f);
++            }
++
++            if (wantArea && !st.areaDone)
++            {
++                st.areaDone = true;
++                // the target area: the ground point, else where the target unit stands, else around the caster
++                float pos[3] = {}, facing = 0.0f;
++                bool placed = false;
++                if (dest) { pos[0] = p.dest[0]; pos[1] = p.dest[1]; pos[2] = p.dest[2]; placed = true; }
++                else placed = Api()->spellAreaObjectPose(p.objectTarget ? p.objectTarget : c.guid, pos, &facing) != 0;
++                if (placed && KitUsable(row.area, c.castSpell))
++                    PlayTracked(st.played, c.guid, c.castSpell, row.area, WXL_SPELLVISUAL_KIT_AREA_LOOP, pos, AreaRadius(c.castSpell, c.guid));
++            }
++        }
++
++        void HandleCast(const WxlSpellAreaCaster& c, uint32_t nowMs)
++        {
++            const Row* row = RowFor(c.castSpell);
++            const bool wantUnit = g_cfg.precast && row && row->precast;
++            const bool wantArea = g_cfg.area && row && row->area;
++            if (!wantUnit && !wantArea) return;
++
++            CastState* st = FindCast(c.guid, c.castSpell, c.castStartMs);
++            if (!st)
++            {
++                if (static_cast<int32_t>(c.castEndMs - nowMs) <= 0) return;      // a cast that has already run out is not started
++                g_casts.push_back(CastState());
++                st = &g_casts.back();
++                st->caster = c.guid;
++                st->spell = c.castSpell;
++                st->startMs = c.castStartMs;
++            }
++            st->seen = g_pollId;
++            if ((wantUnit && !st->unitDone) || (wantArea && !st->areaDone)) StartCastKits(c, *row, *st, wantUnit, wantArea);
++        }
++
++        // ------------------------------------------------------------------------------------------ channel
++        void HandleChannel(const WxlSpellAreaCaster& c, uint32_t nowMs)
++        {
++            const Row* row = RowFor(c.channelSpell);
++            if (!g_cfg.channel || !row || !row->channel) return;
++
++            ChannelState* st = nullptr;
++            for (ChannelState& s : g_channels) if (s.caster == c.guid && s.spell == c.channelSpell) { st = &s; break; }
++            if (!st)
++            {
++                if (static_cast<int32_t>(c.channelEndMs - nowMs) <= 0) return;
++                g_channels.push_back(ChannelState());
++                st = &g_channels.back();
++                st->caster = c.guid;
++                st->spell = c.channelSpell;
++            }
++            st->seen = g_pollId;
++
++            // the channel's target can arrive a moment after the channel itself, or change: the kit follows it
++            if (!st->evaluated || st->target != c.channelObject)
++            {
++                ClearPlayed(st->played);
++                st->evaluated = true;
++                st->target = c.channelObject;
++                if (st->target && KitUsable(row->channel, c.channelSpell))
++                    PlayTracked(st->played, st->target, c.channelSpell, row->channel, WXL_SPELLVISUAL_KIT_LOOP, nullptr, 0.0f);
++            }
++        }
++
++        void PollCasters(uint32_t nowMs)
++        {
++            ++g_pollId;
++            WxlSpellAreaCaster casters[kMaxCasters];
++            const uint32_t n = Api()->spellAreaCasters(casters, kMaxCasters);
++            for (uint32_t i = 0; i < n; ++i)
++            {
++                const WxlSpellAreaCaster& c = casters[i];
++                if (c.isPlayer ? !g_cfg.own : !g_cfg.others) continue;
++                if (c.castSpell)    HandleCast(c, nowMs);
++                if (c.channelSpell) HandleChannel(c, nowMs);
++            }
++
++            // whatever was not seen casting or channeling this time has ended, or its caster is gone: take its kits off
++            for (size_t i = g_casts.size(); i-- > 0;)
++                if (g_casts[i].seen != g_pollId) { ClearPlayed(g_casts[i].played); g_casts.erase(g_casts.begin() + static_cast<std::ptrdiff_t>(i)); }
++            for (size_t i = g_channels.size(); i-- > 0;)
++                if (g_channels[i].seen != g_pollId) { ClearPlayed(g_channels[i].played); g_channels.erase(g_channels.begin() + static_cast<std::ptrdiff_t>(i)); }
++        }
++
++        // ------------------------------------------------------------------------------------------ cast (spell go)
++        void HandleGo(const WxlSpellVisualGoEvent& e, uint32_t nowMs)
++        {
++            if (e.casterIsPlayer ? !g_cfg.own : !g_cfg.others) return;
++            if (static_cast<int32_t>(nowMs - e.atMs) > static_cast<int32_t>(kGoMaxAgeMs)) return;
++            const Row* row = RowFor(e.spellId);
++            if (!g_cfg.cast || !row || !row->cast || !KitUsable(row->cast, e.spellId)) return;
++
++            const uint32_t count = std::min<uint32_t>(std::min<uint32_t>(e.hitCount, WXL_SPELLVISUAL_MAX_HITS), static_cast<uint32_t>(g_cfg.maxTargets));
++            for (uint32_t i = 0; i < count; ++i)
++            {
++                WxlSpellVisualPlay p = {};
++                p.structSize = sizeof(p);
++                p.spellId    = e.spellId;
++                p.kitId      = row->cast;
++                p.kitType    = WXL_SPELLVISUAL_KIT_ONCE;
++                p.hostGuid   = e.hit[i];
++                Api()->spellVisualPlayKit(&p);                // plays once and fades by itself: nothing to remember
++            }
++        }
++
++        void PollGo(uint32_t nowMs)
++        {
++            WxlSpellVisualGoEvent ev[kGoBatch];
++            if (!g_goPrimed)      // start from now: the spells that went off before the module looked are not replayed
++            {
++                g_goSeq = 0;
++                for (;;)
++                {
++                    const uint32_t n = Api()->spellVisualGoEvents(g_goSeq, ev, kGoBatch);
++                    if (n) g_goSeq = ev[n - 1].sequence;
++                    if (n < kGoBatch) break;
++                }
++                g_goPrimed = true;
++                return;
++            }
++            for (;;)
++            {
++                const uint32_t n = Api()->spellVisualGoEvents(g_goSeq, ev, kGoBatch);
++                for (uint32_t i = 0; i < n; ++i) { g_goSeq = ev[i].sequence; HandleGo(ev[i], nowMs); }
++                if (n < kGoBatch) break;
++            }
++        }
++
++        // ------------------------------------------------------------------------------------------ the tick
++        // Reads the ini and the sidecar again whenever they are saved; looks once a second.
++        void CheckFiles()
++        {
++            const uint64_t iniStamp = Api()->iniStamp ? Api()->iniStamp() : 0;
++            bool reload = false;
++            if (iniStamp != g_iniStamp) { g_iniStamp = iniStamp; LoadConfig(); reload = true; }
++            char path[1024] = {};
++            ResolvePath(g_cfg.file, path, sizeof(path));
++            if (FileStamp(path) != g_csvStamp) reload = true;
++            if (reload) LoadSidecar();
++        }
++
++        void OnTick(void*, uint32_t nowMs, uint32_t reset)
++        {
++            if (reset) { ForgetAll(); return; }
++
++            if (!g_loaded || nowMs - g_lastCheck >= 1000u) { g_lastCheck = nowMs; CheckFiles(); g_loaded = true; }
++
++            if (!g_cfg.enabled)
++            {
++                if (!g_casts.empty() || !g_channels.empty()) ClearAll();   // switched off while kits were up: take them off
++                return;
++            }
++
++            if (g_rows.empty() && g_casts.empty() && g_channels.empty()) return;     // no sidecar: nothing to look at
++            if (nowMs - g_lastPoll < static_cast<uint32_t>(g_cfg.pollMs)) return;
++            g_lastPoll = nowMs;
++
++            PollCasters(nowMs);
++            PollGo(nowMs);
++        }
++    }
++
++    bool Start()
++    {
++        const WxlApi* api = Api();
++        if (!api || !api->setSpellVisualTicker) return false;
++        LoadConfig();
++        g_iniStamp = api->iniStamp ? api->iniStamp() : 0;
++        LoadSidecar();
++        g_loaded = true;
++        g_started = true;
++        api->setSpellVisualTicker(&OnTick, nullptr);
++        return true;
++    }
++
++    void Stop()
++    {
++        const WxlApi* api = Api();
++        if (api && api->setSpellVisualTicker) api->setSpellVisualTicker(nullptr, nullptr);
++        // no clearing here: at exit the objects the kits live on may already be gone, and a kit that stays is not a harm
++        g_casts.clear();
++        g_channels.clear();
++        g_started = false;
++    }
++}
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h
+new file mode 100644
+--- /dev/null
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h
+@@ -0,0 +1,180 @@
++// The sidecar's parser: SpellVisualExtra.csv -> a table keyed by SpellVisual.dbc id. No engine, no module API: it is a
++// plain function over text, so it is tested on its own (Tools/WxlModuleTest/spell_visual_extra_test.cpp).
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace wxl::spellvisualextra
++{
++    /// One sidecar row: a SpellVisualKit.dbc id per moment, 0 for none.
++    struct Row
++    {
++        uint32_t precast = 0;   // TargetPrecastKit:     on the target(s) while the caster is precasting
++        uint32_t cast    = 0;   // TargetCastKit:        on the targets hit when the spell goes off
++        uint32_t channel = 0;   // TargetChannelKit:     on the channel's target while the caster channels
++        uint32_t area    = 0;   // TargetPrecastAreaKit: on the target area while the caster is precasting
++    };
++
++    using RowTable = std::unordered_map<uint32_t, Row>;
++
++    namespace csv
++    {
++        inline std::string Trim(const std::string& s)
++        {
++            size_t a = 0, b = s.size();
++            while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
++            while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
++            return s.substr(a, b - a);
++        }
++
++        /// A header name with case, spaces, '_' and '-' taken out: "Target_Precast Kit" == "targetprecastkit".
++        inline std::string Key(const std::string& name)
++        {
++            std::string k;
++            for (char c : Trim(name))
++            {
++                if (c == ' ' || c == '_' || c == '-' || c == '"') continue;
++                k += (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
++            }
++            return k;
++        }
++
++        /// The separator the file uses, from its first line: ';', ',' or a tab, whichever appears most (';' wins a tie).
++        inline char DetectDelimiter(const std::string& line)
++        {
++            size_t semi = 0, comma = 0, tab = 0;
++            bool quoted = false;
++            for (char c : line)
++            {
++                if (c == '"') quoted = !quoted;
++                else if (!quoted) { if (c == ';') ++semi; else if (c == ',') ++comma; else if (c == '\t') ++tab; }
++            }
++            if (semi >= comma && semi >= tab && semi > 0) return ';';
++            if (comma >= tab && comma > 0) return ',';
++            if (tab > 0) return '\t';
++            return ',';
++        }
++
++        inline std::vector<std::string> Split(const std::string& line, char delim)
++        {
++            std::vector<std::string> cells;
++            std::string cur;
++            bool quoted = false;
++            for (char c : line)
++            {
++                if (c == '"') { quoted = !quoted; continue; }
++                if (c == delim && !quoted) { cells.push_back(Trim(cur)); cur.clear(); continue; }
++                cur += c;
++            }
++            cells.push_back(Trim(cur));
++            return cells;
++        }
++
++        /// A whole-number cell: decimal or 0x hex, no sign, no trailing text. false for anything else (empty included).
++        inline bool ParseUInt(const std::string& text, uint32_t& out)
++        {
++            const std::string t = Trim(text);
++            if (t.empty() || t[0] == '-' || t[0] == '+') return false;
++            char* end = nullptr;
++            const bool hex = t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X');
++            const unsigned long long v = std::strtoull(t.c_str() + (hex ? 2 : 0), &end, hex ? 16 : 10);
++            if (!end || *end != '\0' || v > 0xFFFFFFFFull) return false;
++            out = static_cast<uint32_t>(v);
++            return true;
++        }
++    }
++
++    /// Parses the sidecar text into `out` (which is cleared first) and returns the number of rows kept. `problems` gets one
++    /// line per thing that was wrong ("line 7: ..."); a bad cell is read as "no kit", a bad row is skipped, the rest is kept.
++    ///
++    /// Columns (named in a header line, in any order, any case): ID, TargetPrecastKit, TargetCastKit, TargetChannelKit,
++    /// TargetPrecastAreaKit. Without a header line the order is the one above. The separator is ';', ',' or a tab. Lines
++    /// starting with '#' or '//' and empty lines are skipped. An empty cell or 0 means no kit.
++    inline size_t ParseSidecar(const std::string& text, RowTable& out, std::string& problems)
++    {
++        out.clear();
++        problems.clear();
++        size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
++                      static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
++
++        int col[5] = { 0, 1, 2, 3, 4 };                 // id, precast, cast, channel, area: the cell each is in, -1 = no column
++        static const char* const kNames[5] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit" };
++        char delim = 0;
++        bool first = true;
++        int lineNo = 0;
++
++        auto problem = [&](int line, const std::string& what) { problems += "line " + std::to_string(line) + ": " + what + "\n"; };
++
++        while (pos <= text.size())
++        {
++            const size_t eol = text.find('\n', pos);
++            const std::string raw = text.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
++            pos = eol == std::string::npos ? text.size() + 1 : eol + 1;
++            ++lineNo;
++
++            const std::string line = csv::Trim(raw);
++            if (line.empty() || line[0] == '#' || line.compare(0, 2, "//") == 0) continue;
++
++            if (!delim) delim = csv::DetectDelimiter(line);
++            const std::vector<std::string> cells = csv::Split(line, delim);
++
++            uint32_t probe = 0;
++            if (first)
++            {
++                first = false;
++                if (!csv::ParseUInt(cells[0], probe))     // the first cell is not a number: it is the header
++                {
++                    for (int& c : col) c = -1;
++                    for (size_t i = 0; i < cells.size(); ++i)
++                    {
++                        const std::string k = csv::Key(cells[i]);
++                        if (k == "id" || k == "spellvisualid" || k == "visualid") col[0] = static_cast<int>(i);
++                        else if (k == "targetprecastkit")     col[1] = static_cast<int>(i);
++                        else if (k == "targetcastkit")        col[2] = static_cast<int>(i);
++                        else if (k == "targetchannelkit")     col[3] = static_cast<int>(i);
++                        else if (k == "targetprecastareakit") col[4] = static_cast<int>(i);
++                    }
++                    if (col[0] < 0)
++                    {
++                        problem(lineNo, "the header has no ID column: the file is ignored");
++                        return 0;
++                    }
++                    if (col[1] < 0 && col[2] < 0 && col[3] < 0 && col[4] < 0)
++                        problem(lineNo, "the header names none of the kit columns (TargetPrecastKit, TargetCastKit, TargetChannelKit, TargetPrecastAreaKit)");
++                    continue;
++                }
++            }
++
++            auto cell = [&](int index) -> std::string { return index >= 0 && static_cast<size_t>(index) < cells.size() ? cells[static_cast<size_t>(index)] : std::string(); };
++
++            uint32_t id = 0;
++            if (!csv::ParseUInt(cell(col[0]), id) || id == 0)
++            {
++                problem(lineNo, "the ID '" + cell(col[0]) + "' is not a SpellVisual.dbc id (a whole number above 0): row skipped");
++                continue;
++            }
++
++            Row row;
++            uint32_t* const dst[4] = { &row.precast, &row.cast, &row.channel, &row.area };
++            for (int k = 0; k < 4; ++k)
++            {
++                const std::string c = cell(col[k + 1]);
++                if (c.empty()) continue;
++                uint32_t v = 0;
++                if (csv::ParseUInt(c, v)) *dst[k] = v;
++                else problem(lineNo, std::string(kNames[k + 1]) + " '" + c + "' is not a whole number: read as no kit");
++            }
++
++            if (!row.precast && !row.cast && !row.channel && !row.area) continue;      // nothing to draw: not worth a row
++            if (out.count(id)) problem(lineNo, "ID " + std::to_string(id) + " is listed again: this row replaces the earlier one");
++            out[id] = row;
++        }
++        return out.size();
++    }
++}
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+new file mode 100644
+--- /dev/null
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -0,0 +1,98 @@
++# Spell visual extra (`wxl_spellvisualextra.dll`)
++
++Draws **extra spell visual kits on the targets of a spell**, from a sidecar file, without touching the DBCs. The client plays a spell's
++visuals as *kits*: `SpellVisual.dbc` points to `SpellVisualKit.dbc` rows by moment (precast, cast, state ...), and each kit points to
++`SpellVisualEffectName.dbc` rows that name a model and its scale. The client already draws a spell's own kits on its **caster** and
++its impact kit on the targets. This module adds kits on the **targets** at moments the DBC has no column for.
++
++## The sidecar: `SpellVisualExtra.csv`
++
++Put it in `<client folder>\WXL\` (or beside the client executable). It is read again whenever it is saved, no restart needed.
++
++| Column | Kit drawn | When | Where |
++|---|---|---|---|
++| `ID` | | | a `SpellVisual.dbc` id (the `SpellVisualID` of the spell in `Spell.dbc`) |
++| `TargetPrecastKit` | looping | while the caster is precasting (the cast bar is filling); removed when the cast ends | on the target of the cast |
++| `TargetCastKit` | once | when the spell goes off (`SMSG_SPELL_GO`) | on **every unit the spell hit** |
++| `TargetChannelKit` | looping | while the caster channels; removed when the channel ends | on the target of the channel |
++| `TargetPrecastAreaKit` | looping | while the caster is precasting; removed when the cast ends | on the target area (ground kit, see below) |
++
++Each kit column holds a `SpellVisualKit.dbc` id; **0 or empty means no kit**. A row whose kit columns are all empty is ignored.
++The file may have a header line (names in any order and any case, `Target_Precast_Kit` works too) or none (then the order is the one
++above). The separator is `;`, `,` or a tab, taken from the first line. Lines starting with `#` or `//` and empty lines are skipped.
++Numbers are decimal or `0x` hex. A bad cell is read as "no kit" and a bad row is skipped; each one is named in `WXL.log` with its line
++number. A kit id that `SpellVisualKit.dbc` does not have is logged once and draws nothing.
++
++The row of a spell is found through its SpellVisual ids: `Spell.dbc` keeps two (`SpellVisualID[0]`, `[1]`) and the first one that has
++a row in the sidecar is used.
++
++```csv
++ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit
++100001;5001;5002;0;0
++100002;0;0;5003;0
++100003;0;0;0;5004
++```
++
++### Who is "the target"
++
++* **Precast**: the unit the cast is aimed at. A cast with no target at all (a self buff, an aura around the caster) is aimed at the
++  caster, so the kit is drawn on the caster. A ground-targeted cast (Blizzard, Flamestrike) has no unit target: no unit kit.
++* **Cast**: the units in the spell-go packet's hit list, at most `MaxTargets` (16) per cast. Units the spell missed get nothing.
++* **Channel**: the channel's target object. It follows the target if it changes; nothing is drawn for a channel without one.
++* **Target area**: the ground point of the cast if it has one; else the spot where the target unit stands when the precast begins; else
++  around the caster. The kit is placed once and does not follow a moving target.
++
++All casters are looked at: the active player, other players, NPCs. `Own` and `Others` choose which.
++
++### The target area kit
++
++It is drawn like the area kit of a dynamic object (Blizzard, Consecration, Death and Decay): a **world effect** placed on the ground.
++Use a kit whose **world effect** (`WorldEffect`) or **base effect** column is set. If the effect name's `AreaEffectSize` (in
++`SpellVisualEffectName.dbc`) is above 0 and the spell has an area radius, the model is **scaled so it covers that radius**, exactly as a
++dynamic object is: `scale = radius / AreaEffectSize`. Otherwise it is drawn at the `Scale` of the effect name. Effects of the kit that
++attach to a unit's bones (head, chest, hands, weapons) would attach to the caster; leave those columns empty in an area kit.
++
++### What a kit may contain
++
++The module plays the kit with the client's own kit player, so models, scales, attachments, particles, **sounds and camera shakes** are
++the ones the DBCs say. One thing is left out on purpose: the kit's **animation ids** (`StartAnimID`, `AnimID`) are never played, because
++they are the caster's cast animations and would otherwise be played by every target.
++
++## Settings (`WXL\WXLSetup.ini`)
++
++```ini
++[SpellVisualExtra]
++Enabled=1            ; 0 = draw nothing (the sidecar is still read)
++File=SpellVisualExtra.csv
++Own=1                ; the active player's casts
++Others=1             ; every other visible unit's casts
++Precast=1            ; TargetPrecastKit
++Cast=1               ; TargetCastKit
++Channel=1            ; TargetChannelKit
++Area=1               ; TargetPrecastAreaKit
++PollMs=33            ; how often the casting units are looked at
++MaxEffects=64        ; looping kits drawn at the same time; more are skipped (logged)
++MaxTargets=16        ; units one cast's cast kit is drawn on
++```
++
++Saved while the client runs, the ini is read again. With no sidecar, or an empty one, the module costs one comparison per frame.
++Everything is logged under the category `SVX` (WXL.log is itself opt-in: `[Log] Enabled=1`).
++
++## Things to know
++
++* The looping kits are taken off by **kit id and spell id**: the module removes the effects of that kit that belong to that spell from
++  that unit. A kit that the client itself plays for the same spell on the same unit would be removed with it, so use a kit of your own.
++* The cast kit starts when the client handles the spell-go packet, not when a missile lands.
++* The precast and area kits start once the client knows the cast's targets (a poll or two after the cast starts).
++* When the world is left (loading screen, logout) the module forgets what it played: the effects are gone with their objects.
++* A fault inside the client's kit code is caught, logged and the kit is skipped; a fault inside the module itself switches it off for
++  the session (logged).
++
++## How it fits the client
++
++The module is a DLL built against `Engine/Source/WXL/Sdk` only. It reads what the spell area module reads (`spellAreaCasters`,
++`spellAreaPendingCast`, `spellAreaEffects`, `spellAreaObjectPose`) and uses six more members of the API table
++(`spellVisualIds`, `spellVisualKitExists`, `spellVisualPlayKit`, `spellVisualClearKit`, `spellVisualGoEvents`, `setSpellVisualTicker`),
++implemented in `Engine/Source/WXLApi/SpellVisualHost.cpp`. The core calls the module's tick once per frame from `SpellVisualsTick`,
++and notes the units hit by a spell in `PendingSpellCast::OnSpellGo`. `Tools/WxlModuleTest/run_spell_visual_extra_tests.sh` builds the
++module and tests it off Windows against a fake core.
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.example.csv b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.example.csv
+new file mode 100644
+--- /dev/null
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.example.csv
+@@ -0,0 +1,17 @@
++# SpellVisualExtra.csv: put it in the WXL folder beside the client executable (WXL\SpellVisualExtra.csv; the name can be changed
++# with [SpellVisualExtra] File). Read again whenever it is saved. See SpellVisualExtra.md.
++#
++# One line per SpellVisual.dbc id (the SpellVisualID of the spell in Spell.dbc). Every other column is a SpellVisualKit.dbc id;
++# 0 or empty = no kit for that moment. The separator can be ';', ',' or a tab.
++#
++# TargetPrecastKit      drawn on the target(s) of the spell while the caster is precasting (the cast bar filling)
++# TargetCastKit         drawn once on every unit the spell hit, when it goes off
++# TargetChannelKit      drawn on the target of the channel while the caster is channeling
++# TargetPrecastAreaKit  drawn on the target area (the ground point, else under the target, else around the caster) while the
++#                       caster is precasting, like the area kit of Blizzard or Consecration
++#
++# Examples (these ids are placeholders, replace them):
++#   100001;5001;5002;0;0        a kit on the target while the caster casts and another when the spell lands
++#   100002;0;0;5003;0           a kit on the target of a channel
++#   100003;0;0;0;5004           a ground kit under a spell's area while it is cast
++ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit
+diff --git a/Tools/WxlModuleTest/spell_visual_extra_test.cpp b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+@@ -0,0 +1,418 @@
++// End-to-end test of the spell visual extra module through the C ABI, and of its sidecar parser.
++//
++//   R=<repo root>; M=$R/Engine/Source/WXLModules/SpellVisualExtra; T=$R/Tools/WxlModuleTest
++//   g++ -std=c++17 -O1 -fPIC -shared -fvisibility=hidden -I $R/Engine/Source/WXL/Sdk -I $M $M/*.cpp -o libwxl_spellvisualextra.so
++//   g++ -std=c++17 -O1 -I $R/Engine/Source/WXL/Sdk -I $M $T/spell_visual_extra_test.cpp -ldl -o spell_visual_extra_test
++//   ./spell_visual_extra_test ./libwxl_spellvisualextra.so        (run it in an empty scratch folder: it writes WXL/SpellVisualExtra.csv)
++//
++// The host plays the core: it lists casting units and the targets of their casts, answers which SpellVisual ids a spell has,
++// and records every kit the module asks it to play or clear. The test drives the per-frame tick by hand.
++#include "SpellVisualExtraCsv.h"
++#include "wxl_api.h"
++
++#include <dlfcn.h>
++#include <sys/stat.h>
++
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <map>
++#include <string>
++#include <vector>
++
++namespace
++{
++    int g_failed = 0;
++    void Check(bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++g_failed; }
++
++    // ---------------------------------------------------------------------------------------------- the fake core
++    std::vector<std::string> g_log;
++    std::map<std::string, int> g_ini;                    // "Key" -> value in [SpellVisualExtra]
++    uint64_t g_iniStamp = 1;
++    WxlSpellVisualTickFn g_tick = nullptr;
++
++    struct PlayCall { WxlSpellVisualPlay p; };
++    struct ClearCall { uint64_t host; uint32_t spell, kit; };
++    std::vector<PlayCall> g_plays;
++    std::vector<ClearCall> g_clears;
++
++    std::vector<WxlSpellAreaCaster> g_casters;
++    std::map<uint64_t, WxlSpellAreaPending> g_pending;   // keyed by caster guid
++    std::map<uint64_t, std::vector<float>> g_poses;      // guid -> x, y, z
++    std::map<uint32_t, std::vector<uint32_t>> g_visuals; // spell id -> its SpellVisual ids
++    std::map<uint32_t, float> g_radius;                  // spell id -> radius of its first effect
++    std::vector<uint32_t> g_missingKits;
++    std::vector<WxlSpellVisualGoEvent> g_go;             // everything that "went off", sequence 1..n
++
++    void ApiLog(const char* cat, const char* msg) { g_log.push_back(std::string(cat) + ": " + msg); }
++    int  ApiThrottle(const char*, uint32_t, uint32_t) { return 1; }
++    int  ApiSubscribe(const char*, WxlEventHandler, void*) { return 0; }
++    int  ApiIniString(const char*, const char*, char*, size_t) { return 0; }
++    int  ApiIniInt(const char* section, const char* key, int def)
++    {
++        if (std::strcmp(section, "SpellVisualExtra") != 0) return def;
++        auto it = g_ini.find(key);
++        return it == g_ini.end() ? def : it->second;
++    }
++    int  ApiIniBool(const char*, const char*, int def) { return def; }
++    uint64_t ApiIniStamp() { return g_iniStamp; }
++    const char* ApiWorkingDirectory() { return "."; }
++
++    uint32_t ApiCasters(WxlSpellAreaCaster* out, uint32_t max)
++    {
++        uint32_t n = 0;
++        for (const auto& c : g_casters) if (n < max) out[n++] = c;
++        return n;
++    }
++    int ApiPending(uint64_t caster, uint32_t, WxlSpellAreaPending* out)
++    {
++        auto it = g_pending.find(caster);
++        if (it == g_pending.end()) return 0;
++        *out = it->second;
++        return 1;
++    }
++    int ApiEffects(uint32_t spell, uint64_t, WxlSpellAreaEffects* out)
++    {
++        *out = {};
++        auto it = g_radius.find(spell);
++        if (it != g_radius.end()) out->radius[0] = it->second;
++        return 1;
++    }
++    int ApiPose(uint64_t guid, float* pos, float* facing)
++    {
++        auto it = g_poses.find(guid);
++        if (it == g_poses.end()) return 0;
++        pos[0] = it->second[0]; pos[1] = it->second[1]; pos[2] = it->second[2];
++        *facing = 0.0f;
++        return 1;
++    }
++    uint32_t ApiVisualIds(uint32_t spell, uint32_t* out2)
++    {
++        out2[0] = out2[1] = 0;
++        auto it = g_visuals.find(spell);
++        if (it == g_visuals.end()) return 0;
++        uint32_t n = 0;
++        for (size_t i = 0; i < it->second.size() && i < 2; ++i) { out2[i] = it->second[i]; if (out2[i]) ++n; }
++        return n;
++    }
++    int ApiKitExists(uint32_t kit)
++    {
++        for (uint32_t k : g_missingKits) if (k == kit) return 0;
++        return 1;
++    }
++    int ApiPlay(const WxlSpellVisualPlay* p) { g_plays.push_back({ *p }); return 1; }
++    int ApiClear(uint64_t host, uint32_t spell, uint32_t kit) { g_clears.push_back({ host, spell, kit }); return 1; }
++    uint32_t ApiGoEvents(uint64_t after, WxlSpellVisualGoEvent* out, uint32_t max)
++    {
++        uint32_t n = 0;
++        for (const auto& e : g_go) if (e.sequence > after && n < max) out[n++] = e;
++        return n;
++    }
++    void ApiSetTicker(WxlSpellVisualTickFn fn, void*) { g_tick = fn; }
++
++    WxlApi MakeApi()
++    {
++        WxlApi a = {};
++        a.abiVersion = WXL_ABI_VERSION; a.structSize = sizeof(WxlApi);
++        a.log = ApiLog; a.logThrottle = ApiThrottle; a.subscribe = ApiSubscribe;
++        a.iniGetString = ApiIniString; a.iniGetInt = ApiIniInt; a.iniGetBool = ApiIniBool; a.iniStamp = ApiIniStamp;
++        a.workingDirectory = ApiWorkingDirectory;
++        a.spellAreaCasters = ApiCasters; a.spellAreaPendingCast = ApiPending; a.spellAreaEffects = ApiEffects; a.spellAreaObjectPose = ApiPose;
++        a.spellVisualIds = ApiVisualIds; a.spellVisualKitExists = ApiKitExists; a.spellVisualPlayKit = ApiPlay; a.spellVisualClearKit = ApiClear;
++        a.spellVisualGoEvents = ApiGoEvents; a.setSpellVisualTicker = ApiSetTicker;
++        return a;
++    }
++
++    bool LogHas(const char* needle) { for (const auto& l : g_log) if (l.find(needle) != std::string::npos) return true; return false; }
++    void Reset() { g_plays.clear(); g_clears.clear(); }
++
++    uint32_t g_now = 10000;
++    void Tick(uint32_t advanceMs = 100) { g_now += advanceMs; g_tick(nullptr, g_now, 0); }
++
++    WxlSpellAreaCaster Caster(uint64_t guid, uint32_t castSpell, uint32_t channelSpell = 0, uint64_t channelObject = 0, bool player = false)
++    {
++        WxlSpellAreaCaster c = {};
++        c.guid = guid; c.isPlayer = player ? 1u : 0u;
++        c.castSpell = castSpell; c.castStartMs = castSpell ? g_now : 0; c.castEndMs = castSpell ? g_now + 2000 : 0;
++        c.channelSpell = channelSpell; c.channelEndMs = channelSpell ? g_now + 5000 : 0; c.channelObject = channelObject;
++        return c;
++    }
++
++    void WriteCsv(const std::string& text)
++    {
++        mkdir("WXL", 0755);
++        std::ofstream f("WXL/SpellVisualExtra.csv", std::ios::binary | std::ios::trunc);
++        f << text;
++    }
++
++    bool HasPlay(uint64_t host, uint32_t kit, uint32_t type, bool atPosition = false)
++    {
++        for (const auto& c : g_plays) if (c.p.hostGuid == host && c.p.kitId == kit && c.p.kitType == type && (c.p.atPosition != 0) == atPosition) return true;
++        return false;
++    }
++    bool HasClear(uint64_t host, uint32_t spell, uint32_t kit)
++    {
++        for (const auto& c : g_clears) if (c.host == host && c.spell == spell && c.kit == kit) return true;
++        return false;
++    }
++
++    // ---------------------------------------------------------------------------------------------- the parser
++    void ParserTests()
++    {
++        std::printf("sidecar parser\n");
++        using namespace wxl::spellvisualextra;
++        RowTable t; std::string prob;
++
++        size_t n = ParseSidecar("ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit\n1;10;20;30;40\n2;;21;;\n3;0;0;0;0\n", t, prob);
++        Check(n == 2 && t.size() == 2 && prob.empty(), "semicolon header: two rows kept, an all-zero row dropped, no problems");
++        Check(t[1].precast == 10 && t[1].cast == 20 && t[1].channel == 30 && t[1].area == 40, "all four kit columns read");
++        Check(t[2].precast == 0 && t[2].cast == 21 && t[2].channel == 0 && t[2].area == 0, "empty cells are no kit");
++
++        n = ParseSidecar("\xEF\xBB\xBF# a comment\r\n\r\nid, target_precast_kit , TargetChannelKit\r\n7, 70, 71\r\n// another\r\n8, ,81\r\n", t, prob);
++        Check(n == 2 && t[7].precast == 70 && t[7].channel == 71 && t[7].cast == 0 && t[8].channel == 81, "BOM, CRLF, comments, comma, loose names and a missing column");
++
++        n = ParseSidecar("ID\tTargetCastKit\n5\t50\n", t, prob);
++        Check(n == 1 && t[5].cast == 50, "tab separated");
++
++        n = ParseSidecar("100;1;2;3;4\n101;5;6;7;8\n", t, prob);
++        Check(n == 2 && t[100].precast == 1 && t[100].area == 4 && t[101].channel == 7, "no header: the fixed column order");
++
++        n = ParseSidecar("ID;TargetCastKit;TargetPrecastKit\n9;90;x\n0;1;1\nabc;1;1\n10;100;-5\n", t, prob);
++        Check(n == 2 && t[9].cast == 90 && t[9].precast == 0 && t[10].cast == 100 && t[10].precast == 0, "a bad cell is read as no kit, the row stays");
++        Check(prob.find("line 2") != std::string::npos && prob.find("'x'") != std::string::npos && prob.find("line 3") != std::string::npos &&
++              prob.find("line 4") != std::string::npos && prob.find("line 5") != std::string::npos, "each problem names its line");
++
++        n = ParseSidecar("ID;TargetCastKit\n4;1\n4;2\n", t, prob);
++        Check(n == 1 && t[4].cast == 2 && prob.find("again") != std::string::npos, "a repeated id: the later row wins, and it is said");
++
++        n = ParseSidecar("Spell;TargetCastKit\n1;2\n", t, prob);
++        Check(n == 0 && prob.find("no ID column") != std::string::npos, "a header without ID is refused");
++
++        n = ParseSidecar("ID;TargetCastKit\n0x1F;0x20\n", t, prob);
++        Check(n == 1 && t.count(31) && t[31].cast == 32, "hex numbers");
++
++        n = ParseSidecar("", t, prob);
++        Check(n == 0 && t.empty() && prob.empty(), "an empty file is empty, not an error");
++    }
++}
++
++int main(int argc, char** argv)
++{
++    ParserTests();
++
++    const char* path = argc > 1 ? argv[1] : "./libwxl_spellvisualextra.so";
++    void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++    if (!h) { std::printf("dlopen failed: %s\n", dlerror()); return 1; }
++    auto abi = reinterpret_cast<WxlModuleAbiVersionFn>(dlsym(h, "WxlModuleAbiVersion"));
++    auto init = reinterpret_cast<WxlModuleInitFn>(dlsym(h, "WxlModuleInit"));
++    auto shutdown = reinterpret_cast<WxlModuleShutdownFn>(dlsym(h, "WxlModuleShutdown"));
++    if (!abi || !init) { std::printf("not a module\n"); return 1; }
++
++    std::printf("module entry\n");
++    Check(abi() == WXL_ABI_VERSION, "ABI version");
++    {   // a core without the new members refuses the module
++        WxlApi old = MakeApi();
++        old.structSize = offsetof(WxlApi, spellAreaTriggerAuras) + sizeof(old.spellAreaTriggerAuras);
++        WxlModuleInfo info = {}; info.structSize = sizeof(info);
++        Check(init(&old, &info) != 0, "a core that predates the spell visual members: the module refuses to load");
++    }
++
++    // visuals: spell -> SpellVisual.dbc ids
++    g_visuals[100] = { 5, 0 };          // precast 11, cast 12
++    g_visuals[200] = { 6, 0 };          // area 22
++    g_visuals[300] = { 7, 0 };          // channel 33
++    g_visuals[400] = { 99, 5 };         // no row for 99: the second id (5) is used
++    g_visuals[500] = { 8, 0 };          // precast 55 (a kit that does not exist)
++    g_visuals[600] = { 9, 0 };          // precast 61 and area 62
++    g_radius[200] = 8.0f; g_radius[600] = 5.0f;
++    g_missingKits = { 55 };
++    WriteCsv("ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit\n5;11;12;0;0\n6;0;0;0;22\n7;0;0;33;0\n8;55;0;0;0\n9;61;0;0;62\n");
++
++    WxlApi api = MakeApi();
++    WxlModuleInfo info = {}; info.structSize = sizeof(info);
++    Check(init(&api, &info) == 0 && g_tick != nullptr, "loads and registers its tick");
++    Check(LogHas("5 spell visual(s)") , "reports the rows it read");
++
++    // 1. precast on the unit the cast is aimed at, removed when the cast ends
++    std::printf("precast\n");
++    g_casters = { Caster(1, 100) };
++    WxlSpellAreaPending p = {}; p.objectTarget = 2;
++    g_pending[1] = p;
++    Reset(); Tick();
++    Check(g_plays.size() == 1 && HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP) && g_plays[0].p.spellId == 100, "TargetPrecastKit: looping kit 11 on the target (guid 2)");
++    Tick(); Tick();
++    Check(g_plays.size() == 1, "played once per cast, not once per poll");
++    g_casters.clear(); Reset(); Tick();
++    Check(g_clears.size() == 1 && HasClear(2, 100, 11), "the cast ended: kit 11 taken off the target");
++
++    // 2. a self cast: no target flags, so the caster is the target
++    g_pending[1] = WxlSpellAreaPending{};
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    Check(HasPlay(1, 11, WXL_SPELLVISUAL_KIT_LOOP), "a cast with no target is aimed at the caster itself");
++    g_casters.clear(); Tick();
++
++    // 3. a ground cast: no unit kit, the area kit at the ground point, scaled to the spell's radius
++    std::printf("area\n");
++    p = {}; p.targetFlags = WXL_SPELLAREA_TARGET_DEST; p.dest[0] = 10; p.dest[1] = 20; p.dest[2] = 30;
++    g_pending[1] = p;
++    g_casters = { Caster(1, 200) };
++    Reset(); Tick();
++    Check(g_plays.size() == 1 && HasPlay(1, 22, WXL_SPELLVISUAL_KIT_AREA_LOOP, true), "TargetPrecastAreaKit: looping ground kit 22 hosted by the caster");
++    Check(g_plays.size() == 1 && g_plays[0].p.pos[0] == 10 && g_plays[0].p.pos[1] == 20 && g_plays[0].p.pos[2] == 30 && g_plays[0].p.radius == 8.0f, "at the ground point, radius 8 from the spell");
++    g_casters.clear(); Reset(); Tick();
++    Check(HasClear(1, 200, 22), "ground kit taken off when the cast ends");
++
++    // 4. an area kit on a unit-targeted cast goes where the target stands
++    g_poses[2] = { 1.5f, 2.5f, 3.5f };
++    p = {}; p.objectTarget = 2; g_pending[1] = p;
++    g_casters = { Caster(1, 200) };
++    Reset(); Tick();
++    Check(g_plays.size() == 1 && g_plays[0].p.pos[0] == 1.5f && g_plays[0].p.pos[2] == 3.5f, "the target area of a unit-targeted cast is under the target");
++    g_casters.clear(); Tick();
++
++    // 5. both kits of one spell
++    p = {}; p.objectTarget = 2; g_pending[1] = p;
++    g_casters = { Caster(1, 600) };
++    Reset(); Tick();
++    Check(HasPlay(2, 61, WXL_SPELLVISUAL_KIT_LOOP) && HasPlay(1, 62, WXL_SPELLVISUAL_KIT_AREA_LOOP, true), "a spell with a precast kit and an area kit gets both");
++    g_casters.clear(); Reset(); Tick();
++    Check(HasClear(2, 600, 61) && HasClear(1, 600, 62), "and both come off");
++
++    // 6. the targets are not known yet: nothing, then the kit when they are
++    g_pending.clear();
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    Check(g_plays.empty(), "no pending cast yet: nothing is guessed");
++    p = {}; p.objectTarget = 3; g_pending[1] = p; Tick();
++    Check(HasPlay(3, 11, WXL_SPELLVISUAL_KIT_LOOP), "the targets arrive: the kit is played then");
++    g_casters.clear(); Tick();
++
++    // 7. the second SpellVisual id of a spell
++    p = {}; p.objectTarget = 2; g_pending[1] = p;
++    g_casters = { Caster(1, 400) };
++    Reset(); Tick();
++    Check(HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "a spell whose first SpellVisual has no row uses its second one");
++    g_casters.clear(); Tick();
++
++    // 8. a kit that is not in SpellVisualKit.dbc
++    g_casters = { Caster(1, 500) };
++    Reset(); Tick();
++    Check(g_plays.empty() && LogHas("SpellVisualKit 55"), "a kit id the DBC does not have: nothing is drawn, and it is logged");
++    g_casters.clear(); Tick();
++
++    // 9. channel
++    std::printf("channel\n");
++    g_casters = { Caster(1, 0, 300, 5) };
++    Reset(); Tick();
++    Check(g_plays.size() == 1 && HasPlay(5, 33, WXL_SPELLVISUAL_KIT_LOOP), "TargetChannelKit: looping kit 33 on the channel's target");
++    g_casters = { Caster(1, 0, 300, 6) };
++    Reset(); Tick();
++    Check(HasClear(5, 300, 33) && HasPlay(6, 33, WXL_SPELLVISUAL_KIT_LOOP), "the channel's target changes: the kit moves with it");
++    g_casters.clear(); Reset(); Tick();
++    Check(HasClear(6, 300, 33), "the channel ends: kit taken off");
++    g_casters = { Caster(1, 0, 300, 0) };
++    Reset(); Tick();
++    Check(g_plays.empty(), "a channel with no target object draws nothing");
++    g_casters.clear(); Tick();
++
++    // 10. cast: every unit the spell hit
++    std::printf("cast\n");
++    auto go = [&](uint64_t seq, uint32_t spell, std::vector<uint64_t> hits, bool player, uint32_t atMs) {
++        WxlSpellVisualGoEvent e = {};
++        e.sequence = seq; e.casterGuid = 1; e.spellId = spell; e.atMs = atMs; e.casterIsPlayer = player ? 1u : 0u;
++        e.hitCount = uint32_t(hits.size());
++        for (size_t i = 0; i < hits.size(); ++i) e.hit[i] = hits[i];
++        g_go.push_back(e);
++    };
++    Reset();
++    go(1, 100, { 7 }, false, g_now);       // went off before the module's first look at the events: not replayed
++    Tick();
++    go(2, 100, { 2, 3, 4 }, false, g_now);
++    Reset(); Tick();
++    Check(g_plays.size() == 3 && HasPlay(2, 12, WXL_SPELLVISUAL_KIT_ONCE) && HasPlay(3, 12, WXL_SPELLVISUAL_KIT_ONCE) && HasPlay(4, 12, WXL_SPELLVISUAL_KIT_ONCE),
++          "TargetCastKit: a one-shot kit 12 on each of the three units hit");
++    Check(!HasPlay(7, 12, WXL_SPELLVISUAL_KIT_ONCE), "a spell that went off before the module looked is not replayed");
++    Reset(); Tick();
++    Check(g_plays.empty(), "an event is handled once");
++    go(3, 100, { 2 }, false, g_now - 5000);
++    Reset(); Tick();
++    Check(g_plays.empty(), "an event older than a second and a half is skipped");
++    go(4, 200, { 2 }, false, g_now);
++    Reset(); Tick();
++    Check(g_plays.empty(), "a spell whose row has no cast kit draws nothing on go");
++    g_ini["MaxTargets"] = 2; ++g_iniStamp;
++    go(5, 100, { 2, 3, 4 }, false, g_now);
++    Reset(); Tick(1000);
++    Check(g_plays.size() == 2, "MaxTargets=2: two of the three hit units get the kit (and the ini was read again)");
++    g_ini.erase("MaxTargets"); ++g_iniStamp;
++
++    // 11. ini: own / others / switches
++    std::printf("switches\n");
++    g_ini["Others"] = 0; ++g_iniStamp;
++    p = {}; p.objectTarget = 2; g_pending[1] = p;
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick(1000);
++    Check(g_plays.empty(), "Others=0: another unit's cast is left alone");
++    g_casters = { Caster(1, 100, 0, 0, true) };
++    Reset(); Tick();
++    Check(HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "Others=0: the active player's own cast is still drawn");
++    g_casters.clear(); Tick();
++    g_ini.erase("Others"); g_ini["Precast"] = 0; ++g_iniStamp;
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick(1000);
++    Check(g_plays.empty(), "Precast=0: no precast kit");
++    g_casters.clear(); Tick();
++    g_ini.erase("Precast");
++
++    g_ini["Enabled"] = 0; ++g_iniStamp;
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick(1000);
++    Check(g_plays.empty(), "Enabled=0: nothing is drawn");
++    g_ini.erase("Enabled"); ++g_iniStamp;
++    g_casters.clear(); Tick(1000);
++
++    // 12. budget
++    g_ini["MaxEffects"] = 1; ++g_iniStamp;
++    g_casters = { Caster(1, 100), Caster(9, 100) };
++    g_pending[9] = p;
++    Reset(); Tick(1000);
++    Check(g_plays.size() == 1, "MaxEffects=1: the second looping kit is skipped");
++    g_casters.clear(); Tick();
++    g_ini.erase("MaxEffects"); ++g_iniStamp; Tick(1000);
++
++    // 13. leaving the world forgets without calling back
++    std::printf("world leave\n");
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    Check(g_plays.size() == 1, "a cast is up");
++    g_tick(nullptr, g_now, 1);
++    g_casters.clear(); Reset(); Tick();
++    Check(g_clears.empty(), "after the world was left, nothing is cleared (the effects are gone with their objects)");
++
++    // 14. hot reload of the sidecar
++    std::printf("reload\n");
++    WriteCsv("ID;TargetPrecastKit\n5;77\n");
++    Tick(1200);
++    g_casters = { Caster(1, 100) };
++    g_pending[1] = p;
++    Reset(); Tick();
++    Check(HasPlay(2, 77, WXL_SPELLVISUAL_KIT_LOOP), "the sidecar was saved: the new row is used without a restart");
++    g_casters.clear(); Tick();
++
++    // 15. a missing sidecar
++    std::remove("WXL/SpellVisualExtra.csv");
++    g_log.clear();
++    Tick(1200);
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    Check(g_plays.empty() && LogHas("not found"), "no sidecar: nothing is drawn, and the log says where it looked");
++
++    if (shutdown) shutdown();
++    Check(g_tick == nullptr, "shutdown removes the tick");
++
++    std::printf(g_failed ? "\n%d FAILED\n" : "\nall passed\n", g_failed);
++    return g_failed ? 1 : 0;
++}
+diff --git a/Tools/WxlModuleTest/run_spell_visual_extra_tests.sh b/Tools/WxlModuleTest/run_spell_visual_extra_tests.sh
+new file mode 100644
+--- /dev/null
++++ b/Tools/WxlModuleTest/run_spell_visual_extra_tests.sh
+@@ -0,0 +1,12 @@
++#!/bin/sh
++# Builds the spell visual extra module and its test off Windows and runs them in a scratch folder.
++#   sh Tools/WxlModuleTest/run_spell_visual_extra_tests.sh
++set -e
++R=$(cd "$(dirname "$0")/../.." && pwd)
++M=$R/Engine/Source/WXLModules/SpellVisualExtra
++T=$R/Tools/WxlModuleTest
++W=$(mktemp -d)
++cd "$W"
++g++ -std=c++17 -O1 -fPIC -shared -fvisibility=hidden -Wall -Wextra -I "$R/Engine/Source/WXL/Sdk" -I "$M" "$M"/*.cpp -o libwxl_spellvisualextra.so
++g++ -std=c++17 -O1 -Wall -Wextra -I "$R/Engine/Source/WXL/Sdk" -I "$M" "$T/spell_visual_extra_test.cpp" -ldl -o spell_visual_extra_test
++./spell_visual_extra_test ./libwxl_spellvisualextra.so

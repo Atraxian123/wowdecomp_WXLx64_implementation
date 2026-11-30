@@ -1,0 +1,484 @@
+// End-to-end test of the spell visual extra module through the C ABI, and of its sidecar parser.
+//
+//   R=<repo root>; M=$R/Engine/Source/WXLModules/SpellVisualExtra; T=$R/Tools/WxlModuleTest
+//   g++ -std=c++17 -O1 -fPIC -shared -fvisibility=hidden -I $R/Engine/Source/WXL/Sdk -I $M $M/*.cpp -o libwxl_spellvisualextra.so
+//   g++ -std=c++17 -O1 -I $R/Engine/Source/WXL/Sdk -I $M $T/spell_visual_extra_test.cpp -ldl -o spell_visual_extra_test
+//   ./spell_visual_extra_test ./libwxl_spellvisualextra.so        (run it in an empty scratch folder: it writes WXL/SpellVisualExtra.csv)
+//
+// The host plays the core: it lists casting units and the targets of their casts, answers which SpellVisual ids a spell has,
+// and records every kit the module asks it to play or clear. The test drives the per-frame tick by hand.
+#include "SpellVisualExtraCsv.h"
+#include "wxl_api.h"
+
+#include <dlfcn.h>
+#include <sys/stat.h>
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace
+{
+    int g_failed = 0;
+    void Check(bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++g_failed; }
+
+    // ---------------------------------------------------------------------------------------------- the fake core
+    std::vector<std::string> g_log;
+    std::map<std::string, int> g_ini;                    // "Key" -> value in [SpellVisualExtra]
+    uint64_t g_iniStamp = 1;
+    WxlSpellVisualTickFn g_tick = nullptr;
+
+    struct PlayCall { WxlSpellVisualPlay p; };
+    struct ClearCall { uint64_t host; uint32_t spell, kit, flags; };
+    std::vector<PlayCall> g_plays;
+    std::vector<ClearCall> g_clears;
+
+    std::vector<WxlSpellAreaCaster> g_casters;
+    std::map<uint64_t, WxlSpellAreaPending> g_pending;   // keyed by caster guid
+    std::map<uint64_t, std::vector<float>> g_poses;      // guid -> x, y, z
+    std::map<uint32_t, std::vector<uint32_t>> g_visuals; // spell id -> its SpellVisual ids
+    std::map<uint32_t, float> g_radius;                  // spell id -> radius of its first effect
+    std::vector<uint32_t> g_missingKits;
+    std::vector<WxlSpellVisualGoEvent> g_go;             // everything that "went off", sequence 1..n
+
+    void ApiLog(const char* cat, const char* msg) { g_log.push_back(std::string(cat) + ": " + msg); }
+    int  ApiThrottle(const char*, uint32_t, uint32_t) { return 1; }
+    int  ApiSubscribe(const char*, WxlEventHandler, void*) { return 0; }
+    int  ApiIniString(const char*, const char*, char*, size_t) { return 0; }
+    int  ApiIniInt(const char* section, const char* key, int def)
+    {
+        if (std::strcmp(section, "SpellVisualExtra") != 0) return def;
+        auto it = g_ini.find(key);
+        return it == g_ini.end() ? def : it->second;
+    }
+    int  ApiIniBool(const char*, const char*, int def) { return def; }
+    uint64_t ApiIniStamp() { return g_iniStamp; }
+    const char* ApiWorkingDirectory() { return "."; }
+
+    uint32_t ApiCasters(WxlSpellAreaCaster* out, uint32_t max)
+    {
+        uint32_t n = 0;
+        for (const auto& c : g_casters) if (n < max) out[n++] = c;
+        return n;
+    }
+    int ApiPending(uint64_t caster, uint32_t, WxlSpellAreaPending* out)
+    {
+        auto it = g_pending.find(caster);
+        if (it == g_pending.end()) return 0;
+        *out = it->second;
+        return 1;
+    }
+    int ApiEffects(uint32_t spell, uint64_t, WxlSpellAreaEffects* out)
+    {
+        *out = {};
+        auto it = g_radius.find(spell);
+        if (it != g_radius.end()) out->radius[0] = it->second;
+        return 1;
+    }
+    int ApiPose(uint64_t guid, float* pos, float* facing)
+    {
+        auto it = g_poses.find(guid);
+        if (it == g_poses.end()) return 0;
+        pos[0] = it->second[0]; pos[1] = it->second[1]; pos[2] = it->second[2];
+        *facing = 0.0f;
+        return 1;
+    }
+    uint32_t ApiVisualIds(uint32_t spell, uint32_t* out2)
+    {
+        out2[0] = out2[1] = 0;
+        auto it = g_visuals.find(spell);
+        if (it == g_visuals.end()) return 0;
+        uint32_t n = 0;
+        for (size_t i = 0; i < it->second.size() && i < 2; ++i) { out2[i] = it->second[i]; if (out2[i]) ++n; }
+        return n;
+    }
+    int ApiKitExists(uint32_t kit)
+    {
+        for (uint32_t k : g_missingKits) if (k == kit) return 0;
+        return 1;
+    }
+    int ApiPlay(const WxlSpellVisualPlay* p) { g_plays.push_back({ *p }); return 1; }
+    int ApiClear(uint64_t host, uint32_t spell, uint32_t kit) { g_clears.push_back({ host, spell, kit, 0xFFFFFFFFu }); return 1; }   // 0xFFFFFFFF: the plain clear, no flags
+    int ApiClearEx(uint64_t host, uint32_t spell, uint32_t kit, uint32_t flags) { g_clears.push_back({ host, spell, kit, flags }); return 1; }
+    uint32_t ApiGoEvents(uint64_t after, WxlSpellVisualGoEvent* out, uint32_t max)
+    {
+        uint32_t n = 0;
+        for (const auto& e : g_go) if (e.sequence > after && n < max) out[n++] = e;
+        return n;
+    }
+    void ApiSetTicker(WxlSpellVisualTickFn fn, void*) { g_tick = fn; }
+
+    WxlApi MakeApi()
+    {
+        WxlApi a = {};
+        a.abiVersion = WXL_ABI_VERSION; a.structSize = sizeof(WxlApi);
+        a.log = ApiLog; a.logThrottle = ApiThrottle; a.subscribe = ApiSubscribe;
+        a.iniGetString = ApiIniString; a.iniGetInt = ApiIniInt; a.iniGetBool = ApiIniBool; a.iniStamp = ApiIniStamp;
+        a.workingDirectory = ApiWorkingDirectory;
+        a.spellAreaCasters = ApiCasters; a.spellAreaPendingCast = ApiPending; a.spellAreaEffects = ApiEffects; a.spellAreaObjectPose = ApiPose;
+        a.spellVisualIds = ApiVisualIds; a.spellVisualKitExists = ApiKitExists; a.spellVisualPlayKit = ApiPlay; a.spellVisualClearKit = ApiClear;
+        a.spellVisualGoEvents = ApiGoEvents; a.setSpellVisualTicker = ApiSetTicker; a.spellVisualClearKitEx = ApiClearEx;
+        return a;
+    }
+
+    bool LogHas(const char* needle) { for (const auto& l : g_log) if (l.find(needle) != std::string::npos) return true; return false; }
+    void Reset() { g_plays.clear(); g_clears.clear(); }
+
+    uint32_t g_now = 10000;
+    void Tick(uint32_t advanceMs = 100) { g_now += advanceMs; g_tick(nullptr, g_now, 0); }
+
+    WxlSpellAreaCaster Caster(uint64_t guid, uint32_t castSpell, uint32_t channelSpell = 0, uint64_t channelObject = 0, bool player = false)
+    {
+        WxlSpellAreaCaster c = {};
+        c.guid = guid; c.isPlayer = player ? 1u : 0u;
+        c.castSpell = castSpell; c.castStartMs = castSpell ? g_now : 0; c.castEndMs = castSpell ? g_now + 2000 : 0;
+        c.channelSpell = channelSpell; c.channelEndMs = channelSpell ? g_now + 5000 : 0; c.channelObject = channelObject;
+        return c;
+    }
+
+    void WriteCsv(const std::string& text)
+    {
+        mkdir("WXL", 0755);
+        std::ofstream f("WXL/SpellVisualExtra.csv", std::ios::binary | std::ios::trunc);
+        f << text;
+    }
+
+    bool HasPlay(uint64_t host, uint32_t kit, uint32_t type, bool atPosition = false)
+    {
+        for (const auto& c : g_plays) if (c.p.hostGuid == host && c.p.kitId == kit && c.p.kitType == type && (c.p.atPosition != 0) == atPosition) return true;
+        return false;
+    }
+    bool HasClear(uint64_t host, uint32_t spell, uint32_t kit)
+    {
+        for (const auto& c : g_clears) if (c.host == host && c.spell == spell && c.kit == kit) return true;
+        return false;
+    }
+
+    // ---------------------------------------------------------------------------------------------- the parser
+    void ParserTests()
+    {
+        std::printf("sidecar parser\n");
+        using namespace wxl::spellvisualextra;
+        RowTable t; std::string prob;
+
+        size_t n = ParseSidecar("ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit\n1;10;20;30;40\n2;;21;;\n3;0;0;0;0\n", t, prob);
+        Check(n == 2 && t.size() == 2 && prob.empty(), "semicolon header: two rows kept, an all-zero row dropped, no problems");
+        Check(t[1].precast == 10 && t[1].cast == 20 && t[1].channel == 30 && t[1].area == 40, "all four kit columns read");
+        Check(t[2].precast == 0 && t[2].cast == 21 && t[2].channel == 0 && t[2].area == 0, "empty cells are no kit");
+
+        n = ParseSidecar("\xEF\xBB\xBF# a comment\r\n\r\nid, target_precast_kit , TargetChannelKit\r\n7, 70, 71\r\n// another\r\n8, ,81\r\n", t, prob);
+        Check(n == 2 && t[7].precast == 70 && t[7].channel == 71 && t[7].cast == 0 && t[8].channel == 81, "BOM, CRLF, comments, comma, loose names and a missing column");
+
+        n = ParseSidecar("ID\tTargetCastKit\n5\t50\n", t, prob);
+        Check(n == 1 && t[5].cast == 50, "tab separated");
+
+        n = ParseSidecar("100;1;2;3;4\n101;5;6;7;8\n", t, prob);
+        Check(n == 2 && t[100].precast == 1 && t[100].area == 4 && t[101].channel == 7, "no header: the fixed column order");
+
+        n = ParseSidecar("ID;TargetCastKit;TargetPrecastKit\n9;90;x\n0;1;1\nabc;1;1\n10;100;-5\n", t, prob);
+        Check(n == 2 && t[9].cast == 90 && t[9].precast == 0 && t[10].cast == 100 && t[10].precast == 0, "a bad cell is read as no kit, the row stays");
+        Check(prob.find("line 2") != std::string::npos && prob.find("'x'") != std::string::npos && prob.find("line 3") != std::string::npos &&
+              prob.find("line 4") != std::string::npos && prob.find("line 5") != std::string::npos, "each problem names its line");
+
+        n = ParseSidecar("ID;TargetCastKit\n4;1\n4;2\n", t, prob);
+        Check(n == 1 && t[4].cast == 2 && prob.find("again") != std::string::npos, "a repeated id: the later row wins, and it is said");
+
+        n = ParseSidecar("Spell;TargetCastKit\n1;2\n", t, prob);
+        Check(n == 0 && prob.find("no ID column") != std::string::npos, "a header without ID is refused");
+
+        n = ParseSidecar("ID;TargetCastKit\n0x1F;0x20\n", t, prob);
+        Check(n == 1 && t.count(31) && t[31].cast == 32, "hex numbers");
+
+        n = ParseSidecar("", t, prob);
+        Check(n == 0 && t.empty() && prob.empty(), "an empty file is empty, not an error");
+    }
+}
+
+int main(int argc, char** argv)
+{
+    ParserTests();
+
+    const char* path = argc > 1 ? argv[1] : "./libwxl_spellvisualextra.so";
+    void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) { std::printf("dlopen failed: %s\n", dlerror()); return 1; }
+    auto abi = reinterpret_cast<WxlModuleAbiVersionFn>(dlsym(h, "WxlModuleAbiVersion"));
+    auto init = reinterpret_cast<WxlModuleInitFn>(dlsym(h, "WxlModuleInit"));
+    auto shutdown = reinterpret_cast<WxlModuleShutdownFn>(dlsym(h, "WxlModuleShutdown"));
+    if (!abi || !init) { std::printf("not a module\n"); return 1; }
+
+    std::printf("module entry\n");
+    Check(abi() == WXL_ABI_VERSION, "ABI version");
+    {   // a core without the new members refuses the module
+        WxlApi old = MakeApi();
+        old.structSize = offsetof(WxlApi, spellAreaTriggerAuras) + sizeof(old.spellAreaTriggerAuras);
+        WxlModuleInfo info = {}; info.structSize = sizeof(info);
+        Check(init(&old, &info) != 0, "a core that predates the spell visual members: the module refuses to load");
+    }
+
+    // visuals: spell -> SpellVisual.dbc ids
+    g_visuals[100] = { 5, 0 };          // precast 11, cast 12
+    g_visuals[200] = { 6, 0 };          // area 22
+    g_visuals[300] = { 7, 0 };          // channel 33
+    g_visuals[400] = { 99, 5 };         // no row for 99: the second id (5) is used
+    g_visuals[500] = { 8, 0 };          // precast 55 (a kit that does not exist)
+    g_visuals[600] = { 9, 0 };          // precast 61 and area 62
+    g_radius[200] = 8.0f; g_radius[600] = 5.0f;
+    g_missingKits = { 55 };
+    WriteCsv("ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit\n5;11;12;0;0\n6;0;0;0;22\n7;0;0;33;0\n8;55;0;0;0\n9;61;0;0;62\n");
+
+    WxlApi api = MakeApi();
+    WxlModuleInfo info = {}; info.structSize = sizeof(info);
+    Check(init(&api, &info) == 0 && g_tick != nullptr, "loads and registers its tick");
+    Check(LogHas("5 spell visual(s)") , "reports the rows it read");
+
+    // 1. precast on the unit the cast is aimed at, removed when the cast ends
+    std::printf("precast\n");
+    g_casters = { Caster(1, 100) };
+    WxlSpellAreaPending p = {}; p.objectTarget = 2;
+    g_pending[1] = p;
+    Reset(); Tick();
+    Check(g_plays.size() == 1 && HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP) && g_plays[0].p.spellId == 100, "TargetPrecastKit: looping kit 11 on the target (guid 2)");
+    Tick(); Tick();
+    Check(g_plays.size() == 1, "played once per cast, not once per poll");
+    g_casters.clear(); Reset(); Tick();
+    Check(g_clears.size() == 1 && HasClear(2, 100, 11), "the cast ended: kit 11 taken off the target");
+
+    // 2. a self cast: no target flags, so the caster is the target
+    g_pending[1] = WxlSpellAreaPending{};
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    Check(HasPlay(1, 11, WXL_SPELLVISUAL_KIT_LOOP), "a cast with no target is aimed at the caster itself");
+    g_casters.clear(); Tick();
+
+    // 3. a ground cast: no unit kit, the area kit at the ground point, scaled to the spell's radius
+    std::printf("area\n");
+    p = {}; p.targetFlags = WXL_SPELLAREA_TARGET_DEST; p.dest[0] = 10; p.dest[1] = 20; p.dest[2] = 30;
+    g_pending[1] = p;
+    g_casters = { Caster(1, 200) };
+    Reset(); Tick();
+    Check(g_plays.size() == 1 && HasPlay(1, 22, WXL_SPELLVISUAL_KIT_AREA_LOOP, true), "TargetPrecastAreaKit: looping ground kit 22 hosted by the caster");
+    Check(g_plays.size() == 1 && g_plays[0].p.pos[0] == 10 && g_plays[0].p.pos[1] == 20 && g_plays[0].p.pos[2] == 30 && g_plays[0].p.radius == 8.0f, "at the ground point, radius 8 from the spell");
+    g_casters.clear(); Reset(); Tick();
+    Check(HasClear(1, 200, 22), "ground kit taken off when the cast ends");
+
+    // 4. an area kit on a unit-targeted cast goes where the target stands
+    g_poses[2] = { 1.5f, 2.5f, 3.5f };
+    p = {}; p.objectTarget = 2; g_pending[1] = p;
+    g_casters = { Caster(1, 200) };
+    Reset(); Tick();
+    Check(g_plays.size() == 1 && g_plays[0].p.pos[0] == 1.5f && g_plays[0].p.pos[2] == 3.5f, "the target area of a unit-targeted cast is under the target");
+    g_casters.clear(); Tick();
+
+    // 5. both kits of one spell
+    p = {}; p.objectTarget = 2; g_pending[1] = p;
+    g_casters = { Caster(1, 600) };
+    Reset(); Tick();
+    Check(HasPlay(2, 61, WXL_SPELLVISUAL_KIT_LOOP) && HasPlay(1, 62, WXL_SPELLVISUAL_KIT_AREA_LOOP, true), "a spell with a precast kit and an area kit gets both");
+    g_casters.clear(); Reset(); Tick();
+    Check(HasClear(2, 600, 61) && HasClear(1, 600, 62), "and both come off");
+
+    // 6. the targets are not known yet: nothing, then the kit when they are
+    g_pending.clear();
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    Check(g_plays.empty(), "no pending cast yet: nothing is guessed");
+    p = {}; p.objectTarget = 3; g_pending[1] = p; Tick();
+    Check(HasPlay(3, 11, WXL_SPELLVISUAL_KIT_LOOP), "the targets arrive: the kit is played then");
+    g_casters.clear(); Tick();
+
+    // 7. the second SpellVisual id of a spell
+    p = {}; p.objectTarget = 2; g_pending[1] = p;
+    g_casters = { Caster(1, 400) };
+    Reset(); Tick();
+    Check(HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "a spell whose first SpellVisual has no row uses its second one");
+    g_casters.clear(); Tick();
+
+    // 8. a kit that is not in SpellVisualKit.dbc
+    g_casters = { Caster(1, 500) };
+    Reset(); Tick();
+    Check(g_plays.empty() && LogHas("SpellVisualKit 55"), "a kit id the DBC does not have: nothing is drawn, and it is logged");
+    g_casters.clear(); Tick();
+
+    // 9. channel
+    std::printf("channel\n");
+    g_casters = { Caster(1, 0, 300, 5) };
+    Reset(); Tick();
+    Check(g_plays.size() == 1 && HasPlay(5, 33, WXL_SPELLVISUAL_KIT_LOOP), "TargetChannelKit: looping kit 33 on the channel's target");
+    g_casters = { Caster(1, 0, 300, 6) };
+    Reset(); Tick();
+    Check(HasClear(5, 300, 33) && HasPlay(6, 33, WXL_SPELLVISUAL_KIT_LOOP), "the channel's target changes: the kit moves with it");
+    g_casters.clear(); Reset(); Tick();
+    Check(HasClear(6, 300, 33), "the channel ends: kit taken off");
+    g_casters = { Caster(1, 0, 300, 0) };
+    Reset(); Tick();
+    Check(g_plays.empty(), "a channel with no target object draws nothing");
+    g_casters.clear(); Tick();
+
+    // 10. cast: every unit the spell hit
+    std::printf("cast\n");
+    auto go = [&](uint64_t seq, uint32_t spell, std::vector<uint64_t> hits, bool player, uint32_t atMs) {
+        WxlSpellVisualGoEvent e = {};
+        e.sequence = seq; e.casterGuid = 1; e.spellId = spell; e.atMs = atMs; e.casterIsPlayer = player ? 1u : 0u;
+        e.hitCount = uint32_t(hits.size());
+        for (size_t i = 0; i < hits.size(); ++i) e.hit[i] = hits[i];
+        g_go.push_back(e);
+    };
+    Reset();
+    go(1, 100, { 7 }, false, g_now);       // went off before the module's first look at the events: not replayed
+    Tick();
+    go(2, 100, { 2, 3, 4 }, false, g_now);
+    Reset(); Tick();
+    Check(g_plays.size() == 3 && HasPlay(2, 12, WXL_SPELLVISUAL_KIT_ONCE) && HasPlay(3, 12, WXL_SPELLVISUAL_KIT_ONCE) && HasPlay(4, 12, WXL_SPELLVISUAL_KIT_ONCE),
+          "TargetCastKit: a one-shot kit 12 on each of the three units hit");
+    Check(!HasPlay(7, 12, WXL_SPELLVISUAL_KIT_ONCE), "a spell that went off before the module looked is not replayed");
+    Reset(); Tick();
+    Check(g_plays.empty(), "an event is handled once");
+    go(3, 100, { 2 }, false, g_now - 5000);
+    Reset(); Tick();
+    Check(g_plays.empty(), "an event older than a second and a half is skipped");
+    go(4, 200, { 2 }, false, g_now);
+    Reset(); Tick();
+    Check(g_plays.empty(), "a spell whose row has no cast kit draws nothing on go");
+    g_ini["MaxTargets"] = 2; ++g_iniStamp;
+    go(5, 100, { 2, 3, 4 }, false, g_now);
+    Reset(); Tick(1000);
+    Check(g_plays.size() == 2, "MaxTargets=2: two of the three hit units get the kit (and the ini was read again)");
+    g_ini.erase("MaxTargets"); ++g_iniStamp;
+
+    // 11. ini: own / others / switches
+    std::printf("switches\n");
+    g_ini["Others"] = 0; ++g_iniStamp;
+    p = {}; p.objectTarget = 2; g_pending[1] = p;
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick(1000);
+    Check(g_plays.empty(), "Others=0: another unit's cast is left alone");
+    g_casters = { Caster(1, 100, 0, 0, true) };
+    Reset(); Tick();
+    Check(HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "Others=0: the active player's own cast is still drawn");
+    g_casters.clear(); Tick();
+    g_ini.erase("Others"); g_ini["Precast"] = 0; ++g_iniStamp;
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick(1000);
+    Check(g_plays.empty(), "Precast=0: no precast kit");
+    g_casters.clear(); Tick();
+    g_ini.erase("Precast");
+
+    g_ini["Enabled"] = 0; ++g_iniStamp;
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick(1000);
+    Check(g_plays.empty(), "Enabled=0: nothing is drawn");
+    g_ini.erase("Enabled"); ++g_iniStamp;
+    g_casters.clear(); Tick(1000);
+
+    // 12. budget
+    g_ini["MaxEffects"] = 1; ++g_iniStamp;
+    g_casters = { Caster(1, 100), Caster(9, 100) };
+    g_pending[9] = p;
+    Reset(); Tick(1000);
+    Check(g_plays.size() == 1, "MaxEffects=1: the second looping kit is skipped");
+    g_casters.clear(); Tick();
+    g_ini.erase("MaxEffects"); ++g_iniStamp; Tick(1000);
+
+    // 12b. when a cast is over: the cast bar running out, a pushback, a cast the client dropped, the same spell again
+    std::printf("end of a cast\n");
+    p = {}; p.objectTarget = 2; g_pending[1] = p;
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    Check(HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "a precast is up");
+    g_casters[0].castStartMs += 300; g_casters[0].castEndMs += 300;       // a pushback moves both
+    Reset(); Tick();
+    Check(g_plays.empty() && g_clears.empty(), "a pushback is the same cast: no second kit, nothing taken off");
+    g_casters[0].castEndMs = g_now - 10;                                  // the bar has run out, the unit still says it is casting
+    Reset(); Tick();
+    Check(HasClear(2, 100, 11), "the cast bar ran out while the unit still lists the spell: the kit is taken off");
+    Reset(); Tick();
+    Check(g_plays.empty(), "and it is not played again");
+    g_casters.clear(); Tick();
+
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    Check(HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "another precast is up");
+    g_pending.erase(1);                                                   // the client dropped the cast (stopped, failed, gone off)
+    Reset(); Tick();
+    Check(HasClear(2, 100, 11), "the client dropped the cast's targets while the unit still lists the spell: the kit is taken off");
+    g_casters.clear(); g_pending[1] = p; Tick();
+
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    uint32_t oldEnd = g_casters[0].castEndMs;
+    g_casters[0].castStartMs = oldEnd + 10; g_casters[0].castEndMs = oldEnd + 2010;   // the same spell, cast again after the first one ended
+    Reset(); Tick(2050);
+    Check(HasClear(2, 100, 11) && HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "the same spell cast again: the first cast's kit comes off and the new cast gets its own");
+    g_casters.clear(); Tick();
+
+    g_casters = { Caster(1, 0, 300, 5) };
+    Reset(); Tick();
+    Check(HasPlay(5, 33, WXL_SPELLVISUAL_KIT_LOOP), "a channel is up");
+    g_casters[0].channelEndMs = g_now - 10;
+    Reset(); Tick();
+    Check(HasClear(5, 300, 33), "the channel's end time passed while the unit still lists it: the kit is taken off");
+    g_casters.clear(); Tick();
+
+    // 12c. Debug=1 says what it decides
+    std::printf("debug\n");
+    g_ini["Debug"] = 1; ++g_iniStamp;
+    g_log.clear();
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick(1000);
+    Check(LogHas("precast begins") && LogHas("targets: flags") && LogHas("play kit 11"), "Debug=1: the cast, its targets and the play are logged");
+    g_casters.clear(); g_log.clear(); Tick();
+    Check(LogHas("clear kit 11 of spell 100"), "Debug=1: the clear and how many effects it removed are logged");
+    g_ini.erase("Debug"); ++g_iniStamp; Tick(1000);
+
+    // 12d. decay animations: a kit is taken off with the decay flag unless DecayOnClear=0
+    std::printf("decay on clear\n");
+    p = {}; p.objectTarget = 2; g_pending[1] = p;
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    g_casters.clear(); Reset(); Tick();
+    Check(g_clears.size() == 1 && g_clears[0].flags == WXL_SPELLVISUAL_CLEAR_DECAY, "default: the kit is cleared with the decay flag, so a decay animation plays");
+    g_ini["DecayOnClear"] = 0; ++g_iniStamp; Tick(1000);
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    g_casters.clear(); Reset(); Tick();
+    Check(g_clears.size() == 1 && g_clears[0].flags == 0, "DecayOnClear=0: cleared without the flag, the kit vanishes at once");
+    g_ini.erase("DecayOnClear"); ++g_iniStamp; Tick(1000);
+
+    // 13. leaving the world forgets without calling back
+    std::printf("world leave\n");
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    Check(g_plays.size() == 1, "a cast is up");
+    g_tick(nullptr, g_now, 1);
+    g_casters.clear(); Reset(); Tick();
+    Check(g_clears.empty(), "after the world was left, nothing is cleared (the effects are gone with their objects)");
+
+    // 14. hot reload of the sidecar
+    std::printf("reload\n");
+    WriteCsv("ID;TargetPrecastKit\n5;77\n");
+    Tick(1200);
+    g_casters = { Caster(1, 100) };
+    g_pending[1] = p;
+    Reset(); Tick();
+    Check(HasPlay(2, 77, WXL_SPELLVISUAL_KIT_LOOP), "the sidecar was saved: the new row is used without a restart");
+    g_casters.clear(); Tick();
+
+    // 15. a missing sidecar
+    std::remove("WXL/SpellVisualExtra.csv");
+    g_log.clear();
+    Tick(1200);
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    Check(g_plays.empty() && LogHas("not found"), "no sidecar: nothing is drawn, and the log says where it looked");
+
+    if (shutdown) shutdown();
+    Check(g_tick == nullptr, "shutdown removes the tick");
+
+    std::printf(g_failed ? "\n%d FAILED\n" : "\nall passed\n", g_failed);
+    return g_failed ? 1 : 0;
+}
