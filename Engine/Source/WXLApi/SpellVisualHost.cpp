@@ -239,11 +239,13 @@ namespace wxl::api::spellvisualhost
 
         // What the call added to the object: the effects of a ground kit with a radius are told to cover it, as a dynamic object
         // (Blizzard, Consecration) is scaled; effects this call did not add are left alone.
+        const bool birth = p->structSize >= offsetof(WxlSpellVisualPlay, flags) + sizeof(p->flags) && (p->flags & WXL_SPELLVISUAL_PLAY_BIRTH_HOLD) != 0;
         uint32_t added = 0, onGround = 0;      // effects this call created; of them, the ones placed in the world (CEffect::InitFromUnit sets 0x8000)
         for (CEffect* e = host->m_effectList; e; e = e->m_next)
         {
             if (e->m_kitRec != kit || std::find(before.begin(), before.end(), e) != before.end()) continue;
             ++added;
+            if (birth) e->WxlBeginBirthHold();        // birth -> hold or stand on a loop (a no-op for an effect without a model)
             if (!(e->m_flags & 0x8000)) continue;
             ++onGround;
             if (p->atPosition && p->radius > 0.0f)

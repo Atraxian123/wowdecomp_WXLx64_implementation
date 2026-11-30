@@ -1,0 +1,236 @@
+diff --git a/WoW/Source/Object/ObjectClient/Effect_C.h b/WoW/Source/Object/ObjectClient/Effect_C.h
+--- a/WoW/Source/Object/ObjectClient/Effect_C.h
++++ b/WoW/Source/Object/ObjectClient/Effect_C.h
+@@ -33,6 +33,8 @@
+     static void ApplyModelAttachRecToMatrix(const SpellVisualKitModelAttachRec* attach, C44Matrix& matrix, float facing);
+     C44Matrix* TransformPosition(C44Matrix* matrix, CGObject_C* object);
+     void PostInitialize();
++    void WxlBeginBirthHold();     // WXL: birth (127) -> hold (158) or stand (0) on a loop, for the model of a looping kit
++    void WxlPlayFirstSequence();  // WXL: starts that chain: the birth if the model has one, else the hold, else the stand
+     void UpdateWorldObject(float elapsed, uint32_t flags);
+     void AddLootEffect(CGUnit_C* unit, void (*callback)(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param));
+     static void CleanUpStaticLists();
+@@ -83,6 +85,7 @@
+     /* 0104 */ CEffect** m_prevLink;
+     /* 0108 */ CEffect* m_next;
+     /* 010C */ uint32_t unused_010C;
++    /* WXL */ uint32_t m_wxlBirth;    // 1 = the model plays its birth, then its hold or stand on a loop (WxlBeginBirthHold)
+     /* WXL */ float m_wxlAreaRadius;  // yards a ground effect is to cover, set by the spell visual host (an area kit of a spell with a radius); 0 = none
+ 
+     CEffect();
+diff --git a/WoW/Source/Object/ObjectClient/Effect_C.cpp b/WoW/Source/Object/ObjectClient/Effect_C.cpp
+--- a/WoW/Source/Object/ObjectClient/Effect_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Effect_C.cpp
+@@ -309,6 +309,7 @@
+     this->m_prevLink = nullptr;
+     this->m_next = nullptr;
+     this->m_wxlAreaRadius = 0.0f;
++    this->m_wxlBirth = 0;
+ }
+ 
+ // VERIFY: c30a71c8 auto
+@@ -370,9 +371,49 @@
+         effect->SetEmissionRateIgnoresDistance(1);
+     }
+ 
++    if (effect->m_wxlBirth) {
++        effect->WxlPlayFirstSequence();
++        return;
++    }
++
+     model->SetBoneSequence(0xFFFFFFFF, 0, 0xFFFFFFFF, 0, 1.0f, 1, 1);
+ }
+ 
++// WXL: the first sequence of a looping kit's model that plays its birth: the birth (127) if it has one, else the hold (158), else the stand (0).
++void CEffect::WxlPlayFirstSequence() {
++    CM2Model* model = this->m_model;
++
++    if (!model) {
++        return;
++    }
++
++    uint32_t first = 0;
++
++    if (model->HasSequence(127)) {
++        first = 127;
++    } else if (model->HasSequence(158)) {
++        first = 158;
++    }
++
++    model->SetBoneSequence(0xFFFFFFFF, first, 0xFFFFFFFF, 0, 1.0f, 1, 1);
++}
++
++// WXL: gives the model of this effect the life birth -> hold or stand (loop) -> decay: the handler continues from the birth into the loop,
++// and the clear (CGObject_C::OnSpellEffectClear) plays the decay. A model that is not loaded yet starts it when it loads
++// (CreateModelFromEffect); one that already is has started its stand, which this replaces.
++void CEffect::WxlBeginBirthHold() {
++    if (!this->m_model) {
++        return;
++    }
++
++    this->m_wxlBirth = 1;
++    this->m_model->SetSequenceCallback(reinterpret_cast<void*>(&CGObject_C::BirthHoldHandler), reinterpret_cast<uintptr_t>(this));
++
++    if (this->m_model->IsLoaded(0, 0)) {
++        this->WxlPlayFirstSequence();
++    }
++}
++
+ // VERIFY: 392d7fa2 manual
+ // OFFSET: 0x006F7B00
+ void CEffect::EffectEvent(CM2Model* model, uint32_t boneId, uint32_t eventId, uint32_t data, const C3Vector* position, uint32_t time, uint64_t param) {
+diff --git a/WoW/Source/Object/ObjectClient/Object_C.h b/WoW/Source/Object/ObjectClient/Object_C.h
+--- a/WoW/Source/Object/ObjectClient/Object_C.h
++++ b/WoW/Source/Object/ObjectClient/Object_C.h
+@@ -83,6 +83,7 @@
+     static void LoopEffectHandler(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param);
+     static void EffectOnceHandler(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param);
+     static void EffectDecayHandler(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param);
++    static void BirthHoldHandler(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param);   // WXL
+     static void AuraDecayHandler(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param);
+     static void AuraEffectHoldHandler(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param);
+     static void AuraEffectHandler(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param);
+diff --git a/WoW/Source/Object/ObjectClient/Object_C.cpp b/WoW/Source/Object/ObjectClient/Object_C.cpp
+--- a/WoW/Source/Object/ObjectClient/Object_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Object_C.cpp
+@@ -500,6 +500,25 @@
+     }
+ }
+ 
++// WXL: the sequence handler of an effect that plays its birth first (CEffect::WxlBeginBirthHold): when the birth (127) ends the effect goes
++// on to its hold (158) or, without one, its stand (0), and whichever it is loops from then on. The decay (159) is played by the clear
++// (OnSpellEffectClear), which replaces this handler.
++void CGObject_C::BirthHoldHandler(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param) {
++    CEffect* effect = reinterpret_cast<CEffect*>(static_cast<uintptr_t>(param));
++
++    if (interrupted || !effect || !effect->m_model) {
++        return;
++    }
++
++    uint32_t next = sequenceId;
++
++    if (sequenceId == 127) {
++        next = effect->m_model->HasSequence(158) ? 158 : 0;
++    }
++
++    effect->m_model->SetBoneSequence(0xFFFFFFFF, next, 0xFFFFFFFF, 0, 1.0f, 1, 1);
++}
++
+ // VERIFY: d408d6ed manual
+ // OFFSET: 0x004D5E00
+ CGObject_C::CGObject_C() {
+diff --git a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -440,6 +440,9 @@
+ #define WXL_SPELLVISUAL_KIT_LOOP       4u   /* loops until cleared, on a unit (what a precast kit does) */
+ #define WXL_SPELLVISUAL_KIT_AREA_LOOP  7u   /* loops until cleared, at a ground point */
+ #define WXL_SPELLVISUAL_MAX_HITS       32
++/* WxlSpellVisualPlay.flags */
++#define WXL_SPELLVISUAL_PLAY_BIRTH_HOLD 0x1u /* the kit's models play their birth animation if they have one, then their hold (or stand) on a loop;
++                                                the decay is played by spellVisualClearKitEx with WXL_SPELLVISUAL_CLEAR_DECAY. For looping kits */
+ /* spellVisualClearKitEx flags */
+ #define WXL_SPELLVISUAL_CLEAR_DECAY    0x1u /* an effect whose model has a decay animation plays it before it goes (what the client does when
+                                                an aura ends); without it every effect vanishes at once */
+@@ -459,7 +462,7 @@
+     float    radius;            /* ground kits: yards. The kit's effects on the ground are scaled so their model covers this radius,
+                                    the way a dynamic object (Blizzard, Consecration) is: radius over the model's bounding radius
+                                    (or the effect name's AreaEffectSize), times the effect name's scale. 0 = no scaling */
+-    uint32_t reserved;
++    uint32_t flags;             /* WXL_SPELLVISUAL_PLAY_*, 0 for none (this was reserved and always 0: an older module is unaffected) */
+ } WxlSpellVisualPlay;
+ /* A spell that has just gone off (SMSG_SPELL_GO), with the units it hit. The core keeps the last 64. sequence counts up from 1. */
+ typedef struct WxlSpellVisualGoEvent
+diff --git a/Engine/Source/WXLApi/SpellVisualHost.cpp b/Engine/Source/WXLApi/SpellVisualHost.cpp
+--- a/Engine/Source/WXLApi/SpellVisualHost.cpp
++++ b/Engine/Source/WXLApi/SpellVisualHost.cpp
+@@ -239,11 +239,13 @@
+ 
+         // What the call added to the object: the effects of a ground kit with a radius are told to cover it, as a dynamic object
+         // (Blizzard, Consecration) is scaled; effects this call did not add are left alone.
++        const bool birth = p->structSize >= offsetof(WxlSpellVisualPlay, flags) + sizeof(p->flags) && (p->flags & WXL_SPELLVISUAL_PLAY_BIRTH_HOLD) != 0;
+         uint32_t added = 0, onGround = 0;      // effects this call created; of them, the ones placed in the world (CEffect::InitFromUnit sets 0x8000)
+         for (CEffect* e = host->m_effectList; e; e = e->m_next)
+         {
+             if (e->m_kitRec != kit || std::find(before.begin(), before.end(), e) != before.end()) continue;
+             ++added;
++            if (birth) e->WxlBeginBirthHold();        // birth -> hold or stand on a loop (a no-op for an effect without a model)
+             if (!(e->m_flags & 0x8000)) continue;
+             ++onGround;
+             if (p->atPosition && p->radius > 0.0f)
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -52,6 +52,7 @@
+             bool        cast       = true;     // TargetCastKit
+             bool        channel    = true;     // TargetChannelKit
+             bool        area       = true;     // TargetPrecastAreaKit
++            bool        birth      = true;     // BirthAnimation: a looping kit's models play their birth animation, then hold or stand on a loop
+             bool        decay      = true;     // DecayOnClear: a kit's model plays its decay animation when the kit is taken off
+             bool        debug      = false;    // log what is decided and what the client answered (Debug=1)
+             int         pollMs     = 33;       // how often the casters are looked at
+@@ -156,6 +157,7 @@
+             c.cast       = IniInt("Cast", 1) != 0;
+             c.channel    = IniInt("Channel", 1) != 0;
+             c.area       = IniInt("Area", 1) != 0;
++            c.birth      = IniInt("BirthAnimation", 1) != 0;
+             c.decay      = IniInt("DecayOnClear", 1) != 0;
+             c.debug      = IniInt("Debug", 0) != 0;
+             c.pollMs     = std::max(0, std::min(500, IniInt("PollMs", c.pollMs)));
+@@ -268,6 +270,7 @@
+             p.kitId      = kit;
+             p.kitType    = type;
+             p.hostGuid   = host;
++            if (g_cfg.birth) p.flags = WXL_SPELLVISUAL_PLAY_BIRTH_HOLD;      // the looping kits: birth -> hold or stand (loop); the clear plays the decay
+             if (pos)
+             {
+                 p.atPosition = 1;
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -74,6 +74,7 @@
+ PollMs=33            ; how often the casting units are looked at
+ MaxEffects=64        ; looping kits drawn at the same time; more are skipped (logged)
+ MaxTargets=16        ; units one cast's cast kit is drawn on
++BirthAnimation=1     ; 1 = a looping kit's models play their birth animation, then hold or stand on a loop; 0 = they just stand
+ DecayOnClear=1       ; 1 = a kit's model plays its decay animation when the kit is taken off; 0 = it vanishes at once
+ Debug=0              ; 1 = log what is decided and what the client answered (see "When a kit does not show")
+ ```
+@@ -86,6 +87,10 @@
+ * A cast's precast is **while its cast bar runs**: the kits come off when the bar's end time passes (the client can keep a unit's
+   casting spell set a little longer), when the cast is stopped or goes off, or when the client drops the cast's targets. A pushback does
+   not restart the kits. The same goes for a channel and its end time.
++* **Birth, hold, decay.** A looping kit's models (precast, channel and ground kits) are animated the way the client animates a spell's
++  own effects: the **birth** animation (sequence 127) first if the model has one, then its **hold** (158) or, without one, its **stand**
++  (0) on a loop, then the **decay** (159) when the kit is taken off (see below). Whatever the model lacks is skipped. `BirthAnimation=0`
++  makes the models start straight on their hold or stand. A one-shot kit (`TargetCastKit`) plays as the client plays it, without the birth.
+ * **Decay animations.** When a looping kit is taken off (the cast bar ends, the channel ends, the target changes), a model that has a decay
+   animation (sequence 159 in the M2) plays it and goes when it ends, the way the client ends a spell's effects when its aura fades; a model
+   without one goes at once. `DecayOnClear=0` makes every kit vanish at once. A one-shot kit (`TargetCastKit`) is not taken off: it ends
+diff --git a/Tools/WxlModuleTest/spell_visual_extra_test.cpp b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+--- a/Tools/WxlModuleTest/spell_visual_extra_test.cpp
++++ b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+@@ -449,6 +449,23 @@
+     Check(g_clears.size() == 1 && g_clears[0].flags == 0, "DecayOnClear=0: cleared without the flag, the kit vanishes at once");
+     g_ini.erase("DecayOnClear"); ++g_iniStamp; Tick(1000);
+ 
++    // 12e. the birth animation is asked for on looping kits, and only there
++    std::printf("birth animation\n");
++    p = {}; p.objectTarget = 2; g_pending[1] = p;
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    Check(g_plays.size() == 1 && (g_plays[0].p.flags & WXL_SPELLVISUAL_PLAY_BIRTH_HOLD), "default: a looping kit is played with the birth flag (birth, then hold or stand)");
++    g_casters.clear(); Tick();
++    g_ini["BirthAnimation"] = 0; ++g_iniStamp; Tick(1000);
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    Check(g_plays.size() == 1 && g_plays[0].p.flags == 0, "BirthAnimation=0: no birth flag");
++    g_casters.clear(); Tick();
++    g_ini.erase("BirthAnimation"); ++g_iniStamp; Tick(1000);
++    go(20, 100, { 2 }, false, g_now);
++    Reset(); Tick();
++    Check(g_plays.size() == 1 && g_plays[0].p.kitType == WXL_SPELLVISUAL_KIT_ONCE && g_plays[0].p.flags == 0, "the one-shot cast kit is played without the birth flag");
++
+     // 13. leaving the world forgets without calling back
+     std::printf("world leave\n");
+     g_casters = { Caster(1, 100) };

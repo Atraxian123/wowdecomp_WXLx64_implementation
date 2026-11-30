@@ -500,6 +500,25 @@ void CGObject_C::LoopEffectHandler(CM2Model* model, uint32_t boneId, uint32_t se
     }
 }
 
+// WXL: the sequence handler of an effect that plays its birth first (CEffect::WxlBeginBirthHold): when the birth (127) ends the effect goes
+// on to its hold (158) or, without one, its stand (0), and whichever it is loops from then on. The decay (159) is played by the clear
+// (OnSpellEffectClear), which replaces this handler.
+void CGObject_C::BirthHoldHandler(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param) {
+    CEffect* effect = reinterpret_cast<CEffect*>(static_cast<uintptr_t>(param));
+
+    if (interrupted || !effect || !effect->m_model) {
+        return;
+    }
+
+    uint32_t next = sequenceId;
+
+    if (sequenceId == 127) {
+        next = effect->m_model->HasSequence(158) ? 158 : 0;
+    }
+
+    effect->m_model->SetBoneSequence(0xFFFFFFFF, next, 0xFFFFFFFF, 0, 1.0f, 1, 1);
+}
+
 // VERIFY: d408d6ed manual
 // OFFSET: 0x004D5E00
 CGObject_C::CGObject_C() {

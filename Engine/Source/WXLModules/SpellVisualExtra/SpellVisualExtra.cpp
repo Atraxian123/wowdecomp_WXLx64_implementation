@@ -52,6 +52,7 @@ namespace wxl::spellvisualextra
             bool        cast       = true;     // TargetCastKit
             bool        channel    = true;     // TargetChannelKit
             bool        area       = true;     // TargetPrecastAreaKit
+            bool        birth      = true;     // BirthAnimation: a looping kit's models play their birth animation, then hold or stand on a loop
             bool        decay      = true;     // DecayOnClear: a kit's model plays its decay animation when the kit is taken off
             bool        debug      = false;    // log what is decided and what the client answered (Debug=1)
             int         pollMs     = 33;       // how often the casters are looked at
@@ -156,6 +157,7 @@ namespace wxl::spellvisualextra
             c.cast       = IniInt("Cast", 1) != 0;
             c.channel    = IniInt("Channel", 1) != 0;
             c.area       = IniInt("Area", 1) != 0;
+            c.birth      = IniInt("BirthAnimation", 1) != 0;
             c.decay      = IniInt("DecayOnClear", 1) != 0;
             c.debug      = IniInt("Debug", 0) != 0;
             c.pollMs     = std::max(0, std::min(500, IniInt("PollMs", c.pollMs)));
@@ -268,6 +270,7 @@ namespace wxl::spellvisualextra
             p.kitId      = kit;
             p.kitType    = type;
             p.hostGuid   = host;
+            if (g_cfg.birth) p.flags = WXL_SPELLVISUAL_PLAY_BIRTH_HOLD;      // the looping kits: birth -> hold or stand (loop); the clear plays the decay
             if (pos)
             {
                 p.atPosition = 1;

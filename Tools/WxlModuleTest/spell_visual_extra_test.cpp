@@ -449,6 +449,23 @@ int main(int argc, char** argv)
     Check(g_clears.size() == 1 && g_clears[0].flags == 0, "DecayOnClear=0: cleared without the flag, the kit vanishes at once");
     g_ini.erase("DecayOnClear"); ++g_iniStamp; Tick(1000);
 
+    // 12e. the birth animation is asked for on looping kits, and only there
+    std::printf("birth animation\n");
+    p = {}; p.objectTarget = 2; g_pending[1] = p;
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    Check(g_plays.size() == 1 && (g_plays[0].p.flags & WXL_SPELLVISUAL_PLAY_BIRTH_HOLD), "default: a looping kit is played with the birth flag (birth, then hold or stand)");
+    g_casters.clear(); Tick();
+    g_ini["BirthAnimation"] = 0; ++g_iniStamp; Tick(1000);
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    Check(g_plays.size() == 1 && g_plays[0].p.flags == 0, "BirthAnimation=0: no birth flag");
+    g_casters.clear(); Tick();
+    g_ini.erase("BirthAnimation"); ++g_iniStamp; Tick(1000);
+    go(20, 100, { 2 }, false, g_now);
+    Reset(); Tick();
+    Check(g_plays.size() == 1 && g_plays[0].p.kitType == WXL_SPELLVISUAL_KIT_ONCE && g_plays[0].p.flags == 0, "the one-shot cast kit is played without the birth flag");
+
     // 13. leaving the world forgets without calling back
     std::printf("world leave\n");
     g_casters = { Caster(1, 100) };

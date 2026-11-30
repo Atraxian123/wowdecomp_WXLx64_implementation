@@ -33,6 +33,8 @@ class CEffect {
     static void ApplyModelAttachRecToMatrix(const SpellVisualKitModelAttachRec* attach, C44Matrix& matrix, float facing);
     C44Matrix* TransformPosition(C44Matrix* matrix, CGObject_C* object);
     void PostInitialize();
+    void WxlBeginBirthHold();     // WXL: birth (127) -> hold (158) or stand (0) on a loop, for the model of a looping kit
+    void WxlPlayFirstSequence();  // WXL: starts that chain: the birth if the model has one, else the hold, else the stand
     void UpdateWorldObject(float elapsed, uint32_t flags);
     void AddLootEffect(CGUnit_C* unit, void (*callback)(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param));
     static void CleanUpStaticLists();
@@ -83,6 +85,7 @@ class CEffect {
     /* 0104 */ CEffect** m_prevLink;
     /* 0108 */ CEffect* m_next;
     /* 010C */ uint32_t unused_010C;
+    /* WXL */ uint32_t m_wxlBirth;    // 1 = the model plays its birth, then its hold or stand on a loop (WxlBeginBirthHold)
     /* WXL */ float m_wxlAreaRadius;  // yards a ground effect is to cover, set by the spell visual host (an area kit of a spell with a radius); 0 = none
 
     CEffect();

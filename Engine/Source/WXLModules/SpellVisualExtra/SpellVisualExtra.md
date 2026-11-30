@@ -74,6 +74,7 @@ Area=1               ; TargetPrecastAreaKit
 PollMs=33            ; how often the casting units are looked at
 MaxEffects=64        ; looping kits drawn at the same time; more are skipped (logged)
 MaxTargets=16        ; units one cast's cast kit is drawn on
+BirthAnimation=1     ; 1 = a looping kit's models play their birth animation, then hold or stand on a loop; 0 = they just stand
 DecayOnClear=1       ; 1 = a kit's model plays its decay animation when the kit is taken off; 0 = it vanishes at once
 Debug=0              ; 1 = log what is decided and what the client answered (see "When a kit does not show")
 ```
@@ -86,6 +87,10 @@ Everything is logged under the category `SVX` (WXL.log is itself opt-in: `[Log] 
 * A cast's precast is **while its cast bar runs**: the kits come off when the bar's end time passes (the client can keep a unit's
   casting spell set a little longer), when the cast is stopped or goes off, or when the client drops the cast's targets. A pushback does
   not restart the kits. The same goes for a channel and its end time.
+* **Birth, hold, decay.** A looping kit's models (precast, channel and ground kits) are animated the way the client animates a spell's
+  own effects: the **birth** animation (sequence 127) first if the model has one, then its **hold** (158) or, without one, its **stand**
+  (0) on a loop, then the **decay** (159) when the kit is taken off (see below). Whatever the model lacks is skipped. `BirthAnimation=0`
+  makes the models start straight on their hold or stand. A one-shot kit (`TargetCastKit`) plays as the client plays it, without the birth.
 * **Decay animations.** When a looping kit is taken off (the cast bar ends, the channel ends, the target changes), a model that has a decay
   animation (sequence 159 in the M2) plays it and goes when it ends, the way the client ends a spell's effects when its aura fades; a model
   without one goes at once. `DecayOnClear=0` makes every kit vanish at once. A one-shot kit (`TargetCastKit`) is not taken off: it ends

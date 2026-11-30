@@ -440,6 +440,9 @@ typedef void (*WxlSpellAreaRenderFn)(void* user, uint32_t triFlags, uint32_t pro
 #define WXL_SPELLVISUAL_KIT_LOOP       4u   /* loops until cleared, on a unit (what a precast kit does) */
 #define WXL_SPELLVISUAL_KIT_AREA_LOOP  7u   /* loops until cleared, at a ground point */
 #define WXL_SPELLVISUAL_MAX_HITS       32
+/* WxlSpellVisualPlay.flags */
+#define WXL_SPELLVISUAL_PLAY_BIRTH_HOLD 0x1u /* the kit's models play their birth animation if they have one, then their hold (or stand) on a loop;
+                                                the decay is played by spellVisualClearKitEx with WXL_SPELLVISUAL_CLEAR_DECAY. For looping kits */
 /* spellVisualClearKitEx flags */
 #define WXL_SPELLVISUAL_CLEAR_DECAY    0x1u /* an effect whose model has a decay animation plays it before it goes (what the client does when
                                                an aura ends); without it every effect vanishes at once */
@@ -459,7 +462,7 @@ typedef struct WxlSpellVisualPlay
     float    radius;            /* ground kits: yards. The kit's effects on the ground are scaled so their model covers this radius,
                                    the way a dynamic object (Blizzard, Consecration) is: radius over the model's bounding radius
                                    (or the effect name's AreaEffectSize), times the effect name's scale. 0 = no scaling */
-    uint32_t reserved;
+    uint32_t flags;             /* WXL_SPELLVISUAL_PLAY_*, 0 for none (this was reserved and always 0: an older module is unaffected) */
 } WxlSpellVisualPlay;
 /* A spell that has just gone off (SMSG_SPELL_GO), with the units it hit. The core keeps the last 64. sequence counts up from 1. */
 typedef struct WxlSpellVisualGoEvent

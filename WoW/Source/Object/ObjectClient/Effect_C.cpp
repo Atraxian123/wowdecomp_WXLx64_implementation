@@ -309,6 +309,7 @@ CEffect::CEffect() {
     this->m_prevLink = nullptr;
     this->m_next = nullptr;
     this->m_wxlAreaRadius = 0.0f;
+    this->m_wxlBirth = 0;
 }
 
 // VERIFY: c30a71c8 auto
@@ -370,7 +371,47 @@ void CEffect::CreateModelFromEffect(CM2Model* model, void* arg) {
         effect->SetEmissionRateIgnoresDistance(1);
     }
 
+    if (effect->m_wxlBirth) {
+        effect->WxlPlayFirstSequence();
+        return;
+    }
+
     model->SetBoneSequence(0xFFFFFFFF, 0, 0xFFFFFFFF, 0, 1.0f, 1, 1);
+}
+
+// WXL: the first sequence of a looping kit's model that plays its birth: the birth (127) if it has one, else the hold (158), else the stand (0).
+void CEffect::WxlPlayFirstSequence() {
+    CM2Model* model = this->m_model;
+
+    if (!model) {
+        return;
+    }
+
+    uint32_t first = 0;
+
+    if (model->HasSequence(127)) {
+        first = 127;
+    } else if (model->HasSequence(158)) {
+        first = 158;
+    }
+
+    model->SetBoneSequence(0xFFFFFFFF, first, 0xFFFFFFFF, 0, 1.0f, 1, 1);
+}
+
+// WXL: gives the model of this effect the life birth -> hold or stand (loop) -> decay: the handler continues from the birth into the loop,
+// and the clear (CGObject_C::OnSpellEffectClear) plays the decay. A model that is not loaded yet starts it when it loads
+// (CreateModelFromEffect); one that already is has started its stand, which this replaces.
+void CEffect::WxlBeginBirthHold() {
+    if (!this->m_model) {
+        return;
+    }
+
+    this->m_wxlBirth = 1;
+    this->m_model->SetSequenceCallback(reinterpret_cast<void*>(&CGObject_C::BirthHoldHandler), reinterpret_cast<uintptr_t>(this));
+
+    if (this->m_model->IsLoaded(0, 0)) {
+        this->WxlPlayFirstSequence();
+    }
 }
 
 // VERIFY: 392d7fa2 manual
