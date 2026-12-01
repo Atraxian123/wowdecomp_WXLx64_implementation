@@ -1,0 +1,156 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -389,6 +389,7 @@
+ PrecastMinSpeed=0.5        ; limits of that playback speed (1.0 = authored speed)
+ PrecastMaxSpeed=2.0
+ LoopShorterAnimations=0    ; 1 = a precast naturally shorter than the cast keeps its authored speed and loops; longer ones are still fitted
++Debug=0                    ; 1 = log every precast animation to WXL.log (category ANIM): sequence length, cast time with haste, cast speed modifier, limits, the speed chosen and why (or why it was not scaled)
+ ```
+ 
+ Flying mounts and units in flight pick the first flight animation their model has (`MOUNT_FLIGHT_*` 548/556/552/554/562, then the
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+--- a/Example config files/WXLSetup.ini
++++ b/Example config files/WXLSetup.ini
+@@ -159,6 +159,8 @@
+ ; 1 = loop shorter precasts instead of stretching them
+ PrecastMinSpeed=0.5
+ PrecastMaxSpeed=10.0
++Debug=0
++; 1 = log every precast animation (sequence length, hasted cast time, cast speed modifier, speed chosen and why) to WXL.log, category ANIM
+ 
+ [Outline]
+ Enabled=1
+diff --git a/Engine/Source/WXL/CastAnim.cpp b/Engine/Source/WXL/CastAnim.cpp
+--- a/Engine/Source/WXL/CastAnim.cpp
++++ b/Engine/Source/WXL/CastAnim.cpp
+@@ -26,6 +26,7 @@
+             float minSpeed = 0.5f;
+             float maxSpeed = 2.0f;
+             bool loopShorter = false;
++            bool debug = false;
+ 
+             Config()
+             {
+@@ -33,6 +34,7 @@
+                 minSpeed = IniFloat("Animation", "PrecastMinSpeed", 0.5f);
+                 maxSpeed = IniFloat("Animation", "PrecastMaxSpeed", 2.0f);
+                 loopShorter = IniInt("Animation", "LoopShorterAnimations", 0) != 0;
++                debug = IniInt("Animation", "Debug", 0) != 0;
+ 
+                 // A zero, negative or inverted range would stall the animation or divide by zero later.
+                 if (!(minSpeed > 0.0f)) minSpeed = 0.5f;
+@@ -70,4 +72,32 @@
+     float PrecastMinSpeed() { return Cfg().minSpeed; }
+     float PrecastMaxSpeed() { return Cfg().maxSpeed; }
+     bool LoopShorterAnimations() { return Cfg().loopShorter; }
++    bool Debug() { return Cfg().debug; }
++
++    void LogPrecastDecision(uint32_t spellId, uint32_t animId, uint32_t durationMs, int32_t castTimeMs, float castSpeedMod, float speedBefore, float speedAfter)
++    {
++        const Config& c = Cfg();
++        if (!c.debug) return;
++        const char* why = "scaled";
++        if (durationMs == 0) why = "no sequence length: left as it was";
++        else if (castTimeMs <= 0) why = "no cast time (instant): left as it was";
++        else if (castTimeMs == 0x7FFFFFFF) why = "cast time is the until-cancelled placeholder: left as it was";
++        else if (c.loopShorter && static_cast<double>(durationMs) * (castSpeedMod > 1.0f ? castSpeedMod : 1.0f) <= static_cast<double>(castTimeMs))
++            why = "LoopShorterAnimations=1 and it fits: authored speed (slowed only by negative haste), it loops";
++        else
++        {
++            const float wanted = static_cast<float>(durationMs) / static_cast<float>(castTimeMs);
++            if (wanted < c.minSpeed) why = "fitted, but held at PrecastMinSpeed";
++            else if (wanted > c.maxSpeed) why = "fitted, but held at PrecastMaxSpeed";
++            else why = "fitted exactly to the cast time";
++        }
++        wxl::LogCat("ANIM", "precast animation %u of spell %u: sequence %u ms, cast time %d ms (cast speed modifier %.3f), limits %.2f..%.2f, loop mode %d: speed %.3f -> %.3f (%s)",
++                    animId, spellId, durationMs, castTimeMs, castSpeedMod, c.minSpeed, c.maxSpeed, c.loopShorter ? 1 : 0, speedBefore, speedAfter, why);
++    }
++
++    void LogPrecastSkipped(uint32_t spellId, uint32_t animId, const char* reason)
++    {
++        if (!Cfg().debug) return;
++        wxl::LogCat("ANIM", "precast animation %u (spell %u) not scaled: %s", animId, spellId, reason);
++    }
+ }
+diff --git a/Engine/Source/WXL/CastAnim.h b/Engine/Source/WXL/CastAnim.h
+--- a/Engine/Source/WXL/CastAnim.h
++++ b/Engine/Source/WXL/CastAnim.h
+@@ -24,6 +24,10 @@
+ //     ;     A precast longer than the cast time is always fitted. Only has an effect with the switch above on.
+ //     LoopShorterAnimations=0
+ //
++//     ; 1 = log (WXL.log, category ANIM, so [Log] Enabled=1 is needed) what every precast animation did: the sequence length, the cast time
++//     ;     with haste, the unit's cast speed modifier, the limits and the speed that was chosen; or why it was not scaled.
++//     Debug=0
++//
+ // The values are read once, on first use. Edit the ini, restart the client.
+ //
+ // The decision is a pure function (PrecastSpeed) so a host test can run it without the game.
+@@ -44,6 +48,14 @@
+     /// [Animation] LoopShorterAnimations. False unless the ini sets it.
+     bool LoopShorterAnimations();
+ 
++    /// [Animation] Debug. False unless the ini sets it.
++    bool Debug();
++
++    /// Debug log lines (a no-op unless [Animation] Debug=1). Called by CGUnit_C::PlayBaseAnimation for a precast animation:
++    /// what was decided (`castSpeedMod` is 1 when the spell is not touched by haste), or why nothing was scaled.
++    void LogPrecastDecision(uint32_t spellId, uint32_t animId, uint32_t durationMs, int32_t castTimeMs, float castSpeedMod, float speedBefore, float speedAfter);
++    void LogPrecastSkipped(uint32_t spellId, uint32_t animId, const char* reason);
++
+     /// Playback speed that makes a sequence of `durationMs` last `castTimeMs`, clamped to [minSpeed, maxSpeed].
+     /// Returns `fallback` (the speed the caller already has, normally 1.0) when there is nothing to scale: no
+     /// sequence length, or a cast time that is not a real, finite duration (instant, negative, or the
+diff --git a/WoW/Source/Object/ObjectClient/Unit_C.cpp b/WoW/Source/Object/ObjectClient/Unit_C.cpp
+--- a/WoW/Source/Object/ObjectClient/Unit_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Unit_C.cpp
+@@ -4516,12 +4516,27 @@
+     // GetSpellCastingTime already includes haste, and the speed is fixed here, once, when the sequence starts:
+     // the cast time of a spell in progress does not change. Channels (they loop their own animation) and instant
+     // or open-ended casts are left at the stock speed; PrecastSpeed returns the speed it was given for those.
++    // ([Animation] Debug=1 logs what was decided, or why nothing was scaled, for every precast-class animation.)
++    if (wxl::castanim::Debug() && AnimClassBehavior(GetAnimBehaviorId(anim)) == 31) {
++        if (!wxl::castanim::ScalePrecastEnabled()) {
++            wxl::castanim::LogPrecastSkipped(this->m_castSpellId, anim, "[Animation] ScalePrecastToCastTime is 0");
++        } else if (!this->m_castSpellId) {
++            wxl::castanim::LogPrecastSkipped(0, anim, "the unit has no casting spell");
++        } else if (this->m_unit->m_unitChannelSpell) {
++            wxl::castanim::LogPrecastSkipped(this->m_castSpellId, anim, "the unit is channeling");
++        } else if (!(this->m_animationState & 0x400)) {
++            wxl::castanim::LogPrecastSkipped(this->m_castSpellId, anim, "the casting flag is not set on the unit");
++        }
++    }
++
+     if (wxl::castanim::ScalePrecastEnabled() && this->m_castSpellId && !this->m_unit->m_unitChannelSpell
+         && (this->m_animationState & 0x400) && AnimClassBehavior(GetAnimBehaviorId(anim)) == 31) {
+         SpellRec castSpell;
+ 
+         if (g_spellDB.GetRecord(this->m_castSpellId, &castSpell)) {
+             const int32_t castTime = this->GetSpellCastingTime(&castSpell);
++            const float speedBefore = speed;
++            float debugCastSpeedMod = 1.0f;
+ 
+             if (wxl::castanim::LoopShorterAnimations()) {
+                 // [Animation] LoopShorterAnimations=1: a precast shorter than the cast keeps its authored speed and
+@@ -4533,12 +4548,20 @@
+                     castSpeedMod = this->m_unit->m_unitModCastSpeed;
+                 }
+ 
++                debugCastSpeedMod = castSpeedMod;
++
+                 speed = wxl::castanim::PrecastSpeedLooping(info.m_duration, castTime, castSpeedMod,
+                                                            wxl::castanim::PrecastMinSpeed(), wxl::castanim::PrecastMaxSpeed(), speed);
+             } else {
+                 speed = wxl::castanim::PrecastSpeed(info.m_duration, castTime,
+                                                     wxl::castanim::PrecastMinSpeed(), wxl::castanim::PrecastMaxSpeed(), speed);
++
++                if (!(castSpell.m_attributes & 0x30) && !(castSpell.m_attributesExC & 0x20000000)) {
++                    debugCastSpeedMod = this->m_unit->m_unitModCastSpeed;
++                }
+             }
++
++            wxl::castanim::LogPrecastDecision(this->m_castSpellId, anim, info.m_duration, castTime, debugCastSpeedMod, speedBefore, speed);
+         }
+     }
+ 

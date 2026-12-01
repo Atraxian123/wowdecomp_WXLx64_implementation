@@ -24,6 +24,12 @@
 //     ;     A precast longer than the cast time is always fitted. Only has an effect with the switch above on.
 //     LoopShorterAnimations=0
 //
+//     ; 1 = log (WXL.log, category ANIM, so [Log] Enabled=1 is needed) what every precast animation did: the sequence length, the cast time
+//     ;     with haste, the unit's cast speed modifier, the limits and the speed that was chosen; or why it was not scaled.
+//     ;     Also logs every animation a unit starts while it casts or channels (animation id, behavior id, behavior class, speed), so
+//     ;     you can see which animation really plays and whether it is a precast one (class 31, the only class that is scaled).
+//     Debug=0
+//
 // The values are read once, on first use. Edit the ini, restart the client.
 //
 // The decision is a pure function (PrecastSpeed) so a host test can run it without the game.
@@ -43,6 +49,18 @@ namespace wxl::castanim
 
     /// [Animation] LoopShorterAnimations. False unless the ini sets it.
     bool LoopShorterAnimations();
+
+    /// [Animation] Debug. False unless the ini sets it.
+    bool Debug();
+
+    /// Debug log lines (a no-op unless [Animation] Debug=1). Called by CGUnit_C::PlayBaseAnimation for a precast animation:
+    /// what was decided (`castSpeedMod` is 1 when the spell is not touched by haste), or why nothing was scaled.
+    void LogPrecastDecision(uint32_t spellId, uint32_t animId, uint32_t durationMs, int32_t castTimeMs, float castSpeedMod, float speedBefore, float speedAfter);
+    void LogPrecastSkipped(uint32_t spellId, uint32_t animId, const char* reason);
+
+    /// Debug log line for ANY animation started while the unit casts or channels (a no-op unless [Animation] Debug=1): `behaviorClass` is
+    /// what the scaling looks at (31 = precast, the only class scaled).
+    void LogCastingAnim(uint32_t castSpellId, uint32_t channelSpellId, uint32_t animId, int32_t behaviorId, int32_t behaviorClass, bool castingFlag, float speed);
 
     /// Playback speed that makes a sequence of `durationMs` last `castTimeMs`, clamped to [minSpeed, maxSpeed].
     /// Returns `fallback` (the speed the caller already has, normally 1.0) when there is nothing to scale: no

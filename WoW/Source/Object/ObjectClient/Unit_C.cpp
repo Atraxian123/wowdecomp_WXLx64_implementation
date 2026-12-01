@@ -4516,12 +4516,32 @@ void CGUnit_C::PlayBaseAnimation(uint32_t animId, int32_t flags) {
     // GetSpellCastingTime already includes haste, and the speed is fixed here, once, when the sequence starts:
     // the cast time of a spell in progress does not change. Channels (they loop their own animation) and instant
     // or open-ended casts are left at the stock speed; PrecastSpeed returns the speed it was given for those.
+    // ([Animation] Debug=1 logs every animation started while the unit casts or channels, and what was decided, or why nothing was scaled, for every precast-class one.)
+    if (wxl::castanim::Debug() && (this->m_castSpellId || this->m_unit->m_unitChannelSpell || (this->m_animationState & 0x400))) {
+        const int32_t debugBehavior = GetAnimBehaviorId(anim);
+        wxl::castanim::LogCastingAnim(this->m_castSpellId, this->m_unit->m_unitChannelSpell, anim, debugBehavior, AnimClassBehavior(debugBehavior), (this->m_animationState & 0x400) != 0, speed);
+    }
+
+    if (wxl::castanim::Debug() && AnimClassBehavior(GetAnimBehaviorId(anim)) == 31) {
+        if (!wxl::castanim::ScalePrecastEnabled()) {
+            wxl::castanim::LogPrecastSkipped(this->m_castSpellId, anim, "[Animation] ScalePrecastToCastTime is 0");
+        } else if (!this->m_castSpellId) {
+            wxl::castanim::LogPrecastSkipped(0, anim, "the unit has no casting spell");
+        } else if (this->m_unit->m_unitChannelSpell) {
+            wxl::castanim::LogPrecastSkipped(this->m_castSpellId, anim, "the unit is channeling");
+        } else if (!(this->m_animationState & 0x400)) {
+            wxl::castanim::LogPrecastSkipped(this->m_castSpellId, anim, "the casting flag is not set on the unit");
+        }
+    }
+
     if (wxl::castanim::ScalePrecastEnabled() && this->m_castSpellId && !this->m_unit->m_unitChannelSpell
         && (this->m_animationState & 0x400) && AnimClassBehavior(GetAnimBehaviorId(anim)) == 31) {
         SpellRec castSpell;
 
         if (g_spellDB.GetRecord(this->m_castSpellId, &castSpell)) {
             const int32_t castTime = this->GetSpellCastingTime(&castSpell);
+            const float speedBefore = speed;
+            float debugCastSpeedMod = 1.0f;
 
             if (wxl::castanim::LoopShorterAnimations()) {
                 // [Animation] LoopShorterAnimations=1: a precast shorter than the cast keeps its authored speed and
@@ -4533,12 +4553,20 @@ void CGUnit_C::PlayBaseAnimation(uint32_t animId, int32_t flags) {
                     castSpeedMod = this->m_unit->m_unitModCastSpeed;
                 }
 
+                debugCastSpeedMod = castSpeedMod;
+
                 speed = wxl::castanim::PrecastSpeedLooping(info.m_duration, castTime, castSpeedMod,
                                                            wxl::castanim::PrecastMinSpeed(), wxl::castanim::PrecastMaxSpeed(), speed);
             } else {
                 speed = wxl::castanim::PrecastSpeed(info.m_duration, castTime,
                                                     wxl::castanim::PrecastMinSpeed(), wxl::castanim::PrecastMaxSpeed(), speed);
+
+                if (!(castSpell.m_attributes & 0x30) && !(castSpell.m_attributesExC & 0x20000000)) {
+                    debugCastSpeedMod = this->m_unit->m_unitModCastSpeed;
+                }
             }
+
+            wxl::castanim::LogPrecastDecision(this->m_castSpellId, anim, info.m_duration, castTime, debugCastSpeedMod, speedBefore, speed);
         }
     }
 

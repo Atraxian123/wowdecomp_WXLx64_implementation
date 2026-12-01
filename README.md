@@ -389,6 +389,7 @@ ScalePrecastToCastTime=0   ; 1 = the spell precast (wind-up) animation plays at 
 PrecastMinSpeed=0.5        ; limits of that playback speed (1.0 = authored speed)
 PrecastMaxSpeed=2.0
 LoopShorterAnimations=0    ; 1 = a precast naturally shorter than the cast keeps its authored speed and loops; longer ones are still fitted
+Debug=0                    ; 1 = log to WXL.log (category ANIM) every animation a unit starts while it casts or channels (animation id, behavior id and class; only class 31, the precast, is scaled), and for every precast animation: sequence length, cast time with haste, cast speed modifier, limits, the speed chosen and why (or why it was not scaled)
 ```
 
 Flying mounts and units in flight pick the first flight animation their model has (`MOUNT_FLIGHT_*` 548/556/552/554/562, then the
