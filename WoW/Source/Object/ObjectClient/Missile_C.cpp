@@ -1002,15 +1002,29 @@ CMissile::~CMissile() {
 // SpellVisual row they come from and the impact kit they were given, so they fly, land and impact as that projectile and not as the first.
 static int32_t s_wxlSecondVisualId = 0;
 static int32_t s_wxlSecondImpactKit = 0;
+static bool s_wxlSecondOwnMotion = false;   // SpellVisualExtra.csv ProjectileFlags bit 4
 
-void CMissile::WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit) {
+void CMissile::WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit, bool ownMotion) {
     s_wxlSecondVisualId = visualId;
     s_wxlSecondImpactKit = impactKit;
+    s_wxlSecondOwnMotion = ownMotion;
 }
 
 void CMissile::WxlEndSecondProjectile() {
     s_wxlSecondVisualId = 0;
     s_wxlSecondImpactKit = 0;
+    s_wxlSecondOwnMotion = false;
+}
+
+// WXL: the visual whose missile motion (SpellMissileMotion) and ground-follow settings a missile being created takes. The client reads them from the spell's
+// own visual. A second projectile launched with ProjectileFlags bit 4 reads them from the visual it is launched with (its own row); every other missile,
+// the first projectile and a second one without the bit, keeps the client's choice.
+const SpellVisualRec* CMissile::WxlMotionVisual(const SpellRec* spell, const SpellVisualRec* launchVisual) {
+    if (s_wxlSecondVisualId && s_wxlSecondOwnMotion && launchVisual) {
+        return launchVisual;
+    }
+
+    return GetSpellVisual(spell);
 }
 
 // VERIFY: 28f4590a auto

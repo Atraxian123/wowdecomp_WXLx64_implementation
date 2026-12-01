@@ -41,8 +41,9 @@ class CMissile {
     static CMissile* s_inFlightMissileList;
     static CMissile* s_missileDestroyList;
     static CMissile* NewMissile();
-    static void WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit);   // WXL: the missiles created until the End are a spell's second projectile
+    static void WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit, bool ownMotion = false);   // WXL: the missiles created until the End are a spell's second projectile (ownMotion: they fly with their own visual's motion)
     static void WxlEndSecondProjectile();
+    static const SpellVisualRec* WxlMotionVisual(const SpellRec* spell, const SpellVisualRec* launchVisual);   // WXL: the visual a missile's motion and ground-follow are read from
     static CMissile* CopyMissile(const CMissile* source);
     static void ClearInFlightMissilesWithTarget(WOWGUID target);
     static uint32_t* s_missileHeap;

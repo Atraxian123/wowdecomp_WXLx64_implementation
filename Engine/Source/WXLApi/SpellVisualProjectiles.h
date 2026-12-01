@@ -60,6 +60,7 @@ namespace wxl::api::spellvisualhost
             out.secondImpactKit = row->secondImpactKit;
             out.secondPrecastKit = row->secondPrecastKit;
             out.secondCastKit    = row->secondCastKit;
+            out.secondMotion     = (row->flags & WXL_SPELLVISUAL_PROJ_SECOND_MOTION) != 0;
             if (row->flags & WXL_SPELLVISUAL_PROJ_RANDOM)
             {
                 out.choice = (random & 1u) ? kProjectileSecondOnly : kProjectileFirstOnly;
