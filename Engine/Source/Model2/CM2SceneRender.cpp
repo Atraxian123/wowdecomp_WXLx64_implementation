@@ -1,4 +1,5 @@
 #include "Engine/Source/WXL/DrawContext.h"
+#include "Engine/Source/WXL/DecalQuery.h"
 #include <cmath>
 #include <cstdint>
 #include "Engine/Source/Model2/ModernM2/ModernM2.h"
@@ -590,7 +591,26 @@ void CM2SceneRender::DrawBatchProj() {
     this->SetupBillboardView(*reinterpret_cast<const C3Vector*>(&this->m_scene->m_viewInv.d0));
     CShaderEffect::SetTexMtx_TexGen(GxTexGen_EyeLinear, texMatrix, 0);
     CShaderEffect::SetTexMtx_TexGen(GxTexGen_EyeLinear, depthMatrix, 1);
+    // WXL: the ground triangles under the projection reach past the texture's rectangle, where a clamped texture repeats its edge texels
+    // (the border smeared outward in every direction). A border address mode on texture 0 keeps the texture to its rectangle, for the blends
+    // a transparent texel leaves the ground alone for. The device reads the flag when it binds texture 0, which is forced here.
+    const int32_t blendMode = g_theGxDevicePtr->m_appRenderStates[GxRs_BlendingMode].m_value.m_data.i[0];
+    const bool transparentBorder = blendMode == GxBlend_AlphaKey || blendMode == GxBlend_Alpha || blendMode == GxBlend_Add || blendMode == GxBlend_ModAdd ||
+                                   blendMode == GxBlend_InvSrcAlphaAdd || blendMode == GxBlend_NoAlphaAdd || blendMode == GxBlend_ConstantAlpha || blendMode == GxBlend_ScreenAdd;
+    const bool border = transparentBorder && wxl::decals::ProjectedTextureBorder();
+
+    if (border) {
+        wxl::decals::SetProjectedBorderActive(true);
+        g_theGxDevicePtr->IRsForceUpdate(GxRs_Texture0);
+    }
+
     this->m_scene->m_projectTextureCallback(box, imColor, this->m_curLocalLighting, this->m_scene->m_projectTextureParam, (this->m_curModel->m_fFlags >> 2) & 1);
+
+    if (border) {
+        wxl::decals::SetProjectedBorderActive(false);
+        g_theGxDevicePtr->IRsForceUpdate(GxRs_Texture0);   // the next texture 0 is bound with its own wrap modes again
+    }
+
     g_theGxDevicePtr->XformSetView(s_identity);
 
     CGxMatrixStack& world = g_theGxDevicePtr->m_xforms[GxXform_World];

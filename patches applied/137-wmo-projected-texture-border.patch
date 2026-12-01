@@ -1,0 +1,166 @@
+diff --git a/Engine/Source/WXL/DecalQuery.h b/Engine/Source/WXL/DecalQuery.h
+--- a/Engine/Source/WXL/DecalQuery.h
++++ b/Engine/Source/WXL/DecalQuery.h
+@@ -13,6 +13,17 @@
+ //
+ // With 1, the one thing that can show is a decal on an invisible collision-only surface, wherever a WMO has one right
+ // under the decal's box.
++//
++// A model batch flagged "projected texture" (the 0x04 flag of its texture unit) draws its texture onto the ground under it: the
++// client collects the triangles overlapping the projection's bounding box and draws each of them whole with the texture
++// projected onto them. The triangles reach past the texture's rectangle, and a clamped texture repeats its edge texels there:
++// the border of the texture is smeared outward in every direction. A transparent border keeps the decal to its rectangle.
++//
++//     [Decals]
++//     ProjectedTextureBorder=1  ; 1 (default): outside its rectangle a projected texture is transparent; 0: it is clamped, as the stock client
++//
++// Only blend modes that a transparent texel leaves the ground alone for (alpha, additive and their variants) get the border;
++// a modulating blend (Mod, Mod2x) would turn the ground black there and stays clamped.
+ #pragma once
+ 
+ namespace wxl::decals
+@@ -20,6 +31,14 @@
+     /// WXLSetup.ini [Decals] WmoCollisionFaces (default 1). Read once, logged once.
+     bool WmoCollisionFaces();
+ 
++    /// WXLSetup.ini [Decals] ProjectedTextureBorder (default 1). Read once, logged once.
++    bool ProjectedTextureBorder();
++
++    /// True while a projected model batch is drawing with a border: the device then binds texture 0 with a border address mode (when the
++    /// texture is clamped and the GPU has one). Set by CM2SceneRender::DrawBatchProj around its draw.
++    bool ProjectedBorderActive();
++    void SetProjectedBorderActive(bool active);
++
+     /// The extra bit this adds to the triangle query flags of a decal (not used by anything else of the world query).
+     constexpr unsigned kQueryWmoCollisionFaces = 0x400000;
+ }
+diff --git a/Engine/Source/WXL/DecalQuery.cpp b/Engine/Source/WXL/DecalQuery.cpp
+--- a/Engine/Source/WXL/DecalQuery.cpp
++++ b/Engine/Source/WXL/DecalQuery.cpp
+@@ -51,4 +51,22 @@
+         }();
+         return on;
+     }
++
++    bool ProjectedTextureBorder()
++    {
++        static const bool on = [] {
++            const bool v = IniInt("Decals", "ProjectedTextureBorder", 1) != 0;
++            wxl::LogCat("DECAL", "projected textures: %s ([Decals] ProjectedTextureBorder)", v ? "transparent outside their rectangle, for blends that allow it" : "clamped, as in the stock client");
++            return v;
++        }();
++        return on;
++    }
++
++    namespace
++    {
++        bool g_projectedBorderActive = false;
++    }
++
++    bool ProjectedBorderActive() { return g_projectedBorderActive; }
++    void SetProjectedBorderActive(bool active) { g_projectedBorderActive = active; }
+ }
+diff --git a/Engine/Source/Model2/CM2SceneRender.cpp b/Engine/Source/Model2/CM2SceneRender.cpp
+--- a/Engine/Source/Model2/CM2SceneRender.cpp
++++ b/Engine/Source/Model2/CM2SceneRender.cpp
+@@ -1,4 +1,5 @@
+ #include "Engine/Source/WXL/DrawContext.h"
++#include "Engine/Source/WXL/DecalQuery.h"
+ #include <cmath>
+ #include <cstdint>
+ #include "Engine/Source/Model2/ModernM2/ModernM2.h"
+@@ -590,7 +591,26 @@
+     this->SetupBillboardView(*reinterpret_cast<const C3Vector*>(&this->m_scene->m_viewInv.d0));
+     CShaderEffect::SetTexMtx_TexGen(GxTexGen_EyeLinear, texMatrix, 0);
+     CShaderEffect::SetTexMtx_TexGen(GxTexGen_EyeLinear, depthMatrix, 1);
++    // WXL: the ground triangles under the projection reach past the texture's rectangle, where a clamped texture repeats its edge texels
++    // (the border smeared outward in every direction). A border address mode on texture 0 keeps the texture to its rectangle, for the blends
++    // a transparent texel leaves the ground alone for. The device reads the flag when it binds texture 0, which is forced here.
++    const int32_t blendMode = g_theGxDevicePtr->m_appRenderStates[GxRs_BlendingMode].m_value.m_data.i[0];
++    const bool transparentBorder = blendMode == GxBlend_AlphaKey || blendMode == GxBlend_Alpha || blendMode == GxBlend_Add || blendMode == GxBlend_ModAdd ||
++                                   blendMode == GxBlend_InvSrcAlphaAdd || blendMode == GxBlend_NoAlphaAdd || blendMode == GxBlend_ConstantAlpha || blendMode == GxBlend_ScreenAdd;
++    const bool border = transparentBorder && wxl::decals::ProjectedTextureBorder();
++
++    if (border) {
++        wxl::decals::SetProjectedBorderActive(true);
++        g_theGxDevicePtr->IRsForceUpdate(GxRs_Texture0);
++    }
++
+     this->m_scene->m_projectTextureCallback(box, imColor, this->m_curLocalLighting, this->m_scene->m_projectTextureParam, (this->m_curModel->m_fFlags >> 2) & 1);
++
++    if (border) {
++        wxl::decals::SetProjectedBorderActive(false);
++        g_theGxDevicePtr->IRsForceUpdate(GxRs_Texture0);   // the next texture 0 is bound with its own wrap modes again
++    }
++
+     g_theGxDevicePtr->XformSetView(s_identity);
+ 
+     CGxMatrixStack& world = g_theGxDevicePtr->m_xforms[GxXform_World];
+diff --git a/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp b/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp
+--- a/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp
++++ b/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp
+@@ -1531,6 +1531,11 @@
+     }
+ }
+ 
++// WXL: set by a projected model batch while it draws (see Engine/Source/WXL/DecalQuery.h)
++namespace wxl::decals {
++    bool ProjectedBorderActive();
++}
++
+ // VERIFY: 8e1dd0ae manual
+ // OFFSET: 0x006A4900
+ void CGxDeviceD3d::ISetTexture(uint32_t tmu, CGxTex* texId) {
+@@ -1546,8 +1551,16 @@
+         this->DsSet(static_cast<EDeviceState>(Ds_TssMinFilter0 + tmu), filter[0]);
+         this->DsSet(static_cast<EDeviceState>(Ds_TssMagFilter0 + tmu), filter[1]);
+         this->DsSet(static_cast<EDeviceState>(Ds_TssMipFilter0 + tmu), filter[2]);
+-        this->DsSet(static_cast<EDeviceState>(Ds_TssWrapU0 + tmu), s_wrapModes[texId->m_flags.m_wrapU]);
+-        this->DsSet(static_cast<EDeviceState>(Ds_TssWrapV0 + tmu), s_wrapModes[texId->m_flags.m_wrapV]);
++        // WXL: a projected model batch (CM2SceneRender::DrawBatchProj) asks for a transparent border on texture 0: a clamped texture then stays
++        // within its rectangle instead of smearing its edge texels over the ground triangles that reach past it. A texture that wraps keeps wrapping.
++        const bool border = tmu == 0 && wxl::decals::ProjectedBorderActive() && (this->m_d3dCaps.TextureAddressCaps & D3DPTADDRESSCAPS_BORDER);
++
++        if (border) {
++            this->m_d3dDevice->SetSamplerState(0, D3DSAMP_BORDERCOLOR, 0x00000000);
++        }
++
++        this->DsSet(static_cast<EDeviceState>(Ds_TssWrapU0 + tmu), border && !texId->m_flags.m_wrapU ? D3DTADDRESS_BORDER : s_wrapModes[texId->m_flags.m_wrapU]);
++        this->DsSet(static_cast<EDeviceState>(Ds_TssWrapV0 + tmu), border && !texId->m_flags.m_wrapV ? D3DTADDRESS_BORDER : s_wrapModes[texId->m_flags.m_wrapV]);
+         this->DsSet(static_cast<EDeviceState>(Ds_TssMaxAnisotropy0 + tmu), texId->m_flags.m_maxAnisotropy);
+ 
+         if (tmu < 8) {
+diff --git a/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp b/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp
+--- a/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp
++++ b/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp
+@@ -1524,6 +1524,11 @@
+     }
+ }
+ 
++// WXL: set by a projected model batch while it draws (see Engine/Source/WXL/DecalQuery.h)
++namespace wxl::decals {
++    bool ProjectedBorderActive();
++}
++
+ // VERIFY: b4ef7d54 manual
+ // OFFSET: 0x006A8870
+ void CGxDeviceD3d9Ex::ISetTexture(uint32_t tmu, CGxTex* texId) {
+@@ -1552,8 +1557,16 @@
+         this->DsSet(static_cast<EDeviceState>(Ds_TssMinFilter0 + tmu), filter[0]);
+         this->DsSet(static_cast<EDeviceState>(Ds_TssMagFilter0 + tmu), filter[1]);
+         this->DsSet(static_cast<EDeviceState>(Ds_TssMipFilter0 + tmu), filter[2]);
+-        this->DsSet(static_cast<EDeviceState>(Ds_TssWrapU0 + tmu), s_wrapModes[texId->m_flags.m_wrapU]);
+-        this->DsSet(static_cast<EDeviceState>(Ds_TssWrapV0 + tmu), s_wrapModes[texId->m_flags.m_wrapV]);
++        // WXL: a projected model batch (CM2SceneRender::DrawBatchProj) asks for a transparent border on texture 0: a clamped texture then stays
++        // within its rectangle instead of smearing its edge texels over the ground triangles that reach past it. A texture that wraps keeps wrapping.
++        const bool border = tmu == 0 && wxl::decals::ProjectedBorderActive() && (this->m_d3dCaps.TextureAddressCaps & D3DPTADDRESSCAPS_BORDER);
++
++        if (border) {
++            this->m_d3dDevice->SetSamplerState(0, D3DSAMP_BORDERCOLOR, 0x00000000);
++        }
++
++        this->DsSet(static_cast<EDeviceState>(Ds_TssWrapU0 + tmu), border && !texId->m_flags.m_wrapU ? D3DTADDRESS_BORDER : s_wrapModes[texId->m_flags.m_wrapU]);
++        this->DsSet(static_cast<EDeviceState>(Ds_TssWrapV0 + tmu), border && !texId->m_flags.m_wrapV ? D3DTADDRESS_BORDER : s_wrapModes[texId->m_flags.m_wrapV]);
+         this->DsSet(static_cast<EDeviceState>(Ds_TssMaxAnisotropy0 + tmu), texId->m_flags.m_maxAnisotropy);
+ 
+         if (tmu < 8) {

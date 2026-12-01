@@ -13,12 +13,31 @@
 //
 // With 1, the one thing that can show is a decal on an invisible collision-only surface, wherever a WMO has one right
 // under the decal's box.
+//
+// A model batch flagged "projected texture" (the 0x04 flag of its texture unit) draws its texture onto the ground under it: the
+// client collects the triangles overlapping the projection's bounding box and draws each of them whole with the texture
+// projected onto them. The triangles reach past the texture's rectangle, and a clamped texture repeats its edge texels there:
+// the border of the texture is smeared outward in every direction. A transparent border keeps the decal to its rectangle.
+//
+//     [Decals]
+//     ProjectedTextureBorder=1  ; 1 (default): outside its rectangle a projected texture is transparent; 0: it is clamped, as the stock client
+//
+// Only blend modes that a transparent texel leaves the ground alone for (alpha, additive and their variants) get the border;
+// a modulating blend (Mod, Mod2x) would turn the ground black there and stays clamped.
 #pragma once
 
 namespace wxl::decals
 {
     /// WXLSetup.ini [Decals] WmoCollisionFaces (default 1). Read once, logged once.
     bool WmoCollisionFaces();
+
+    /// WXLSetup.ini [Decals] ProjectedTextureBorder (default 1). Read once, logged once.
+    bool ProjectedTextureBorder();
+
+    /// True while a projected model batch is drawing with a border: the device then binds texture 0 with a border address mode (when the
+    /// texture is clamped and the GPU has one). Set by CM2SceneRender::DrawBatchProj around its draw.
+    bool ProjectedBorderActive();
+    void SetProjectedBorderActive(bool active);
 
     /// The extra bit this adds to the triangle query flags of a decal (not used by anything else of the world query).
     constexpr unsigned kQueryWmoCollisionFaces = 0x400000;

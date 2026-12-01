@@ -51,4 +51,22 @@ namespace wxl::decals
         }();
         return on;
     }
+
+    bool ProjectedTextureBorder()
+    {
+        static const bool on = [] {
+            const bool v = IniInt("Decals", "ProjectedTextureBorder", 1) != 0;
+            wxl::LogCat("DECAL", "projected textures: %s ([Decals] ProjectedTextureBorder)", v ? "transparent outside their rectangle, for blends that allow it" : "clamped, as in the stock client");
+            return v;
+        }();
+        return on;
+    }
+
+    namespace
+    {
+        bool g_projectedBorderActive = false;
+    }
+
+    bool ProjectedBorderActive() { return g_projectedBorderActive; }
+    void SetProjectedBorderActive(bool active) { g_projectedBorderActive = active; }
 }
