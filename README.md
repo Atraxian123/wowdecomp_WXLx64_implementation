@@ -28,12 +28,403 @@ Additional things:
 - Multitextured particles support (requires you to extract the .csv listing the particles emitter's textures, the extractor is included in this repository, tools folder)
 - Multitextured ribbons support (data is already present in retroported modern .m2, so no extractor needed)
 - NOTE: Extractors are compatible with python 2.6
+- WXL module system: features are DLLs in `WXL\Modules`, switched on and tuned from `WXL\WXLSetup.ini`, and most of the ini is re-read when saved. A `wxl` console command lists, changes (for the session) and saves the keys
+- Modern water module (`wxl_water.dll`) with its own `wxl-modern-water.ini`
+- Modern M2 (`MD21`) models through `wxl_modernm2.dll`, with textures named by a `listfile.csv` (`wxl_listfile.dll`)
+- Spell AoE options beyond the basics: enemies-only, instant and triggered spells with a fade, cone angles and custom cone attributes, chain jump radius from the server's table, outline thickness
+- Physics: global multipliers, per-display override CSV, underwater `Buoyancy` that follows how deep the unit is in the water
+- Particle and ribbon multi-texture blend modes (multiply / add) with sliding and rotating layers
+- Precast animation scaled to the cast time
+- WMO fixes and options: shader 23 layer blending with outdoor lighting, `_csN` group clusters, deferred blended batches, culling switches, doodad list fix
+- View distance and distance fog CVars with an in-game options addon
+- Patch archives with longer names (`patch-<1-3 digits or letters>.MPQ`)
 
-all configuration files are in the <root>/WXL folder
+all configuration files are in the <root>/WXL folder; the settings of every feature below are keys of `WXL\WXLSetup.ini` (see "Configuration reference" further down)
 
 KNOWN ISSUES:
 - Otlines now fail to show instead of completely screwing up the image when they fail to render after loading screens
 - Sometimes it crashes when exiting the game. Cause unknown, it might be because I filled my client with gigabites of random patches.
+
+## Configuration reference (`WXL\WXLSetup.ini`)
+
+Every feature below is switched on, tuned and (where it makes sense) reloaded through **`<client folder>\WXL\WXLSetup.ini`**
+(a ready-made template is in `Example config files/WXLSetup.ini`). Nothing is on unless it says so: most modules are opt-in, and a
+missing file, section or key simply gives the default shown in the tables.
+
+### The ini and the `wxl` console command
+
+* **Where the file is.** `WXL\WXLSetup.ini` beside the client executable. It used to be called `WXLExtendedEquipment.ini` and sit next to
+  the executable: the rename and the move to the `WXL` folder are part of the patches, and a copy left beside the executable is still read
+  when there is none in `WXL`. The environment variable `WXL_INI` names another file for one run (testing).
+* **Values.** Decimals can be written `1.25` or `1,25`. Colors are `RRGGBB` hex. Switches are `0`/`1`.
+* **Live reload.** The file is watched (about twice a second). The log switches, `[Culling]`, `[Animation]`, `[Particles]` and `[Ribbons]`
+  (for models loaded afterwards), `[Outline]`, `[SpellArea]` (checked once a second), `[SpellVisualExtra]`, the `[WMO]` idle-buffer settings
+  and `[Physics]` (with `WatchIni=1`) pick up a save without restarting. Settings that are only read when something starts (`[Modules]`,
+  `[Water] Enabled`, `[EagerPreload]`, `[Memory]`, `[Bones]`, `[Weapons]`, `[Listfile]`, most `[WMO]` shader keys) need a restart.
+* **Console.** Open the client console and type `wxl` for the list:
+
+| Command | Effect |
+|---|---|
+| `wxl list` | the sections of the ini |
+| `wxl get <Section> [<Key>]` or `wxl <Section>.<Key>` | every key of a section (`*` marks an overridden one), or one key |
+| `wxl set <Section> <Key> <value>` or `wxl <Section>.<Key> <value>` | change it **for this session**; nothing is written to the file |
+| `wxl toggle <Section> <Key>` | flip a 0/1 switch |
+| `wxl unset <Section> <Key>` / `wxl overrides` / `wxl reset` | drop one override / list them / drop all of them |
+| `wxl save` | write the overrides into `WXLSetup.ini` (comments and layout are kept) |
+| `wxl path` | which file is in use |
+
+  Example: `wxl set Outline Quest 1` turns the quest outlines on at once; `wxl save` keeps it.
+* **Sidecar files** (CSV) live in the `WXL` folder too. The client looks in `WXL\` first, then in the game archives / `DBFilesClient\`
+  and beside the executable.
+
+### Modules and logging
+
+Most features are modules: DLLs in `WXL\Modules\` (`wxl_equip`, `wxl_creature`, `wxl_weapon`, `wxl_physics`, `wxl_outline`,
+`wxl_modernm2`, `wxl_listfile`, `wxl_spellarea`, `wxl_spellvisualextra`, `wxl_water`) that talk to the client only through the C API in
+`Engine/Source/WXL/Sdk/wxl_api.h` (see the README there). They load in file-name order and only in the 64-bit client.
+
+```ini
+[Modules]
+Enabled=1                  ; 0 = load no module at all
+Disable=wxl_physics.dll    ; skip these files (';' or ',' separated)
+
+[Log]
+Enabled=0                  ; 1 = write WXL.log (also env WXL_LOG=1 / 0 for one run; the environment wins)
+Equip=1                    ; with Enabled=1: set one of these to 0 to silence that module's lines
+Weapon=1
+Creature=1
+Physics=1
+ModernM2=1
+```
+
+Logging is opt-in and `WXL.log` is not even created while it is off. Lines are tagged by category (`MODULE`, `PHYS`, `M2`, `LISTFILE`,
+`AOE`, `SVX`, `OUTLINE`, `CULL`, `WATER`, `SIDECAR`, ...). `WowClient` (the build with the crash logger) writes `WowClient_crash.log`; it now also
+records a stack when the process leaves through `exit()`/`abort()`/`std::terminate`, `ExitProcess` or `TerminateProcess`, and the WMO
+shader-23 module adds its last steps to `WXL.log` when an access violation happens.
+
+### Equipment, weapons and creatures (`wxl_equip`, `wxl_weapon`, `wxl_creature`)
+
+Sidecar-driven (no DBC editing) retexturing and re-modelling of what a unit wears, holds or is, with the native model baked in memory
+and served under a virtual path. Item display ids are `ItemDisplayInfo` ids; creature display ids are `CreatureDisplayInfo` ids.
+
+| File (in `WXL\`) | What it does |
+|---|---|
+| `WXLItemDisplayModels.csv`, `WXLItemDisplayModelMaterials.csv` | extra models and material/texture patches for equipment displays (collection, shoulder, waist, head ...) |
+| `WXLHelmOffsets.csv` | position / scale offsets for a model (columns such as `Model`, `RaceSex`, `Mode`, `Kind`, `Scale`) |
+| `WXLEquipAnimations.csv` | `ItemDisplayID,Animations`: `1` = keep that display's extra model in sync with the character's animation (opt-in, no row = 0) |
+| `WXLWeaponModels.csv`, `WXLWeaponTextures.csv` | held weapons: `DisplayID, Model1Path, Model2Path, Geoset1, Geoset2` (+ `Model1OffhandPath`, `Model2OffhandPath`, `Geoset1Offhand`, `Geoset2Offhand`, `NoAutoMirror`); textures by `DisplayID, ModelColumn, TextureType, TexturePath` |
+| `WXLCreatureModels.csv`, `WXLCreatureTextures.csv` | creatures: `DisplayID, CreatureModelPath, Geoset`; textures `DisplayID, TextureType, TexturePath` (a literal archive path) |
+
+Off-hand weapons without an explicit off-hand model are mirrored at run time on the bone palette (the winding and billboards are
+corrected, so a mirrored sword is not inside-out). Collections and helms use the same bone remap, and the engine's hit tests were fixed for
+models whose skin was filtered.
+
+```ini
+[EagerPreload]
+Creatures=1       ; bake every display of WXLCreatureModels.csv at start-up (0 = only when first seen)
+Weapons=1         ; same for WXLWeaponModels.csv
+
+[Memory]
+MaxWeaponCacheMB=512     ; budget of the baked-model pool; the least recently served entries are dropped
+MaxCreatureCacheMB=0     ; same for the creature pool (<= 0 = uncapped; leave it out to keep the built-in default)
+
+[Bones]
+CrcPrimary=0      ; 1 = a bone-name CRC match is final when remapping a collection onto a character
+
+[Weapons]
+GeometricMirror=0 ; 1 = bake the off-hand mirror into the model instead of mirroring the bone palette
+```
+
+### Item and creature physics (`wxl_physics`)
+
+A `.phy2` file beside a model (same folder and name; a baked variant uses the `.phy2` of its original model) gives it dangling parts,
+simulated by the Domino engine and written back to the bone palette every frame. Extract them with `Tools/m2_extract_phys.py` or the
+external `.phy2` extractor linked above. Full details: `Engine/Source/WXLModules/Physics/README.md`.
+
+```ini
+[Physics]
+Enabled=0              ; the module is off until this is 1
+CarryAnchors=1         ; a model with several anchors and no root body: all anchors carry their followers (fewer stuck items on jumps / stairs)
+Unstick=1              ; re-seed an instance whose parts are stuck or flung (4 re-seeds in 5 s: off for it for 10 s)
+UnstickReach=300       ; percent of the distance to the nearest anchor a bone may trail before it counts as stuck
+TeleportYards=6        ; a placement that moves more than this in one frame is a teleport (re-seed)
+WatchIni=0             ; 1 = re-read these keys and PhysicsOverride.csv when saved (parts snap back for a moment)
+
+; global multipliers on what every .phy2 says: 1.0 = as the file has it (clamped to the range shown)
+GravityScale=1.0       ; -100..100 (negative: parts rise)
+LinearDampingScale=1.0 ; 0..100
+AngularDampingScale=1.0
+InertiaScale=1.0       ; 0.01..100
+MassScale=1.0          ; 0.01..100
+FrictionScale=1.0      ; result 0..10
+RestitutionScale=1.0   ; result 0..1
+SwingLimitScale=1.0    ; result 10..170 degrees
+TwistLimitScale=1.0
+JointStiffnessScale=1.0  ; (only where the file has a motor torque)
+JointDampingScale=1.0
+MotorTorqueScale=1.0
+FollowScale=1.0        ; result 0..1
+Buoyancy=1.0           ; -100..100: the gravity multiplier while the unit is swimming (see below)
+
+[Physics.Underwater]   ; applied on top of the values above, only while the unit swims
+Enabled=1
+BlendSeconds=0.4       ; 0..10: how long the change takes after entering / leaving the water
+SurfaceDepth=0.75      ; depth (in bodies) of a swimmer at the water level: no underwater effect there
+FullDepth=1.0          ; from this depth the whole effect applies (the head is under)
+LinearDampingScale=6   ; any of the multipliers above except GravityScale and Buoyancy
+AngularDampingScale=6
+```
+
+* **Underwater gravity is the `Buoyancy`, not a product.** Out of the water `GravityScale` rules; while the unit swims the effective
+  gravity multiplier is `Buoyancy` (`0` = parts hang weightless, negative = they float up) and the other `[Physics.Underwater]`
+  multipliers stack on the dry values. `GravityScale` inside `[Physics.Underwater]` is not used any more (an old
+  `GravityScale=-0.2` there becomes `Buoyancy=-0.2` in `[Physics]`). "Swimming" is the client's own swim state, followed up the attach chain
+  (weapon -> character -> mount); the effect grows with the water depth between `SurfaceDepth` and `FullDepth`.
+* **Per display: `PhysicsOverride.csv`.** One row per item display or creature display; its 14 parameters (the 13 multipliers + `Buoyancy`)
+  *replace* the ini's values for that display. Empty, `NA`, `Default`, `Ini` or `-` keeps the ini value. Template:
+  `Engine/Source/WXLModules/Physics/PhysicsOverride.example.csv`.
+
+```csv
+Kind,DisplayId,GravityScale,LinearDampingScale,AngularDampingScale,InertiaScale,MassScale,FrictionScale,RestitutionScale,SwingLimitScale,TwistLimitScale,JointStiffnessScale,JointDampingScale,MotorTorqueScale,FollowScale,Buoyancy,Note
+Item,12345,-1,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,upside-down variant of the staff
+Creature,6789,Default,Default,Default,Default,0.5,Default,Default,1.5,Default,Default,Default,Default,Default,-0.3,a looser mount that floats up when swimming
+```
+
+  `Kind` is `Item` (held items: main hand, off hand, ranged, shield) or `Creature` (a unit's model or its mount). Looked for beside the client,
+  in `DBFilesClient\`, then in `Data\` or an archive. Comma or `;` separated, `#`/`//` comments, decimal comma accepted.
+
+### Unit outlines (`wxl_outline`)
+
+Silhouette outline of the mouseover/target unit (reaction colored), of quest objectives and turn-ins, and of what the minimap tracks.
+Off by default; the module stays loaded and the keys are re-read when the ini is saved (or changed from the console), so switches and
+colors can be tried live. Details: `Engine/Source/WXLModules/Outline/README.md`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `Enabled` | 0 | mouseover / target outline, colored by reaction |
+| `Quest` | 0 | outline quest objectives (always on, from the quest log) |
+| `QuestTurnIn` | 0 | NPCs / objects that wait for a completed quest to be handed in (does not need `Quest`) |
+| `Tracked` | 0 | what the minimap tracks; `TrackedObjects`, `TrackedCreatures`, `TrackedNpcs` (each default 1) pick the kinds |
+| `TrackedRange` | 80 | yards from you for tracked things, 0 = every visible one |
+| `HostileColor`, `NeutralColor`, `FriendlyColor` | `FF0000`, `FFFF00`, `00FF00` | reaction colors |
+| `QuestColor`, `QuestTurnInColor` | `00C8FF`, `FFD200` | quest colors |
+| `TrackedObjectColor`, `TrackedCreatureColor`, `TrackedNpcColor` | `FFA040`, `FF40FF`, `FFFFFF` | tracked colors |
+| `QuestThroughWalls` | 0 | 1 = quest outlines show through walls |
+| `TrackedThroughWalls` | = `QuestThroughWalls` | same for tracked things |
+| `PlayersThroughWalls` | 0 | 1 = a targeted / hovered player is not hidden by walls either |
+| `HideBehindObjects` | 0 | 1 = no outline shows through anything in front of the unit |
+| `DepthTolerance` | 1 | scales the depth test margin: raise if outlines go missing with walls on, lower if they show through thin things |
+| `TransparentUnits` | 0 | 1 = also outline see-through models (ghosts, spirits); `TransparentAlphaRef` (0.05) leaves out texture alpha below it |
+| `ExcludeEffects` | 1 | never outline spell / aura visuals attached to a unit; `ExcludePaths` (default `Spells\`) lists the model path prefixes, `,` or `|` separated |
+| `Spread`, `Intensity` | 1.5, 2.0 | halo width and strength |
+| `Debug` | 0 | 1 = also draw the raw silhouette mask in the top-left corner |
+
+### Spell area indicators (`wxl_spellarea`)
+
+Colored, terrain-hugging circles, cones and lines for the area of a spell while it is cast, channeled, or lies on the ground (Blizzard,
+Consecration ...), plus optional areas for instant spells, spells triggered by auras or missiles, and a fade-out for them. The patches
+added: enemies-only mode, chain-spell jump radius, cone angles and custom cone attributes (cone behind / cone as a line), a jump-distance
+table exported from the server, instant spells with a fade, triggered spells, adjustable outline thickness, and correct centers for
+destination, triggered and ground-effect-tick areas (a ground effect's many tick casts are drawn as one circle). Full user guide with the
+tables of what is drawn where: `Engine/Source/WXLModules/SpellArea/SpellArea.md`.
+
+```ini
+[SpellArea]
+Enabled=0
+Own=1                    ; your spells
+Others=0                 ; everyone else's too
+EnemiesOnly=0            ; 1 = only what hostile units cast / lay on the ground (ignores Own / Others)
+Precast=1                ; spells being cast
+Channel=1                ; spells being channeled
+Persistent=1             ; areas lying on the ground (dynamic objects)
+Cones=1
+Lines=1                  ; spells flagged CONE_LINE in the custom attributes
+LineWidth=4              ; 0.5..40 yards
+Chain=1                  ; first-jump circle of chain spells
+ChainRadius=12.5         ; 1..60, for chain spells the jump file does not list
+Instant=0                ; spells with no cast time show an area where they hit, fading away
+Triggered=0              ; areas of spells that an aura, a missile or a cast triggers
+InstantFadeSeconds=1.5   ; 0.05..30
+Opacity=0.65             ; 0.05..1
+MaxOpacity=1.0
+OutlineThickness=0       ; yards, 0.05..5; 0 = a twentieth of the radius
+HeightRange=0            ; 0..100 yards above/below the center the ground still takes the area; 0 = automatic. Raise for WMO floors
+ConeAngle=90
+MinRadius=1.0
+MaxRadius=60
+MaxAreas=16
+HarmfulColor=FF3C28
+HelpfulColor=3CFF5A
+NeutralColor=FFC83C
+JumpDistanceFile=SpellsJumpDistance.csv   ; the server's spell_jump_distance table exported to CSV
+ConeFile=SpellsCone.csv                   ; spell id, cone degrees (no header)
+CustomAttributeFile=SpellsCustomAttribute.csv  ; spell id, attribute mask: 2 = cone behind, 4 = cone as a line
+OverrideFile=SpellAreaOverride.csv        ; per-spell shape: SpellId,Shape,Anchor,Radius,Param,Intent
+```
+
+A bare file name is looked for in `WXL\` first, then beside the executable; a name with a folder is relative to the client folder.
+Examples of every file are in `Engine/Source/WXLModules/SpellArea/*.example.csv`.
+
+The area is painted by the client's projected-texture pass, which has two settings of its own:
+
+```ini
+[Decals]
+WmoCollisionFaces=1        ; 1 = WMO faces flagged as collision geometry count for ground decals too (custom / converted WMO floors)
+ProjectedTextureBorder=1   ; 1 = outside its rectangle a projected texture is transparent instead of smearing its edge texels (alpha and additive blends only)
+```
+
+### Extra spell visuals (`wxl_spellvisualextra`)
+
+Kits on the targets while the caster precasts, when the spell goes off, while it channels, a ground kit during the precast and an
+optional second projectile, from `WXL\SpellVisualExtra.csv`. Keys `[SpellVisualExtra]`: `Enabled` (1), `File`, `Own`/`Others` (1/1),
+`Precast`/`Cast`/`Channel`/`Area` (1), `Projectiles` (1), `BirthAnimation` (1), `DecayOnClear` (1), `PollMs` (33), `MaxEffects`/`MaxTargets`
+(64/16), `Debug` (0). See the section "Spell visual extras" below and `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`.
+
+### Modern water (`wxl_water`)
+
+Lakes, rivers, the sea and indoor pools shaded with moving waves, refraction, foam, sun highlights and scene reflections (magma and slime
+keep the client's look). Off by default: the DLL refuses to load unless the main ini says
+
+```ini
+[Water]
+Enabled=1
+```
+
+Its own settings are in **`WXL\Modules\wxl_water\wxl-modern-water.ini`**, next to the required `waterdata.bin` (binary, not part of the
+patches: copy it from the standalone `wxl-modern-water` module into `Engine/Source/WXLModules/Water/data/` before building). They are
+re-read within a second while the game runs. The log is `WXL\Modules\wxl_water\wxl-modern-water.log`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `Water` | 1 | 1 = modern water, 0 = the client's own |
+| `WaterQuality` | 2 | 1 = 128 waves, sky reflections; 2 = 128 waves, scene reflections; 3 = 256 waves, finer reflections |
+| `WaterWaves` | 0.7 | wave height 0..2 (0 = flat) |
+| `WaterWind` | 3.0 | 0.5..10, stronger = longer, rougher waves |
+| `WaterFoam` | 1.0 | 0..2 |
+| `WaterReflections` | 0.75 | 0..2 |
+| `WaterReflectionRange` | 0 | yards from the camera past which the scene stops reflecting (sky only); 0 = no limit, try 30..60 |
+| `WaterSpecular` | 1.0 | sun / moon highlight, 0..4 |
+| `WaterClarity` | 0.7 | 0.25..4, larger is clearer |
+| `WaterZoneColors` | 0.7 | 0..1, how much the zone's own water colors tint the water |
+| `WaterRipples` | 0.5 | 0..2 ripples and wakes of units (reach about 24 yd around you, 32 nearest units) |
+| `WaterClientSplashes` | 0 | 0 = hide the client's flat splash discs and V wakes while modern ripples run, 1 = keep them |
+| `Multisampling` | 1 | keep the game's multisampling when the driver can copy the multisampled depth (NVAPI / RESZ) |
+| `WaterDebugView` | 0 | 1 normals, 2 foam, 3 transmittance, 4 reflection, 5 liquid class, 6 ripples, 7 / 8 scene depth before / after the water |
+| `LogLevel` | 1 | 0 errors, 1 info, 2 debug |
+
+`Enable`, `EngineHooks`, `Overlay` and `OverlayKey` belong to the standalone module and do nothing here. While modern water draws, the
+client's water surfaces write depth whatever the liquid depth setting says (the water reads its surface back from the depth buffer).
+
+### Multi-textured particles and ribbons
+
+```ini
+[Particles]
+MultiTextureCsv=0          ; 1 = look for <model>.csv beside each model: emitters marked Multitextured=Yes draw all their textures (up to three)
+MultiTextureBlend=Multiply ; Multiply = one pass, layers multiplied; Add = one additive pass per texture
+MultiTextureGain=2         ; Multiply only: 1, 2 or 4, how far the product's colour is doubled (2 makes a 50% grey layer neutral)
+
+[Ribbons]
+MultiTextureBlend=         ; empty / Off (default) = as the model says; Multiply or Add forces it for every ribbon with 2+ textures
+MultiTextureGain=2
+
+; optional motion of the 2nd, 3rd and 4th texture of an emitter (same keys in both sections; first texture never moves)
+Texture2XTranslation=0.00  ; texture lengths per second, + = left to right (may be negative)
+Texture2YTranslation=0.00  ; + = top to bottom
+Texture2Rotation=0.00      ; whole turns per second about the texture's centre, + = clockwise
+; Texture3... and Texture4... the same
+```
+
+The particle CSV columns are `Emitter ID, Particle texture ID, Texture path, Multitextured, Blending` (`Blending` 4 = additive); the extractor
+that makes them is in `Tools/`. A model that comes from a virtual path (weapon / creature override) uses the CSV of its original model.
+Ribbon multi-texture data is already inside retro-ported modern `.m2` files. Changes apply on the next frame for the motion keys and for
+models loaded afterwards for the blend keys.
+
+### World, WMO and culling
+
+```ini
+[WMO]
+Shader23=1                 ; 1 = WMO materials of "shader 23" (listed in a <root>.s23 sidecar beside the root WMO: up to four blended layers, UV sets and weights) draw as a layer blend
+Shader23SinglePass=1       ; 1 = one draw per batch (pixel shader blends the layers) instead of one per layer
+Shader23SinglePassGuard=1  ; 1 = an exception inside the single pass is logged and falls back to the per-layer draw instead of crashing
+Shader23Debug=0            ; 1 = also log buffer creation and the first draws
+NumWMOSpecialS23=2         ; 1..256 placement orientations of one group lit with the persistent outdoor-lighting path
+Shader23IdleMs=20000       ; a group's GPU buffers not drawn for this long are freed (0 = never; 1000..3600000)
+Shader23SweepMs=2000       ; how often that idle check runs (100..600000)
+GroupClusters=1            ; 1 = "<root>_csN" groups (split off by converters) are drawn and portal-culled together with their root group
+
+[World]
+DoodadListEarlyOut=0       ; 1 = stock behaviour: stop walking a chunk's size-sorted doodad list at the first one too small
+```
+
+The WMO patches also draw blended batches after the opaque ones (without writing depth), honour a material's own blend mode inside the
+transparency range of the batch list, and no longer hide later doodads of a chunk while an earlier doodad's model is still streaming in.
+
+`[Culling]` switches turn off the ways a WMO can hide other objects. Every key defaults to 0 (stock behaviour), they are re-read when the
+ini is saved:
+
+| Key | Effect when 1 |
+|---|---|
+| `DisableWmoCulling` | master switch: nothing that belongs to a WMO may hide other objects (covers `DisableViewerWmoCull`, `DisableWmoOccluders`, `DisableOcclusionVolumes` and `DisableHorizonBuffer`) |
+| `DisableViewerWmoCull` | being "inside" a WMO no longer hides the exterior (terrain, outdoor WMOs, liquid, M2) |
+| `DisableWmoOccluders` | WMO groups stop hiding what is behind them (horizon buffer occluders) |
+| `DisableOcclusionVolumes` | the hardcoded occlusion volumes (e.g. the Stormwind wall quad) are not built |
+| `DisableHorizonBuffer` | nothing is hidden behind terrain or occluders (like the `showCull` command, from start-up) |
+| `DisableWmoFrustumCull`, `DisableSceneBoxCull` | bisecting tools: exterior groups are never rejected by the frustum / scene box (not covered by the master switch) |
+| `DisablePortalCulling` | every group is culled only by its own bounds, portals or not (costs draw calls; not covered by the master switch) |
+| `TraceWmo=<text>` | with `[Log] Enabled=1`: log why a WMO whose path contains `<text>` is not drawn (`*` = all, very chatty) |
+
+### View distance and fog
+
+The client registers the CVars `farclip` (view distance, no longer capped at about 1580 yards), `horizonFarclipScale` (how far the low
+detail horizon terrain reaches, as a multiple of `farclip`) and `fogDistanceScale` (default 1: fog ends at the view distance; below 1 pulls it
+in, above 1 up to 12 pushes it past the edge, 0 turns distance fog off). The addon in `Addons/WowDecompViewDistance` (copy it to
+`Interface\AddOns`) adds an Interface Options panel "View Distance & Fog" with a slider for each and a `/viewdist <yards>` command.
+These are CVars (`SetCVar` / `Config.wtf`), not `WXLSetup.ini` keys.
+
+### Animation
+
+```ini
+[Animation]
+ScalePrecastToCastTime=0   ; 1 = the spell precast (wind-up) animation plays at sequenceDuration / castTime, so it ends with the cast bar (haste included; channels and instants never scaled)
+PrecastMinSpeed=0.5        ; limits of that playback speed (1.0 = authored speed)
+PrecastMaxSpeed=2.0
+LoopShorterAnimations=0    ; 1 = a precast naturally shorter than the cast keeps its authored speed and loops; longer ones are still fitted
+```
+
+Flying mounts and units in flight pick the first flight animation their model has (`MOUNT_FLIGHT_*` 548/556/552/554/562, then the
+`ANIM_FLY_SWIM_*` twins, then the swim set); there is no key for it. The extended animation id table and the behaviour aliases that
+make modern animation ids resolve are in `Tools/AnimIds/`.
+
+### Listfile and modern M2 (`wxl_listfile`, `wxl_modernm2`)
+
+`wxl_modernm2.dll` lets the client load models from later builds (`MD21`, inner versions 272-274) and `wxl_listfile.dll` turns a file id
+into a path using `WXL\listfile.csv` (`<id>;<path>` per line), so a modern model's `TXID` textures get their real names. A file that is not in
+the listfile is answered with a "not found" name that the client cannot open, so it shows its own green texture / checkered cube. The
+modern M2 module has no keys of its own (log switch `[Log] ModernM2`); without it a modern model is refused and stock models load as before.
+
+```ini
+[Listfile]
+Eager=1                    ; 1 = read the whole listfile into memory at load; 0 = stream it at run time and cache the answers
+Path=WXL\listfile.csv      ; relative to the client folder, or absolute
+CheckExists=1              ; 1 = also ask the client whether the file the listfile names is really there
+NotFoundName=WXL\NotFound  ; the name handed out for a missing file (.blp / .m2 is added by kind); pick one that exists in no archive
+```
+
+Details: `Engine/Source/WXLModules/ModernM2/README.md` and `Engine/Source/WXLModules/Listfile/README.md`.
+
+### Textures, archives and engine fixes (no keys)
+
+* **PNG textures.** A texture that asks for `X.blp` and finds none uses `X.png` of the same name (loose or in an archive; every PNG color type, bit depth
+  and interlacing is read, mip chain when both sides are powers of two) before giving a green texture.
+* **DXT equipment skins and baked NPC textures.** Character components can be DXT1/3/5 BLPs, and NPCs that use a character model without a
+  baked NPC texture in `CreatureDisplayInfoExtra` get one composed automatically.
+* **Patch MPQ names.** Patch archives may be named `patch-<token>.MPQ` or `patch-<locale>-<token>.MPQ` where `<token>` is 1 to 3 digits or 1 to
+  3 letters. Load order, lowest to highest priority: numbers ascending, then letters alphabetically (`a`, `aa`, `aab` ... `ab` ... `b` ... `zzz`).
+* **64-bit crash fixes.** Native `.m2` materials whose base-layer index goes negative, and hit-test triangles that leave their section, no
+  longer index memory far outside their arrays.
+* **Device-state rule for modules** (developer note, `Engine/Source/WXL/Sdk/wxl_d3d9_guard.hpp`): a module that draws on the client's Direct3D 9 device
+  must save the whole state first and change nothing if any read fails, because the device is shared with the client and the client's state
+  cache would otherwise keep the leftovers. The outline and water modules follow it.
 
 ## Spell visual extras (`SpellVisualExtra.csv`): implementation
 
