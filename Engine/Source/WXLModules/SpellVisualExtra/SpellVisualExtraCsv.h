@@ -20,9 +20,11 @@ namespace wxl::spellvisualextra
         uint32_t channel = 0;   // TargetChannelKit:     on the channel's target while the caster channels
         uint32_t area    = 0;   // TargetPrecastAreaKit: on the target area while the caster is precasting
 
-        // The second projectile (see SpellVisualExtra.md). A spell visual is opted in when any of the three cells is filled in (a ProjectileFlags of 0 counts).
+        // The second projectile (see SpellVisualExtra.md). A spell visual is opted in when any of the five cells is filled in (a ProjectileFlags of 0 counts).
         uint32_t secondProjectile = 0;   // SecondProjectile:   a SpellVisual.dbc id to take the second projectile from; 0 = the spell's own second SpellVisualID
         uint32_t secondImpact     = 0;   // SecondImpactKit:    the SpellVisualKit.dbc id its impact plays; 0 = that visual's own impact kit
+        uint32_t secondPrecast    = 0;   // SecondPrecastKit:   the SpellVisualKit.dbc id played on the caster during the precast when the second projectile is queued; 0 = none
+        uint32_t secondCast       = 0;   // SecondCastKit:      the SpellVisualKit.dbc id played on the caster when the spell goes off with the second projectile; 0 = none
         uint32_t projFlags        = 0;   // ProjectileFlags:    0 both projectiles every time, 1 alternate, 2 random
         bool     projectiles      = false;
     };
@@ -100,7 +102,7 @@ namespace wxl::spellvisualextra
     /// line per thing that was wrong ("line 7: ..."); a bad cell is read as "no kit", a bad row is skipped, the rest is kept.
     ///
     /// Columns (named in a header line, in any order, any case): ID, TargetPrecastKit, TargetCastKit, TargetChannelKit,
-    /// TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, ProjectileFlags. Without a header line the order is the one above. The separator is ';', ',' or a tab. Lines
+    /// TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, ProjectileFlags. Without a header line the order is the one above. The separator is ';', ',' or a tab. Lines
     /// starting with '#' or '//' and empty lines are skipped. An empty cell or 0 means no kit.
     inline size_t ParseSidecar(const std::string& text, RowTable& out, std::string& problems)
     {
@@ -109,8 +111,8 @@ namespace wxl::spellvisualextra
         size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
                       static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
 
-        int col[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };        // id, precast, cast, channel, area, second projectile, second impact, flags: the cell each is in, -1 = no column
-        static const char* const kNames[8] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit", "SecondProjectile", "SecondImpactKit", "ProjectileFlags" };
+        int col[10] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };    // id, precast, cast, channel, area, second projectile, second impact, second precast, second cast, flags: the cell each is in, -1 = no column
+        static const char* const kNames[10] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit", "SecondProjectile", "SecondImpactKit", "SecondPrecastKit", "SecondCastKit", "ProjectileFlags" };
         char delim = 0;
         bool first = true;
         int lineNo = 0;
@@ -147,15 +149,17 @@ namespace wxl::spellvisualextra
                         else if (k == "targetprecastareakit") col[4] = static_cast<int>(i);
                         else if (k == "secondprojectile")     col[5] = static_cast<int>(i);
                         else if (k == "secondimpactkit")      col[6] = static_cast<int>(i);
-                        else if (k == "projectileflags")      col[7] = static_cast<int>(i);
+                        else if (k == "secondprecastkit")     col[7] = static_cast<int>(i);
+                        else if (k == "secondcastkit")        col[8] = static_cast<int>(i);
+                        else if (k == "projectileflags")      col[9] = static_cast<int>(i);
                     }
                     if (col[0] < 0)
                     {
                         problem(lineNo, "the header has no ID column: the file is ignored");
                         return 0;
                     }
-                    if (col[1] < 0 && col[2] < 0 && col[3] < 0 && col[4] < 0 && col[5] < 0 && col[6] < 0 && col[7] < 0)
-                        problem(lineNo, "the header names none of the kit or projectile columns (TargetPrecastKit, TargetCastKit, TargetChannelKit, TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, ProjectileFlags)");
+                    if (col[1] < 0 && col[2] < 0 && col[3] < 0 && col[4] < 0 && col[5] < 0 && col[6] < 0 && col[7] < 0 && col[8] < 0 && col[9] < 0)
+                        problem(lineNo, "the header names none of the kit or projectile columns (TargetPrecastKit, TargetCastKit, TargetChannelKit, TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, ProjectileFlags)");
                     continue;
                 }
             }
@@ -180,17 +184,17 @@ namespace wxl::spellvisualextra
                 else problem(lineNo, std::string(kNames[k + 1]) + " '" + c + "' is not a whole number: read as no kit");
             }
 
-            // the second projectile's three cells: an id, a kit and the flags (a flags cell that is filled in, even with 0, opts the spell visual in)
-            uint32_t* const proj[3] = { &row.secondProjectile, &row.secondImpact, &row.projFlags };
-            for (int k = 0; k < 3; ++k)
+            // the second projectile's five cells: a visual id, three kits and the flags (a flags cell that is filled in, even with 0, opts the spell visual in)
+            uint32_t* const proj[5] = { &row.secondProjectile, &row.secondImpact, &row.secondPrecast, &row.secondCast, &row.projFlags };
+            for (int k = 0; k < 5; ++k)
             {
                 const std::string c = cell(col[k + 5]);
                 if (c.empty()) continue;
                 uint32_t v = 0;
-                if (csv::ParseUInt(c, v)) { *proj[k] = v; if (k == 2) row.projectiles = true; }
+                if (csv::ParseUInt(c, v)) { *proj[k] = v; if (k == 4) row.projectiles = true; }
                 else problem(lineNo, std::string(kNames[k + 5]) + " '" + c + "' is not a whole number: read as empty");
             }
-            if (row.secondProjectile || row.secondImpact) row.projectiles = true;
+            if (row.secondProjectile || row.secondImpact || row.secondPrecast || row.secondCast) row.projectiles = true;
 
             if (!row.precast && !row.cast && !row.channel && !row.area && !row.projectiles) continue;      // nothing to draw: not worth a row
             if (out.count(id)) problem(lineNo, "ID " + std::to_string(id) + " is listed again: this row replaces the earlier one");

@@ -488,6 +488,8 @@ typedef struct WxlSpellVisualProjectile
     uint32_t visualId;          /* SpellVisual.dbc id of the row (a spell finds it through either of its two SpellVisualID) */
     uint32_t secondVisual;      /* SpellVisual.dbc id the second projectile is taken from; 0 = the spell's own second SpellVisualID (Spell.dbc) */
     uint32_t secondImpactKit;   /* SpellVisualKit.dbc id played on the target when the second projectile lands; 0 = that visual's own impact kit */
+    uint32_t secondPrecastKit;  /* SpellVisualKit.dbc id played on the caster during the precast instead of the visual's own precast kit, when the second projectile is queued for this cast; 0 = the visual's own precast kit */
+    uint32_t secondCastKit;     /* SpellVisualKit.dbc id played on the caster instead of the visual's own cast kit, when the spell goes off and the second projectile is played; 0 = the visual's own cast kit */
     uint32_t flags;             /* WXL_SPELLVISUAL_PROJ_*; 0 = both projectiles, and both impact kits, every time */
 } WxlSpellVisualProjectile;
 /* The module's per-frame tick, called once per frame from the client's spell visual update with the client's millisecond

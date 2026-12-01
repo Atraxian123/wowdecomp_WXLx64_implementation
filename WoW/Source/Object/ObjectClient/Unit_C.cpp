@@ -9,6 +9,7 @@
 #include "Engine/Source/Model2/M2Model.h"
 #include "Engine/Source/Model2/ModernM2/FlightAnim.h"
 #include "Engine/Source/WXL/CastAnim.h"
+#include "Engine/Source/WXLApi/SpellVisualRender.h"
 #include "Engine/Source/WXL/UnitState.h"
 #include "Engine/Source/Model2/M2Scene.h"
 #include "Engine/Source/Model2/M2Shared.h"
@@ -2525,6 +2526,16 @@ int32_t CGUnit_C::GetSpellVisualKitAnim(uint32_t* anim, uint32_t* kitFlags) {
     }
 
     SpellVisualKitRec* kit = g_spellVisualKitDB.GetRecord(casting ? visual->m_precastKit : visual->m_channelKit);
+
+    // WXL: a cast that plays the SecondPrecastKit of SpellVisualExtra.csv takes its cast animation from that kit; with none the visual's own is used
+    if (casting) {
+        const uint32_t secondKitId = wxl::api::spellvisualhost::PrecastKitOverride(this->m_obj->m_guid.m_guid, static_cast<uint32_t>(this->m_castSpellId), this->m_castCount);
+        SpellVisualKitRec* secondKit = secondKitId ? g_spellVisualKitDB.GetRecord(static_cast<int32_t>(secondKitId)) : nullptr;
+
+        if (secondKit) {
+            kit = secondKit;
+        }
+    }
 
     if (!kit) {
         return 0;
@@ -15048,6 +15059,13 @@ int32_t CGUnit_C::GetPrecastStartAnim() {
     }
 
     SpellVisualKitRec* kit = g_spellVisualKitDB.GetRecord(visual->m_precastKit);
+    const uint32_t secondKitId = wxl::api::spellvisualhost::PrecastKitOverride(this->m_obj->m_guid.m_guid, static_cast<uint32_t>(this->m_castSpellId), this->m_castCount);   // WXL: SecondPrecastKit
+
+    if (secondKitId) {
+        if (SpellVisualKitRec* secondKit = g_spellVisualKitDB.GetRecord(static_cast<int32_t>(secondKitId))) {
+            kit = secondKit;
+        }
+    }
 
     if (!kit) {
         return -1;

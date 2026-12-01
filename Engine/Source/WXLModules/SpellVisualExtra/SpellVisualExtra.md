@@ -18,6 +18,8 @@ Put it in `<client folder>\WXL\` (or beside the client executable). It is read a
 | `TargetPrecastAreaKit` | looping | while the caster is precasting; removed when the cast ends | on the target area (ground kit, see below) |
 | `SecondProjectile` | | | optional: the `SpellVisual.dbc` id the second projectile is taken from (see "Second projectile") |
 | `SecondImpactKit` | once | when the second projectile lands | optional: the `SpellVisualKit.dbc` id its impact plays |
+| `SecondPrecastKit` | looping | while the caster is precasting, when the second projectile is also queued for that cast; removed when the cast ends | optional: on the **caster**, **instead of** the visual's own `PrecastKit`; empty = the visual's own precast kit plays |
+| `SecondCastKit` | once | when the spell goes off, when the second projectile is also played | optional: on the **caster**, **instead of** the visual's own `CastKit`; empty = the visual's own cast kit plays |
 | `ProjectileFlags` | | | `0` both projectiles every time, `1` take turns, `2` pick at random |
 
 Each kit column holds a `SpellVisualKit.dbc` id; **0 or empty means no kit**. A row whose kit columns are all empty is ignored.
@@ -65,7 +67,7 @@ they are the caster's cast animations and would otherwise be played by every tar
 ## Second projectile
 
 A spell can shoot **two different projectiles**. `Spell.dbc` keeps two `SpellVisualID`s; the client uses the first as the spell's visual
-(and the second only in place of it when its violence setting is below 2), so the second one is normally unused. With the three
+(and the second only in place of it when its violence setting is below 2), so the second one is normally unused. With the five
 projectile columns a spell visual opts in to a second projectile:
 
 * **The second projectile** is the visual named in `SecondProjectile`; if that cell is empty, the spell's own second `SpellVisualID` from
@@ -83,24 +85,51 @@ projectile columns a spell visual opts in to a second projectile:
   | `2` | **random**: one of the two, picked at random each time |
 
   The flags are a bit set for later additions; `1` and `2` together act as `2`. An empty `ProjectileFlags` cell with no other projectile
-  cell leaves the row alone: **a spell visual only gets a second projectile when at least one of the three cells is filled in** (a `0`
+  cell leaves the row alone: **a spell visual only gets a second projectile when at least one of the five cells is filled in** (a `0`
   counts), so a spell that has something in its second `SpellVisualID` for other reasons is not changed by a row that only has kits.
+* **`SecondPrecastKit` and `SecondCastKit`** are the precast and cast kits used when the second projectile is played. They are played on the
+  **caster**, exactly where the visual's `PrecastKit` and `CastKit` play, **in their place**, and only when the second projectile is also queued
+  for that cast. **If the cell is empty (or 0), the regular `PrecastKit` / `CastKit` of the spell's visual plays as always, even when the second
+  projectile is used.** Each of the two falls back on its own: a row can give only a `SecondCastKit` and keep the regular precast kit.
+
+  | `ProjectileFlags` | the second kit replaces the regular one on |
+  |---|---|
+  | `0` | every cast (both projectiles go) |
+  | `1` | only the casts where it is the second projectile's turn; the other casts play the regular kits |
+  | `2` | only the casts where the random pick is the second projectile; the other casts play the regular kits |
+
+  The choice is made **when the cast begins**, so the precast kit and the projectile always agree (the turn of an alternating spell is counted
+  when the spell goes off, so a cast that is interrupted does not use it up). The precast kit loops for as long as the cast bar runs and is taken
+  off like the regular precast kit when the cast ends, stops or goes off; the cast kit plays once when the spell goes off. A spell that goes off
+  with no cast bar (an instant) has no precast, so only the cast kit applies. A kit id that `SpellVisualKit.dbc` does not have is logged and
+  treated as empty, so the regular kit plays. **The kit that plays also decides the caster's cast animation**: its `StartAnimID` / `AnimID` are
+  played as the precast animation, and with `[Animation] ScalePrecastToCastTime=1` that animation is scaled to the cast time (haste included,
+  `PrecastMinSpeed` / `PrecastMaxSpeed` and `LoopShorterAnimations` apply) exactly as it is for the visual's own precast kit. A cast that plays the
+  regular kit is unchanged.
 
 Which spells it applies to: spells with a flying projectile (a speed above 0), and spells with no flight (speed 0), where only the impact
 kits are chosen the same way. Casts that follow a trajectory and spells with the launch variant of attribute `ExD 0x40000` keep the
-client's own single launch. The projectile held during the precast is the first visual's. The second visual's precast and cast kits are
-not played (the caster plays the first visual's); only its projectile, impact and state/area kits are. A ranged weapon's ammo model
+client's own single launch (and play no `SecondCastKit`; give them no `SecondPrecastKit` either). The projectile held during the precast is the first visual's.
+The second visual's own precast and cast kits (the `PrecastKit` and `CastKit` columns of its `SpellVisual.dbc` row) are not played: the caster
+plays the first visual's, or `SecondPrecastKit` / `SecondCastKit` from the CSV in their place when the second projectile is queued; the second
+visual contributes its projectile, impact and state/area kits. A ranged weapon's ammo model
 goes with the first projectile, or with the second one when only that is shot.
 
 A **reduced violence** setting (below 2) makes the client use the spell's second `SpellVisualID` as the spell's visual, so it is then not
-a second projectile; a `SecondProjectile` named in the CSV still is.
+a second projectile; a `SecondProjectile` named in the CSV still is. The same goes for `SecondPrecastKit` and `SecondCastKit`: they follow the CSV's second
+projectile, not the client's choice of visual.
 
 ```csv
-ID;TargetCastKit;SecondProjectile;SecondImpactKit;ProjectileFlags
-100001;0;;;1
-100002;0;100050;5100;0
-100003;0;;5200;2
+ID;TargetCastKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;ProjectileFlags
+100001;0;;;;;1
+100002;0;100050;5100;;;0
+100003;0;;5200;;;2
+100004;0;;;5300;5301;1
 ```
+
+The last row makes the spell's two projectiles take turns, and on the casts where the second one goes the caster plays kit 5300 during the
+precast and kit 5301 when the spell goes off, instead of the visual's own precast and cast kits. On the other casts, and for any of the two
+kits left empty, the visual's own kit plays.
 
 ## Settings (`WXL\WXLSetup.ini`)
 

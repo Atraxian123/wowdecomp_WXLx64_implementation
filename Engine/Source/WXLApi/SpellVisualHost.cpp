@@ -18,7 +18,9 @@ namespace wxl::api::spellvisualhost
     uint32_t GoEvents(uint64_t, WxlSpellVisualGoEvent*, uint32_t) { return 0; }
     void     SetTicker(WxlSpellVisualTickFn, void*) {}
     void     SetProjectiles(const WxlSpellVisualProjectile*, uint32_t) {}
-    bool     PlanProjectiles(uint64_t, uint32_t, const int32_t*, int32_t, bool, ProjectilePlan*) { return false; }
+    bool     PlanProjectiles(uint64_t, uint32_t, uint8_t, const int32_t*, int32_t, bool, ProjectilePlan*) { return false; }
+    bool     PlanProjectilesAtCastStart(uint64_t, uint32_t, uint8_t, const int32_t*, int32_t, bool, ProjectilePlan*) { return false; }
+    uint32_t PrecastKitOverride(uint64_t, uint32_t, uint8_t) { return 0; }
     void     Tick(uint32_t) {}
     void     Reset() {}
     void     NoteSpellGo(uint64_t, uint32_t, uint32_t, const float*, uint64_t, const uint64_t*, uint32_t) {}
@@ -61,6 +63,12 @@ namespace wxl::api::spellvisualhost
 
         // the spell visuals that have a second projectile, and the turns taken (see SpellVisualProjectiles.h)
         ProjectileTable g_projectiles;
+
+        // The choices made when casts began, waiting for the same casts to go off (see PlanProjectilesAtCastStart).
+        struct PendingPlan { uint64_t caster; uint32_t spellId; uint8_t castCount; uint32_t atMs; ProjectilePlan plan; bool used; };
+        std::unordered_map<uint64_t, PendingPlan> g_pendingPlans;
+        constexpr uint32_t kPendingPlanMaxAgeMs = 120000;      // no cast bar is that long: an older entry is a cast that never went off
+        uint64_t PendingKey(uint64_t caster, uint32_t spellId, uint8_t castCount) { return (caster * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(spellId) << 8) ^ castCount; }
 
         uint32_t NextRandom()
         {
@@ -321,23 +329,24 @@ namespace wxl::api::spellvisualhost
     void Reset()
     {
         g_projectiles.ResetTurns();
+        g_pendingPlans.clear();
         if (g_ticker) CallTicker(OsGetAsyncTimeMs(), 1);
     }
 
     void SetProjectiles(const WxlSpellVisualProjectile* rows, uint32_t count)
     {
         g_projectiles.Set(rows, count);
+        g_pendingPlans.clear();
         wxl::LogCat("SVX", "second projectiles: %zu spell visual(s)", g_projectiles.Size());
     }
 
-    bool PlanProjectiles(uint64_t caster, uint32_t spellId, const int32_t* visualIds, int32_t primaryVisualId, bool reducedViolence, ProjectilePlan* out)
+    // The plan of a spell as far as the DBCs allow: false when it has no second projectile (or the DBCs lack what it names). `advance` false
+    // chooses without taking an alternating spell's turn.
+    static bool MakePlan(uint64_t caster, uint32_t spellId, const int32_t* visualIds, int32_t primaryVisualId, bool reducedViolence, bool advance, ProjectilePlan& plan)
     {
-        if (!out) return false;
-        *out = ProjectilePlan();
         if (!g_projectiles.Size()) return false;                // the module has no second projectile to offer: nothing to look at
 
-        ProjectilePlan plan;
-        if (!g_projectiles.Plan(caster, spellId, visualIds, primaryVisualId, reducedViolence, NextRandom(), plan)) return false;
+        if (!g_projectiles.Plan(caster, spellId, visualIds, primaryVisualId, reducedViolence, NextRandom(), plan, advance)) return false;
 
         if (!g_spellVisualDB.GetRecord(plan.secondVisualId))
         {
@@ -351,13 +360,84 @@ namespace wxl::api::spellvisualhost
                 wxl::LogCat("SVX", "spell %u: the second projectile's impact kit %u is not in SpellVisualKit.dbc: that visual's own impact kit is used", spellId, plan.secondImpactKit);
             plan.secondImpactKit = 0;
         }
-
-        if (wxl::ini::GetInt("SpellVisualExtra", "Debug", 0))
+        if (plan.secondPrecastKit && !g_spellVisualKitDB.GetRecord(static_cast<int32_t>(plan.secondPrecastKit)))
         {
-            static const char* const kNames[] = { "normal", "the first projectile only", "the second projectile only", "both projectiles" };
-            wxl::LogCat("SVX", "spell %u of %llx: %s (second: SpellVisual %d, impact kit %u)", spellId, static_cast<unsigned long long>(caster), kNames[plan.choice & 3],
-                        plan.secondVisualId, plan.secondImpactKit);
+            if (wxl::LogThrottle("svx.proj.precast", 4, 500))
+                wxl::LogCat("SVX", "spell %u: the second projectile's precast kit %u is not in SpellVisualKit.dbc: none is played", spellId, plan.secondPrecastKit);
+            plan.secondPrecastKit = 0;
         }
+        if (plan.secondCastKit && !g_spellVisualKitDB.GetRecord(static_cast<int32_t>(plan.secondCastKit)))
+        {
+            if (wxl::LogThrottle("svx.proj.cast", 4, 500))
+                wxl::LogCat("SVX", "spell %u: the second projectile's cast kit %u is not in SpellVisualKit.dbc: none is played", spellId, plan.secondCastKit);
+            plan.secondCastKit = 0;
+        }
+        return true;
+    }
+
+    static void LogPlan(const char* when, uint64_t caster, uint32_t spellId, const ProjectilePlan& plan)
+    {
+        if (!wxl::ini::GetInt("SpellVisualExtra", "Debug", 0)) return;
+        static const char* const kNames[] = { "normal", "the first projectile only", "the second projectile only", "both projectiles" };
+        wxl::LogCat("SVX", "spell %u of %llx (%s): %s (second: SpellVisual %d, impact kit %u, precast kit %u, cast kit %u)", spellId, static_cast<unsigned long long>(caster), when,
+                    kNames[plan.choice & 3], plan.secondVisualId, plan.secondImpactKit, plan.secondPrecastKit, plan.secondCastKit);
+    }
+
+    bool PlanProjectilesAtCastStart(uint64_t caster, uint32_t spellId, uint8_t castCount, const int32_t* visualIds, int32_t primaryVisualId, bool reducedViolence, ProjectilePlan* out)
+    {
+        if (!out) return false;
+        *out = ProjectilePlan();
+
+        ProjectilePlan plan;
+        if (!MakePlan(caster, spellId, visualIds, primaryVisualId, reducedViolence, false, plan)) return false;
+
+        const uint32_t now = OsGetAsyncTimeMs();
+        if (g_pendingPlans.size() > 256)                       // casts that never went off: forget the old ones
+            for (auto it = g_pendingPlans.begin(); it != g_pendingPlans.end();)
+                it = (now - it->second.atMs > kPendingPlanMaxAgeMs) ? g_pendingPlans.erase(it) : std::next(it);
+        if (g_pendingPlans.size() > 1024) g_pendingPlans.clear();
+
+        g_pendingPlans[PendingKey(caster, spellId, castCount)] = { caster, spellId, castCount, now, plan, false };
+        LogPlan("cast starts", caster, spellId, plan);
+        *out = plan;
+        return true;
+    }
+
+    uint32_t PrecastKitOverride(uint64_t caster, uint32_t spellId, uint8_t castCount)
+    {
+        if (g_pendingPlans.empty()) return 0;
+        auto it = g_pendingPlans.find(PendingKey(caster, spellId, castCount));
+        if (it == g_pendingPlans.end()) return 0;
+        const PendingPlan& p = it->second;
+        if (p.caster != caster || p.spellId != spellId || p.castCount != castCount || OsGetAsyncTimeMs() - p.atMs > kPendingPlanMaxAgeMs) return 0;
+        return p.plan.choice != kProjectileFirstOnly ? p.plan.secondPrecastKit : 0;
+    }
+
+    bool PlanProjectiles(uint64_t caster, uint32_t spellId, uint8_t castCount, const int32_t* visualIds, int32_t primaryVisualId, bool reducedViolence, ProjectilePlan* out)
+    {
+        if (!out) return false;
+        *out = ProjectilePlan();
+
+        // the same cast chose when it began: keep that choice, so the precast kit and the projectile agree
+        // (the entry stays, marked used, until it is old: the client's precast animation code may still ask PrecastKitOverride while the cast is being cleared)
+        auto pending = g_pendingPlans.find(PendingKey(caster, spellId, castCount));
+        if (pending != g_pendingPlans.end() && !pending->second.used)
+        {
+            const PendingPlan found = pending->second;
+            pending->second.used = true;
+            if (found.caster == caster && found.spellId == spellId && found.castCount == castCount && OsGetAsyncTimeMs() - found.atMs <= kPendingPlanMaxAgeMs &&
+                found.plan.secondVisualId != primaryVisualId)
+            {
+                if (found.plan.alternate) g_projectiles.Advance(caster, spellId);
+                LogPlan("goes off", caster, spellId, found.plan);
+                *out = found.plan;
+                return true;
+            }
+        }
+
+        ProjectilePlan plan;
+        if (!MakePlan(caster, spellId, visualIds, primaryVisualId, reducedViolence, true, plan)) return false;
+        LogPlan("goes off", caster, spellId, plan);
         *out = plan;
         return true;
     }

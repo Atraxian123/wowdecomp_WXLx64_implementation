@@ -860,8 +860,10 @@ void ClearSpellCastState(CGUnit_C* unit, PendingSpellCast* cast, const SpellRec*
 
     if (visual) {
         SpellVisualKitRec* kit = g_spellVisualKitDB.GetRecord(visual->m_precastKit);
+        const uint32_t secondKitId = wxl::api::spellvisualhost::PrecastKitOverride(cast->m_data.m_caster.m_guid, static_cast<uint32_t>(cast->m_data.m_spellId), cast->m_data.m_castCount);   // WXL: SecondPrecastKit
+        SpellVisualKitRec* secondKit = secondKitId ? g_spellVisualKitDB.GetRecord(static_cast<int32_t>(secondKitId)) : nullptr;
 
-        if (kit && (kit->m_startAnimID || kit->m_animID)) {
+        if ((kit && (kit->m_startAnimID || kit->m_animID)) || (secondKit && (secondKit->m_startAnimID || secondKit->m_animID))) {
             unit->UpdateBaseAnimation(0, -1);
         }
     }
@@ -907,12 +909,34 @@ void SpellVisualsHandleCastStart(CGUnit_C* unit, PendingSpellCastData* data, con
 
         SpellVisualKitRec* kit = g_spellVisualKitDB.GetRecord(visual->m_precastKit);
 
-        if (kit) {
-            if (kit->m_startAnimID > 0 || kit->m_animID > 0) {
-                unit->SetCastingAnim(true);
-            }
+        // WXL: a spell with a second projectile (SpellVisualExtra.csv) decides now which projectile(s) this cast will launch (the choice is kept for the
+        // spell-go handler). When the second projectile is queued and the row has a SecondPrecastKit, that kit is played on the caster instead of the
+        // visual's own precast kit; with no SecondPrecastKit the visual's own precast kit plays as always. Either way it is a kit of type 4 for the spell,
+        // so ClearSpellCastState (ClearEffectKit for the spell's type 4 kits) takes it off when the cast ends. The kit that plays also decides the caster's
+        // cast animation: its animation ids are played through PlayBaseAnimation with the casting flag set, so the precast animation scaling to the cast
+        // time ([Animation] ScalePrecastToCastTime) applies to it exactly as to the visual's own precast kit.
+        SpellVisualKitRec* playKit = kit;
 
-            PlaySpellVisuaKitData kitData(const_cast<SpellRec*>(spell), kit, 4);
+        if (!(spell->m_attributesExD & 0x40000)) {
+            wxl::api::spellvisualhost::ProjectilePlan projectilePlan;
+
+            if (wxl::api::spellvisualhost::PlanProjectilesAtCastStart(unit->m_obj->m_guid.m_guid, spell->m_id, data->m_castCount, spell->m_spellVisualID, visual->m_id,
+                                                                      ViolenceGetLevel() < 2, &projectilePlan) &&
+                projectilePlan.choice != wxl::api::spellvisualhost::kProjectileFirstOnly && projectilePlan.secondPrecastKit) {
+                SpellVisualKitRec* secondKit = g_spellVisualKitDB.GetRecord(static_cast<int32_t>(projectilePlan.secondPrecastKit));
+
+                if (secondKit) {
+                    playKit = secondKit;
+                }
+            }
+        }
+
+        if (playKit && (playKit->m_startAnimID > 0 || playKit->m_animID > 0)) {
+            unit->SetCastingAnim(true);
+        }
+
+        if (playKit) {
+            PlaySpellVisuaKitData kitData(const_cast<SpellRec*>(spell), playKit, 4);
             unit->PlaySpellVisualKit(kitData);
         }
 
@@ -2082,8 +2106,31 @@ void PendingSpellCast::OnSpellGo(CDataStore* msg) {
     if (visual) {
         SpellVisualKitRec* castKit = g_spellVisualKitDB.GetRecord(visual->m_castKit);
 
-        if (castKit && unit && !this->m_isTrajectoryCast) {
-            PlaySpellVisuaKitData kitData(&spell, castKit, 0);
+        // WXL: a spell whose SpellVisualExtra.csv row gives it a second projectile launches both, or the two by turns, or one at random
+        // (a spell with no second visual, or with no such row, is not touched). Trajectory casts and the launch variant of attribute 0x40000 keep
+        // the client's own single launch. The plan is made here because it also decides which cast kit plays on the caster: when the second
+        // projectile is played and the row has a SecondCastKit, that kit plays instead of the visual's own cast kit; without one the visual's own
+        // cast kit plays as always.
+        const SpellVisualRec* secondVisual = nullptr;
+        wxl::api::spellvisualhost::ProjectilePlan projectilePlan;
+
+        if (!this->m_isTrajectoryCast && !(spell.m_attributesExD & 0x40000) &&
+            wxl::api::spellvisualhost::PlanProjectiles(caster.m_guid, spell.m_id, this->m_data.m_castCount, spell.m_spellVisualID, visual->m_id, ViolenceGetLevel() < 2, &projectilePlan)) {
+            secondVisual = g_spellVisualDB.GetRecord(projectilePlan.secondVisualId);
+        }
+
+        SpellVisualKitRec* playCastKit = castKit;
+
+        if (secondVisual && projectilePlan.choice != wxl::api::spellvisualhost::kProjectileFirstOnly && projectilePlan.secondCastKit) {
+            SpellVisualKitRec* secondCastKit = g_spellVisualKitDB.GetRecord(static_cast<int32_t>(projectilePlan.secondCastKit));
+
+            if (secondCastKit) {
+                playCastKit = secondCastKit;
+            }
+        }
+
+        if (playCastKit && unit && !this->m_isTrajectoryCast) {
+            PlaySpellVisuaKitData kitData(&spell, playCastKit, 0);
             unit->PlaySpellVisualKit(kitData);
         }
 
@@ -2170,17 +2217,6 @@ void PendingSpellCast::OnSpellGo(CDataStore* msg) {
                     Spell_C_PlayDestLocVisualsWithoutCaster(&data);
                 }
             }
-        }
-
-        // WXL: a spell whose SpellVisualExtra.csv row gives it a second projectile launches both, or the two by turns, or one at random
-        // (a spell with no second visual, or with no such row, is not touched). Trajectory casts and the launch variant of attribute 0x40000 keep
-        // the client's own single launch.
-        const SpellVisualRec* secondVisual = nullptr;
-        wxl::api::spellvisualhost::ProjectilePlan projectilePlan;
-
-        if (visual && !this->m_isTrajectoryCast && !(spell.m_attributesExD & 0x40000) &&
-            wxl::api::spellvisualhost::PlanProjectiles(caster.m_guid, spell.m_id, spell.m_spellVisualID, visual->m_id, ViolenceGetLevel() < 2, &projectilePlan)) {
-            secondVisual = g_spellVisualDB.GetRecord(projectilePlan.secondVisualId);
         }
 
         const bool showSecond = secondVisual && projectilePlan.choice != wxl::api::spellvisualhost::kProjectileFirstOnly;

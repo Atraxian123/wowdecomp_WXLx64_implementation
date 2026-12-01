@@ -24,14 +24,18 @@ namespace wxl::api::spellvisualhost
                 if (rows[i].visualId) m_rows[rows[i].visualId] = rows[i];
         }
 
+        /// Takes the turn of an alternating spell (a plan made with advance = false said whose it was).
+        void Advance(uint64_t caster, uint32_t spellId) { ++m_turns[TurnKey(caster, spellId)]; }
+
         /// Forgets the turns taken (the world was left).
         void ResetTurns() { m_turns.clear(); }
 
         size_t Size() const { return m_rows.size(); }
 
         /// The plan for one spell going off; false = no second projectile, the client does what it always did.
-        /// `random` is any 32 random bits: only used by the random mode.
-        bool Plan(uint64_t caster, uint32_t spellId, const int32_t* visualIds, int32_t primaryVisualId, bool reducedViolence, uint32_t random, ProjectilePlan& out)
+        /// `random` is any 32 random bits: only used by the random mode. With `advance` false the alternate mode shows whose turn it is
+        /// without taking it (the cast has only begun); Advance() takes it when the spell goes off.
+        bool Plan(uint64_t caster, uint32_t spellId, const int32_t* visualIds, int32_t primaryVisualId, bool reducedViolence, uint32_t random, ProjectilePlan& out, bool advance = true)
         {
             out = ProjectilePlan();
             if (m_rows.empty() || !visualIds) return false;
@@ -54,15 +58,20 @@ namespace wxl::api::spellvisualhost
 
             out.secondVisualId  = second;
             out.secondImpactKit = row->secondImpactKit;
+            out.secondPrecastKit = row->secondPrecastKit;
+            out.secondCastKit    = row->secondCastKit;
             if (row->flags & WXL_SPELLVISUAL_PROJ_RANDOM)
             {
                 out.choice = (random & 1u) ? kProjectileSecondOnly : kProjectileFirstOnly;
             }
             else if (row->flags & WXL_SPELLVISUAL_PROJ_ALTERNATE)
             {
+                out.alternate = true;
                 if (m_turns.size() > 4096) m_turns.clear();     // a long session never grows this without bound
-                const uint64_t key = caster ^ (static_cast<uint64_t>(spellId) * 0x9E3779B97F4A7C15ull);
-                const uint32_t turn = m_turns[key]++;           // the same caster and spell: one, then the other, and so on
+                const uint64_t key = TurnKey(caster, spellId);
+                uint32_t turn = 0;                              // the same caster and spell: one, then the other, and so on
+                if (advance) turn = m_turns[key]++;
+                else { auto it = m_turns.find(key); if (it != m_turns.end()) turn = it->second; }
                 out.choice = (turn & 1u) ? kProjectileSecondOnly : kProjectileFirstOnly;
             }
             else
@@ -73,6 +82,8 @@ namespace wxl::api::spellvisualhost
         }
 
     private:
+        static uint64_t TurnKey(uint64_t caster, uint32_t spellId) { return caster ^ (static_cast<uint64_t>(spellId) * 0x9E3779B97F4A7C15ull); }
+
         std::unordered_map<uint32_t, WxlSpellVisualProjectile> m_rows;
         std::unordered_map<uint64_t, uint32_t> m_turns;
     };

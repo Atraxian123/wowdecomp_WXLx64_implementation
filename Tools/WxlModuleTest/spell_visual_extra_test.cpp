@@ -210,8 +210,16 @@ namespace
         n = ParseSidecar("ID;TargetCastKit;ProjectileFlags\n1;2;abc\n", t, prob);
         Check(n == 1 && !t[1].projectiles && prob.find("ProjectileFlags 'abc'") != std::string::npos, "a bad flags cell is named and read as empty");
 
-        n = ParseSidecar("10;0;0;0;0;55;66;2\n", t, prob);
-        Check(n == 1 && t[10].secondProjectile == 55 && t[10].secondImpact == 66 && t[10].projFlags == 2 && t[10].projectiles, "no header: the projectile columns follow the four kits");
+        n = ParseSidecar("10;0;0;0;0;55;66;77;88;2\n", t, prob);
+        Check(n == 1 && t[10].secondProjectile == 55 && t[10].secondImpact == 66 && t[10].secondPrecast == 77 && t[10].secondCast == 88 && t[10].projFlags == 2 && t[10].projectiles,
+              "no header: the projectile columns follow the four kits, the two second kits come before ProjectileFlags");
+
+        n = ParseSidecar("ID;SecondCastKit;SecondPrecastKit;ProjectileFlags\n1;5;6;1\n2;7;;\n3;;8;\n4;;;\n5;x;;\n", t, prob);
+        Check(n == 3 && t.count(1) && t.count(2) && t.count(3) && !t.count(4) && !t.count(5), "SecondPrecastKit and SecondCastKit alone opt a row in; a row with neither is dropped");
+        Check(t[1].secondCast == 5 && t[1].secondPrecast == 6 && t[1].projFlags == 1, "the columns are found by name, in any order");
+        Check(t[2].projectiles && t[2].secondCast == 7 && t[2].secondPrecast == 0 && t[2].projFlags == 0, "a second cast kit alone: both projectiles every time");
+        Check(t[3].projectiles && t[3].secondPrecast == 8 && t[3].secondCast == 0, "a second precast kit alone opts in");
+        Check(prob.find("SecondCastKit 'x'") != std::string::npos, "a bad SecondCastKit cell is named");
     }
 }
 
@@ -502,6 +510,14 @@ int main(int argc, char** argv)
     Check(findRow(5) && findRow(5)->secondVisual == 200 && findRow(5)->secondImpactKit == 300 && findRow(5)->flags == 1, "visual 5: second projectile 200, impact kit 300, alternate");
     Check(findRow(6) && findRow(6)->secondVisual == 0 && findRow(6)->flags == WXL_SPELLVISUAL_PROJ_RANDOM, "visual 6: the spell's own second visual, random");
     Check(!findRow(7) && findRow(9) && findRow(9)->secondImpactKit == 77 && findRow(9)->flags == 0, "visual 7 has no projectile cell; visual 9: impact kit only, both every time");
+    Check(findRow(5) && findRow(5)->secondPrecastKit == 0 && findRow(5)->secondCastKit == 0, "no second precast or cast kit given: 0");
+    WriteCsv("ID;SecondPrecastKit;SecondCastKit;ProjectileFlags\n5;41;42;2\n8;0;43;\n");
+    Tick(1200);
+    Check(g_projRows.size() == 2 && findRow(5) && findRow(5)->secondPrecastKit == 41 && findRow(5)->secondCastKit == 42 && findRow(5)->flags == WXL_SPELLVISUAL_PROJ_RANDOM,
+          "visual 5: second precast kit 41, second cast kit 42, random");
+    Check(findRow(8) && findRow(8)->secondPrecastKit == 0 && findRow(8)->secondCastKit == 43 && findRow(8)->flags == 0, "visual 8: a second cast kit alone, both projectiles");
+    WriteCsv("ID;TargetCastKit;SecondProjectile;SecondImpactKit;ProjectileFlags\n5;12;200;300;1\n6;0;;;2\n7;0;;;\n9;0;;77;0\n");
+    Tick(1200);
     int pushes = g_projPushes;
     g_ini["Projectiles"] = 0; ++g_iniStamp; Tick(1200);
     Check(g_projPushes > pushes && g_projRows.empty(), "Projectiles=0: the table is emptied");

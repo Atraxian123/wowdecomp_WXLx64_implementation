@@ -13,7 +13,7 @@ Modules ported and credits:
 
 Additional things:
 - Spell AoE indicators (WIP, but serviceable at the moment)
-- Extra spell visuals through a `SpellVisualExtra.csv` sidecar (module `wxl_spellvisualextra.dll`): per SpellVisual.dbc id, SpellVisualKit.dbc kits drawn on the targets while the caster precasts, when the spell goes off, while it channels, and on the target area during the precast, plus an optional second projectile per spell (both at once, by turns, or at random). See `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md` and the implementation notes below
+- Extra spell visuals through a `SpellVisualExtra.csv` sidecar (module `wxl_spellvisualextra.dll`): per SpellVisual.dbc id, SpellVisualKit.dbc kits drawn on the targets while the caster precasts, when the spell goes off, while it channels, and on the target area during the precast, plus an optional second projectile per spell (both at once, by turns, or at random) with its own impact, precast and cast kits. See `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md` and the implementation notes below
 - Item model physics through individual .phy2 files (you can extract .phy2 files by using this extractor https://github.com/Atraxian123/WoW_Phys_Extractor_Phy2 on unconverted RETAIL models and placing them in thesame folder as the converted model)
 - Physics override by item or creature display ID
 - configurable items physics through WXLSettings.ini
@@ -276,7 +276,7 @@ ProjectedTextureBorder=1   ; 1 = outside its rectangle a projected texture is tr
 ### Extra spell visuals (`wxl_spellvisualextra`)
 
 Kits on the targets while the caster precasts, when the spell goes off, while it channels, a ground kit during the precast and an
-optional second projectile, from `WXL\SpellVisualExtra.csv`. Keys `[SpellVisualExtra]`: `Enabled` (1), `File`, `Own`/`Others` (1/1),
+optional second projectile (with its own impact, precast and cast kits), from `WXL\SpellVisualExtra.csv`. Keys `[SpellVisualExtra]`: `Enabled` (1), `File`, `Own`/`Others` (1/1),
 `Precast`/`Cast`/`Channel`/`Area` (1), `Projectiles` (1), `BirthAnimation` (1), `DecayOnClear` (1), `PollMs` (33), `MaxEffects`/`MaxTargets`
 (64/16), `Debug` (0). See the section "Spell visual extras" below and `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`.
 
@@ -444,7 +444,7 @@ through either of its two ids). Every kit column is a `SpellVisualKit.dbc` id, 0
 | `TargetCastKit` | one-shot kit on every unit the spell hit, when it goes off |
 | `TargetChannelKit` | looping kit on the target of the channel while the caster channels |
 | `TargetPrecastAreaKit` | looping ground kit on the target area during the precast (like the area kit of Blizzard or Consecration), scaled to the spell's radius |
-| `SecondProjectile`, `SecondImpactKit`, `ProjectileFlags` | a second projectile and its impact kit; flags `0` both every time, `1` alternate, `2` random |
+| `SecondProjectile`, `SecondImpactKit`, `SecondPrecastKit`, `SecondCastKit`, `ProjectileFlags` | a second projectile, its impact kit, and two caster kits that go with it: `SecondPrecastKit` (looping, during the precast) and `SecondCastKit` (once, when the spell goes off), each played **instead of** the visual's own precast / cast kit when the second projectile is queued for that cast, and falling back on the visual's own kit when empty; flags `0` both every time, `1` alternate, `2` random |
 
 Looping kits play their model's **birth** animation, then its **hold** (or **stand**) on a loop, and the **decay** when taken off.
 
@@ -457,7 +457,7 @@ Looping kits play their model's **birth** animation, then its **hold** (or **sta
 | Core host | `Engine/Source/WXLApi/SpellVisualHost.cpp/.h` | the module's engine access: spell visual ids, playing and clearing kits with the client's own code, the spells that went off, the second projectile table |
 | Client-facing calls | `Engine/Source/WXLApi/SpellVisualRender.h` | what the client calls (`Tick`, `Reset`, `NoteSpellGo`, `PlanProjectiles`) without the module API header |
 | Projectile choice | `Engine/Source/WXLApi/SpellVisualProjectiles.h` | which projectile goes this time; plain C++ over plain data |
-| Module API | `Engine/Source/WXL/Sdk/wxl_api.h`, `Engine/Source/WXLApi/ApiTable.cpp` | the table members and structs below |
+| Module API | `Engine/Source/WXL/Sdk/wxl_api.h`, `Engine/Source/WXLApi/ApiTable.cpp` | the table members and structs below (`WxlSpellVisualProjectile` now also carries `secondPrecastKit` and `secondCastKit`, before `flags`) |
 | Client hooks | `Spell_C.cpp`, `SpellVisuals.cpp`, `Missile_C.cpp/.h`, `Effect_C.cpp/.h`, `Object_C.cpp/.h` | see "Changes in the client" |
 | Tests | `Tools/WxlModuleTest/` | `spell_visual_extra_test.cpp` (module through the C ABI against a fake core), `spell_visual_projectile_test.cpp`, `run_spell_visual_extra_tests.sh` |
 
@@ -518,7 +518,24 @@ The module runs from `SpellVisualsTick` (once per frame, every `PollMs` it acts)
 * the row is found through the spell's `SpellVisualID`s; the second projectile is the row's `SecondProjectile`, else the spell's second
   `SpellVisualID` (not when the violence setting is below 2, which uses that id as the visual); no second visual means the client does what it
   always did, and so does a row that has none of the three projectile cells filled in;
-* flags `0` both, `1` alternate (turns counted per caster and spell, forgotten when the world is left), `2` random (wins over `1`).
+* flags `0` both, `1` alternate (turns counted per caster and spell, forgotten when the world is left), `2` random (wins over `1`);
+* the plan also carries `SecondPrecastKit` and `SecondCastKit` (checked against `SpellVisualKit.dbc`; an unknown id is logged and dropped).
+
+**When the choice is made.** The second projectile's precast kit has to play while the cast bar runs, before the spell goes off, so the choice cannot wait
+for the spell-go handler. `SpellVisualsHandleCastStart` calls `PlanProjectilesAtCastStart`, which makes the plan (the random draw, or whose turn it is
+without taking it) and keeps it in the host, keyed by caster, spell and cast count. When the cast goes off, `PlanProjectiles` takes that stored plan
+instead of choosing again (and only then counts an alternating spell's turn), so the precast kit, the projectile and the cast kit always agree and an
+interrupted cast does not use up a turn. A plan older than two minutes, or one that finds no cast to match (an instant spell has no precast), is
+ignored and the choice is made fresh. The `ExD 0x40000` variant is skipped at both ends, trajectory casts when the spell goes off.
+
+**The two kits.** When the plan is not first-only, `SpellVisualsHandleCastStart` plays `SecondPrecastKit` on the caster as a type 4 kit for the spell
+**instead of** the visual's own precast kit; `ClearSpellCastState` already clears the spell's type 4 kits, so it comes off when the cast ends. The
+spell-go handler plays `SecondCastKit` as a type 0 kit on the caster instead of the visual's own cast kit. **Each kit falls back on its own:** with
+no second kit (empty cell, or an id `SpellVisualKit.dbc` lacks) the visual's own precast or cast kit plays as always, even when the second projectile
+is used. The kit that plays also decides the caster's cast animation: `SpellVisualsHandleCastStart` sets the casting flag when the played kit has animation
+ids, and `CGUnit_C::GetSpellVisualKitAnim`, `GetPrecastStartAnim` and `ClearSpellCastState` ask `PrecastKitOverride` for the cast's second precast kit, so the
+animation goes through `PlayBaseAnimation` and the `[Animation] ScalePrecastToCastTime` scaling (`Engine/Source/WXL/CastAnim.h`) applies to it as it does to the
+visual's own precast kit.
 
 The handler then launches the first, the second or both. The missiles of the second projectile are created between
 `CMissile::WxlBeginSecondProjectile` and `WxlEndSecondProjectile`, so each `CMissile` remembers its SpellVisual row (`m_wxlVisualId`) and impact kit
@@ -530,7 +547,7 @@ visual. A spell with no flight (speed 0) gets the same choice for its impact kit
 
 | File | Change |
 |---|---|
-| `Spell_C.cpp` / `.h` | `NoteSpellGo` records the hit list at spell-go; the dual projectile launch; `Spell_C_WxlPlaySecondImpact` |
+| `Spell_C.cpp` / `.h` | `NoteSpellGo` records the hit list at spell-go; the choice at cast start and the second precast kit (`SpellVisualsHandleCastStart`); the dual projectile launch and the second cast kit; `Spell_C_WxlPlaySecondImpact` |
 | `SpellVisuals.cpp` | calls the module tick from `SpellVisualsTick`, and `Reset` from `SpellVisualsClear` |
 | `Missile_C.cpp` / `.h` | the `m_wxlVisualId` and `m_wxlImpactKit` tags and the helpers that choose a missile's visual and impact kit |
 | `Effect_C.cpp` / `.h` | `m_wxlAreaRadius` scaling, `m_wxlBirth`, `WxlBeginBirthHold`, `WxlPlayFirstSequence` |
@@ -547,7 +564,7 @@ visual. A spell with no flight (speed 0) gets the same choice for its impact kit
 | `File` | `SpellVisualExtra.csv` | the sidecar (looked for in the WXL folder, then beside the executable) |
 | `Own`, `Others` | 1, 1 | the active player's casts, every other visible unit's casts |
 | `Precast`, `Cast`, `Channel`, `Area` | 1 | the four kit columns |
-| `Projectiles` | 1 | the second projectile columns |
+| `Projectiles` | 1 | the second projectile columns (`SecondProjectile`, `SecondImpactKit`, `SecondPrecastKit`, `SecondCastKit`, `ProjectileFlags`) |
 | `BirthAnimation` | 1 | birth, then hold or stand on a loop; 0 starts straight on the hold or stand |
 | `DecayOnClear` | 1 | the decay animation plays when a kit is taken off; 0 removes it at once |
 | `PollMs` | 33 | how often the casting units are looked at |
@@ -563,7 +580,8 @@ Logging is itself opt-in (`[Log] Enabled=1`) and everything is under the categor
 * Tints and fades are released by spell id, so the client's own tint or fade of that unit for the same spell goes too.
 * The cast kit starts when the spell-go packet is handled, not when a missile lands.
 * The precast and area kits wait until the client knows the cast's targets (a poll or two after the cast starts).
-* The projectile held in hand during the precast is the first visual's; the second visual's precast and cast kits are not played.
+* The projectile held in hand during the precast is the first visual's; the second visual's own `PrecastKit` and `CastKit` (from its `SpellVisual.dbc` row) are not played: the second projectile's caster kits are the CSV's `SecondPrecastKit` and `SecondCastKit`.
+* Trajectory casts keep the client's single launch and play no `SecondCastKit`; the client's cast-start code skips most of them, but give such spells no `SecondPrecastKit` to be safe.
 
 ### Testing
 

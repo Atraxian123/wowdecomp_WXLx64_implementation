@@ -53,7 +53,7 @@ namespace wxl::spellvisualextra
             bool        channel    = true;     // TargetChannelKit
             bool        area       = true;     // TargetPrecastAreaKit
             bool        birth      = true;     // BirthAnimation: a looping kit's models play their birth animation, then hold or stand on a loop
-            bool        projectiles = true;    // Projectiles: the second projectile (SecondProjectile, SecondImpactKit, ProjectileFlags)
+            bool        projectiles = true;    // Projectiles: the second projectile (SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, ProjectileFlags)
             bool        decay      = true;     // DecayOnClear: a kit's model plays its decay animation when the kit is taken off
             bool        debug      = false;    // log what is decided and what the client answered (Debug=1)
             int         pollMs     = 33;       // how often the casters are looked at
@@ -194,7 +194,7 @@ namespace wxl::spellvisualextra
             std::vector<WxlSpellVisualProjectile> rows;
             if (g_cfg.enabled && g_cfg.projectiles)
                 for (const auto& kv : g_rows)
-                    if (kv.second.projectiles) rows.push_back({ kv.first, kv.second.secondProjectile, kv.second.secondImpact, kv.second.projFlags });
+                    if (kv.second.projectiles) rows.push_back({ kv.first, kv.second.secondProjectile, kv.second.secondImpact, kv.second.secondPrecast, kv.second.secondCast, kv.second.projFlags });
 
             if (!api || !WXL_API_HAS(api, spellVisualSetProjectiles))
             {
