@@ -2172,13 +2172,33 @@ void PendingSpellCast::OnSpellGo(CDataStore* msg) {
             }
         }
 
+        // WXL: a spell whose SpellVisualExtra.csv row gives it a second projectile launches both, or the two by turns, or one at random
+        // (a spell with no second visual, or with no such row, is not touched). Trajectory casts and the launch variant of attribute 0x40000 keep
+        // the client's own single launch.
+        const SpellVisualRec* secondVisual = nullptr;
+        wxl::api::spellvisualhost::ProjectilePlan projectilePlan;
+
+        if (visual && !this->m_isTrajectoryCast && !(spell.m_attributesExD & 0x40000) &&
+            wxl::api::spellvisualhost::PlanProjectiles(caster.m_guid, spell.m_id, spell.m_spellVisualID, visual->m_id, ViolenceGetLevel() < 2, &projectilePlan)) {
+            secondVisual = g_spellVisualDB.GetRecord(projectilePlan.secondVisualId);
+        }
+
+        const bool showSecond = secondVisual && projectilePlan.choice != wxl::api::spellvisualhost::kProjectileFirstOnly;
+        const bool showFirst = !secondVisual || projectilePlan.choice != wxl::api::spellvisualhost::kProjectileSecondOnly;
+
         if (spell.m_speed <= 0.0f) {
-            PlayImpactVisual(&spell, hits, unit, visual);
+            if (showFirst) {
+                PlayImpactVisual(&spell, hits, unit, visual);
+            }
+
+            if (showSecond) {
+                Spell_C_WxlPlaySecondImpact(&spell, hits, unit, secondVisual, projectilePlan.secondImpactKit);
+            }
 
             if (unit) {
                 for (uint32_t i = 0; i < missCount; i++) {
                     if (missReasons.m_data[i] == 11 && !reflectResults.m_data[i] && !(spell.m_attributesExG & 0x20000000)) {
-                        PlayImpactVisualOnTarget(&spell, visual, unit, unit);
+                        PlayImpactVisualOnTarget(&spell, showFirst ? visual : secondVisual, unit, unit);
                     }
                 }
             }
@@ -2195,16 +2215,34 @@ void PendingSpellCast::OnSpellGo(CDataStore* msg) {
                         unit->CreateMissile(&points, &this->m_data, ammoDisplayId, ammoInventoryType, visual, spell.m_id, delay);
                     }
                 } else {
-                    CreateMissilesForTargets(hits, unit, &spell, visual, ammoDisplayId, ammoInventoryType, &this->m_data, nullptr, nullptr, delay);
+                    if (showFirst) {
+                        CreateMissilesForTargets(hits, unit, &spell, visual, ammoDisplayId, ammoInventoryType, &this->m_data, nullptr, nullptr, delay);
 
-                    if (misses.m_count) {
-                        CreateMissilesForTargets(misses, unit, &spell, visual, ammoDisplayId, ammoInventoryType, &this->m_data, &missReasons, &reflectResults, delay);
+                        if (misses.m_count) {
+                            CreateMissilesForTargets(misses, unit, &spell, visual, ammoDisplayId, ammoInventoryType, &this->m_data, &missReasons, &reflectResults, delay);
+                        }
+
+                        CreateMissilesForTargetPoints(points, unit, &spell, visual, ammoDisplayId, ammoInventoryType, &this->m_data, delay);
                     }
 
-                    CreateMissilesForTargetPoints(points, unit, &spell, visual, ammoDisplayId, ammoInventoryType, &this->m_data, delay);
+                    if (showSecond) {
+                        // the second projectile: the ammo model belongs to the first (or to the weapon), and the missiles it creates remember their
+                        // visual and impact kit so they fly and land as that projectile
+                        const uint32_t secondAmmoDisplayId = showFirst ? 0 : ammoDisplayId;
+                        const uint32_t secondAmmoInventoryType = showFirst ? 0 : ammoInventoryType;
+                        CMissile::WxlBeginSecondProjectile(projectilePlan.secondVisualId, static_cast<int32_t>(projectilePlan.secondImpactKit));
+                        CreateMissilesForTargets(hits, unit, &spell, secondVisual, secondAmmoDisplayId, secondAmmoInventoryType, &this->m_data, nullptr, nullptr, delay);
+
+                        if (misses.m_count) {
+                            CreateMissilesForTargets(misses, unit, &spell, secondVisual, secondAmmoDisplayId, secondAmmoInventoryType, &this->m_data, &missReasons, &reflectResults, delay);
+                        }
+
+                        CreateMissilesForTargetPoints(points, unit, &spell, secondVisual, secondAmmoDisplayId, secondAmmoInventoryType, &this->m_data, delay);
+                        CMissile::WxlEndSecondProjectile();
+                    }
                 }
 
-                if (visual->m_hasMissile && (!castKit || castKit->m_animID <= 0)) {
+                if (((showFirst && visual->m_hasMissile) || (showSecond && secondVisual->m_hasMissile)) && (!castKit || castKit->m_animID <= 0)) {
                     unit->ReleaseMissiles();
                 }
             }
@@ -9191,6 +9229,27 @@ void PlayImpactVisual(const SpellRec* spell, const TSStackArray<WOWGUID>& target
         SpellVisualKitRec* kit = object == unit ? casterKit : targetKit;
 
         if (kit) {
+            PlaySpellVisuaKitData data(spell, kit, 1);
+            data.m_harmful = SpellRec::IsHelpfulOrHarmful(spell) == 2;
+            object->PlaySpellVisualKit(data);
+        }
+    }
+}
+
+// WXL: the impact of a second projectile that has no flight (the spell's speed is 0): the kit it was given in SpellVisualExtra.csv on every
+// target and on the caster if it is one, or without one the impact kits of its own visual, as PlayImpactVisual plays them.
+void Spell_C_WxlPlaySecondImpact(const SpellRec* spell, const TSStackArray<WOWGUID>& targets, CGUnit_C* unit, const SpellVisualRec* visual, uint32_t kitId) {
+    SpellVisualKitRec* kit = kitId ? g_spellVisualKitDB.GetRecord(static_cast<int32_t>(kitId)) : nullptr;
+
+    if (!kit) {
+        PlayImpactVisual(spell, targets, unit, visual);
+        return;
+    }
+
+    for (uint32_t i = 0; i < targets.m_count; i++) {
+        CGObject_C* object = ClntObjMgrObjectPtr(targets.m_data[i], TYPEMASK_OBJECT, __FILE__, __LINE__);
+
+        if (object) {
             PlaySpellVisuaKitData data(spell, kit, 1);
             data.m_harmful = SpellRec::IsHelpfulOrHarmful(spell) == 2;
             object->PlaySpellVisualKit(data);

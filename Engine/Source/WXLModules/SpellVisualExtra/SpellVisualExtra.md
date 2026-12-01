@@ -16,6 +16,9 @@ Put it in `<client folder>\WXL\` (or beside the client executable). It is read a
 | `TargetCastKit` | once | when the spell goes off (`SMSG_SPELL_GO`) | on **every unit the spell hit** |
 | `TargetChannelKit` | looping | while the caster channels; removed when the channel ends | on the target of the channel |
 | `TargetPrecastAreaKit` | looping | while the caster is precasting; removed when the cast ends | on the target area (ground kit, see below) |
+| `SecondProjectile` | | | optional: the `SpellVisual.dbc` id the second projectile is taken from (see "Second projectile") |
+| `SecondImpactKit` | once | when the second projectile lands | optional: the `SpellVisualKit.dbc` id its impact plays |
+| `ProjectileFlags` | | | `0` both projectiles every time, `1` take turns, `2` pick at random |
 
 Each kit column holds a `SpellVisualKit.dbc` id; **0 or empty means no kit**. A row whose kit columns are all empty is ignored.
 The file may have a header line (names in any order and any case, `Target_Precast_Kit` works too) or none (then the order is the one
@@ -59,6 +62,46 @@ The module plays the kit with the client's own kit player, so models, scales, at
 the ones the DBCs say. One thing is left out on purpose: the kit's **animation ids** (`StartAnimID`, `AnimID`) are never played, because
 they are the caster's cast animations and would otherwise be played by every target.
 
+## Second projectile
+
+A spell can shoot **two different projectiles**. `Spell.dbc` keeps two `SpellVisualID`s; the client uses the first as the spell's visual
+(and the second only in place of it when its violence setting is below 2), so the second one is normally unused. With the three
+projectile columns a spell visual opts in to a second projectile:
+
+* **The second projectile** is the visual named in `SecondProjectile`; if that cell is empty, the spell's own second `SpellVisualID` from
+  `Spell.dbc`. Its model, path, attachment, offsets, motion, sound and speed come from that `SpellVisual.dbc` row, exactly as for a first
+  projectile. **If there is no second visual in either place, the spell goes off as the client always did.**
+* **Its impact kit** is `SecondImpactKit` if given, else the impact kits of that visual row (`CasterImpactKit`, `TargetImpactKit`,
+  `ImpactKit`), the way the client picks them for any projectile. The first projectile keeps the impact kits of the spell's own visual.
+  The second visual's state kit and impact area kit play when its projectile lands too.
+* **`ProjectileFlags`** says which projectile goes each time the spell goes off:
+
+  | Value | Behaviour |
+  |---|---|
+  | `0` | both projectiles, and both impact kits, at the same time |
+  | `1` | **alternate**: the first projectile (and its impact kit) the first time, the second the next time, and so on. The turns are counted per caster and spell, and start again when the world is left |
+  | `2` | **random**: one of the two, picked at random each time |
+
+  The flags are a bit set for later additions; `1` and `2` together act as `2`. An empty `ProjectileFlags` cell with no other projectile
+  cell leaves the row alone: **a spell visual only gets a second projectile when at least one of the three cells is filled in** (a `0`
+  counts), so a spell that has something in its second `SpellVisualID` for other reasons is not changed by a row that only has kits.
+
+Which spells it applies to: spells with a flying projectile (a speed above 0), and spells with no flight (speed 0), where only the impact
+kits are chosen the same way. Casts that follow a trajectory and spells with the launch variant of attribute `ExD 0x40000` keep the
+client's own single launch. The projectile held during the precast is the first visual's. The second visual's precast and cast kits are
+not played (the caster plays the first visual's); only its projectile, impact and state/area kits are. A ranged weapon's ammo model
+goes with the first projectile, or with the second one when only that is shot.
+
+A **reduced violence** setting (below 2) makes the client use the spell's second `SpellVisualID` as the spell's visual, so it is then not
+a second projectile; a `SecondProjectile` named in the CSV still is.
+
+```csv
+ID;TargetCastKit;SecondProjectile;SecondImpactKit;ProjectileFlags
+100001;0;;;1
+100002;0;100050;5100;0
+100003;0;;5200;2
+```
+
 ## Settings (`WXL\WXLSetup.ini`)
 
 ```ini
@@ -74,9 +117,10 @@ Area=1               ; TargetPrecastAreaKit
 PollMs=33            ; how often the casting units are looked at
 MaxEffects=64        ; looping kits drawn at the same time; more are skipped (logged)
 MaxTargets=16        ; units one cast's cast kit is drawn on
+Projectiles=1         ; 0 = no second projectiles (the spells go off as the client always did)
 BirthAnimation=1     ; 1 = a looping kit's models play their birth animation, then hold or stand on a loop; 0 = they just stand
 DecayOnClear=1       ; 1 = a kit's model plays its decay animation when the kit is taken off; 0 = it vanishes at once
-Debug=0              ; 1 = log what is decided and what the client answered (see "When a kit does not show")
+Debug=0              ; 1 = log what is decided and what the client answered, and which projectile goes (see "When a kit does not show")
 ```
 
 Saved while the client runs, the ini is read again. With no sidecar, or an empty one, the module costs one comparison per frame.

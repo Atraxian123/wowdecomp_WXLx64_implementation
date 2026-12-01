@@ -53,6 +53,7 @@ namespace wxl::spellvisualextra
             bool        channel    = true;     // TargetChannelKit
             bool        area       = true;     // TargetPrecastAreaKit
             bool        birth      = true;     // BirthAnimation: a looping kit's models play their birth animation, then hold or stand on a loop
+            bool        projectiles = true;    // Projectiles: the second projectile (SecondProjectile, SecondImpactKit, ProjectileFlags)
             bool        decay      = true;     // DecayOnClear: a kit's model plays its decay animation when the kit is taken off
             bool        debug      = false;    // log what is decided and what the client answered (Debug=1)
             int         pollMs     = 33;       // how often the casters are looked at
@@ -158,6 +159,7 @@ namespace wxl::spellvisualextra
             c.channel    = IniInt("Channel", 1) != 0;
             c.area       = IniInt("Area", 1) != 0;
             c.birth      = IniInt("BirthAnimation", 1) != 0;
+            c.projectiles = IniInt("Projectiles", 1) != 0;
             c.decay      = IniInt("DecayOnClear", 1) != 0;
             c.debug      = IniInt("Debug", 0) != 0;
             c.pollMs     = std::max(0, std::min(500, IniInt("PollMs", c.pollMs)));
@@ -184,6 +186,25 @@ namespace wxl::spellvisualextra
             }
         }
 
+        // Hands the core the spell visuals that have a second projectile, so it launches them when such a spell goes off. Empty when the module is
+        // off or Projectiles=0: the spells then go off as the client always did. Called whenever the sidecar or the ini was read.
+        void PushProjectiles()
+        {
+            const WxlApi* api = Api();
+            std::vector<WxlSpellVisualProjectile> rows;
+            if (g_cfg.enabled && g_cfg.projectiles)
+                for (const auto& kv : g_rows)
+                    if (kv.second.projectiles) rows.push_back({ kv.first, kv.second.secondProjectile, kv.second.secondImpact, kv.second.projFlags });
+
+            if (!api || !WXL_API_HAS(api, spellVisualSetProjectiles))
+            {
+                if (!rows.empty()) wxl::LogCat(kLog, "%s: %zu spell visual(s) name a second projectile, but this core has no support for it: ignored", g_cfg.file.c_str(), rows.size());
+                return;
+            }
+            api->spellVisualSetProjectiles(rows.empty() ? nullptr : rows.data(), static_cast<uint32_t>(rows.size()));
+            Dbg("second projectiles: %zu spell visual(s) handed to the client", rows.size());
+        }
+
         void LoadSidecar()
         {
             g_rowCache.clear();
@@ -195,6 +216,7 @@ namespace wxl::spellvisualextra
             {
                 g_rows.clear();
                 wxl::LogCat(kLog, "%s: not found (looked in the WXL folder and the client folder: %s). Nothing is drawn until it exists.", g_cfg.file.c_str(), path);
+                PushProjectiles();
                 return;
             }
             std::ifstream f(path, std::ios::binary);
@@ -203,6 +225,7 @@ namespace wxl::spellvisualextra
             const size_t rows = ParseSidecar(text, g_rows, problems);
             LogProblems(problems);
             wxl::LogCat(kLog, "%s: %zu spell visual(s) with extra kits (%s)", g_cfg.file.c_str(), rows, path);
+            PushProjectiles();
         }
 
         // ------------------------------------------------------------------------------------------ what a spell has
@@ -554,6 +577,7 @@ namespace wxl::spellvisualextra
     {
         const WxlApi* api = Api();
         if (api && api->setSpellVisualTicker) api->setSpellVisualTicker(nullptr, nullptr);
+        if (api && WXL_API_HAS(api, spellVisualSetProjectiles)) api->spellVisualSetProjectiles(nullptr, 0);   // the spells go off as the client always did
         // no clearing here: at exit the objects the kits live on may already be gone, and a kit that stays is not a harm
         g_casts.clear();
         g_channels.clear();

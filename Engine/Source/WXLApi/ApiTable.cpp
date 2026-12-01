@@ -264,6 +264,7 @@ namespace wxl::api
             &wxl::api::spellvisualhost::GoEvents,
             &wxl::api::spellvisualhost::SetTicker,
             &wxl::api::spellvisualhost::ClearKitEx,
+            &wxl::api::spellvisualhost::SetProjectiles,
         };
     }
 

@@ -10,8 +10,16 @@
 # TargetPrecastAreaKit  drawn on the target area (the ground point, else under the target, else around the caster) while the
 #                       caster is precasting, like the area kit of Blizzard or Consecration
 #
+# The second projectile (optional; a spell with no second visual in the DBC or in this file goes off as the client always did):
+# SecondProjectile      the SpellVisual.dbc id the second projectile is taken from; empty = the spell's own second SpellVisualID (Spell.dbc)
+# SecondImpactKit       the SpellVisualKit.dbc id its impact plays; empty = that visual's own impact kit
+# ProjectileFlags       0 = both projectiles and both impact kits every time, 1 = take turns (first shot the first projectile, the next shot
+#                       the second ...), 2 = pick at random. A spell visual gets a second projectile only when one of the three is filled in.
+#
 # Examples (these ids are placeholders, replace them):
 #   100001;5001;5002;0;0        a kit on the target while the caster casts and another when the spell lands
 #   100002;0;0;5003;0           a kit on the target of a channel
 #   100003;0;0;0;5004           a ground kit under a spell's area while it is cast
-ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit
+#   100004;0;0;0;0;;;1          the spell's two projectiles take turns (its second SpellVisualID in Spell.dbc is the second one)
+#   100005;0;0;0;0;100050;5100;0 both projectiles at once, the second from SpellVisual 100050 with its own impact kit 5100
+ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SecondProjectile;SecondImpactKit;ProjectileFlags

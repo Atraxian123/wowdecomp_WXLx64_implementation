@@ -41,6 +41,8 @@ class CMissile {
     static CMissile* s_inFlightMissileList;
     static CMissile* s_missileDestroyList;
     static CMissile* NewMissile();
+    static void WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit);   // WXL: the missiles created until the End are a spell's second projectile
+    static void WxlEndSecondProjectile();
     static CMissile* CopyMissile(const CMissile* source);
     static void ClearInFlightMissilesWithTarget(WOWGUID target);
     static uint32_t* s_missileHeap;
@@ -121,6 +123,8 @@ class CMissile {
     /* 01A0 */ C3Vector m_lastTransportPos;
     /* 01AC */ ChaserState m_transportOffset;
     /* 01C4 */ uint32_t unused_01C4;
+    /* WXL */ int32_t m_wxlVisualId;   // 0 = the visual the client chooses for the spell; else the SpellVisual row this (second) projectile comes from
+    /* WXL */ int32_t m_wxlImpactKit;  // 0 = that visual's own impact kit; else the SpellVisualKit its impact plays
 
     void AdjustTrajectoryDuration(uint32_t duration);
     void ApplyMotionScriptFunctionRotationAndScale(const SimpleScriptIO& io, C44Matrix& matrix);

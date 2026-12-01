@@ -112,6 +112,9 @@ namespace
         return n;
     }
     void ApiSetTicker(WxlSpellVisualTickFn fn, void*) { g_tick = fn; }
+    std::vector<WxlSpellVisualProjectile> g_projRows;     // what the module last handed over with spellVisualSetProjectiles
+    int g_projPushes = 0;
+    void ApiSetProjectiles(const WxlSpellVisualProjectile* rows, uint32_t count) { g_projRows.assign(rows, rows + count); ++g_projPushes; }
 
     WxlApi MakeApi()
     {
@@ -122,7 +125,7 @@ namespace
         a.workingDirectory = ApiWorkingDirectory;
         a.spellAreaCasters = ApiCasters; a.spellAreaPendingCast = ApiPending; a.spellAreaEffects = ApiEffects; a.spellAreaObjectPose = ApiPose;
         a.spellVisualIds = ApiVisualIds; a.spellVisualKitExists = ApiKitExists; a.spellVisualPlayKit = ApiPlay; a.spellVisualClearKit = ApiClear;
-        a.spellVisualGoEvents = ApiGoEvents; a.setSpellVisualTicker = ApiSetTicker; a.spellVisualClearKitEx = ApiClearEx;
+        a.spellVisualGoEvents = ApiGoEvents; a.setSpellVisualTicker = ApiSetTicker; a.spellVisualClearKitEx = ApiClearEx; a.spellVisualSetProjectiles = ApiSetProjectiles;
         return a;
     }
 
@@ -196,6 +199,19 @@ namespace
 
         n = ParseSidecar("", t, prob);
         Check(n == 0 && t.empty() && prob.empty(), "an empty file is empty, not an error");
+
+        n = ParseSidecar("ID;TargetCastKit;SecondProjectile;SecondImpactKit;ProjectileFlags\n1;10;200;300;1\n2;0;;;0\n3;0;;;\n4;0;;77;\n5;0;9;;\n6;5;;;\n", t, prob);
+        Check(n == 5 && t.count(1) && t.count(2) && !t.count(3) && t.count(4) && t.count(5) && t.count(6), "the projectile columns are read; a row with nothing to draw and no projectile cell is dropped");
+        Check(t[1].secondProjectile == 200 && t[1].secondImpact == 300 && t[1].projFlags == 1 && t[1].projectiles && t[1].cast == 10, "all three projectile cells read next to a kit");
+        Check(t[2].projectiles && t[2].projFlags == 0 && t[2].secondProjectile == 0, "a ProjectileFlags cell that says 0 opts in, with both projectiles every time");
+        Check(t[4].projectiles && t[4].secondImpact == 77 && t[5].projectiles && t[5].secondProjectile == 9, "an impact kit or a projectile alone opts in");
+        Check(!t[6].projectiles && t[6].cast == 5, "empty projectile cells: no second projectile for that row (the client does what it always did)");
+
+        n = ParseSidecar("ID;TargetCastKit;ProjectileFlags\n1;2;abc\n", t, prob);
+        Check(n == 1 && !t[1].projectiles && prob.find("ProjectileFlags 'abc'") != std::string::npos, "a bad flags cell is named and read as empty");
+
+        n = ParseSidecar("10;0;0;0;0;55;66;2\n", t, prob);
+        Check(n == 1 && t[10].secondProjectile == 55 && t[10].secondImpact == 66 && t[10].projFlags == 2 && t[10].projectiles, "no header: the projectile columns follow the four kits");
     }
 }
 
@@ -475,6 +491,29 @@ int main(int argc, char** argv)
     g_casters.clear(); Reset(); Tick();
     Check(g_clears.empty(), "after the world was left, nothing is cleared (the effects are gone with their objects)");
 
+    // 13b. the second projectile table the module hands the core
+    std::printf("second projectiles\n");
+    const std::string originalCsv = "ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit\n5;11;12;0;0\n6;0;0;0;22\n7;0;0;33;0\n8;55;0;0;0\n9;61;0;0;62\n";
+    Check(g_projPushes > 0 && g_projRows.empty(), "a sidecar without projectile cells: an empty table (every spell goes off as the client always did)");
+    WriteCsv("ID;TargetCastKit;SecondProjectile;SecondImpactKit;ProjectileFlags\n5;12;200;300;1\n6;0;;;2\n7;0;;;\n9;0;;77;0\n");
+    Tick(1200);
+    Check(g_projRows.size() == 3, "the rows with a projectile cell are handed over: three of the four");
+    auto findRow = [&](uint32_t id) -> const WxlSpellVisualProjectile* { for (const auto& r : g_projRows) if (r.visualId == id) return &r; return nullptr; };
+    Check(findRow(5) && findRow(5)->secondVisual == 200 && findRow(5)->secondImpactKit == 300 && findRow(5)->flags == 1, "visual 5: second projectile 200, impact kit 300, alternate");
+    Check(findRow(6) && findRow(6)->secondVisual == 0 && findRow(6)->flags == WXL_SPELLVISUAL_PROJ_RANDOM, "visual 6: the spell's own second visual, random");
+    Check(!findRow(7) && findRow(9) && findRow(9)->secondImpactKit == 77 && findRow(9)->flags == 0, "visual 7 has no projectile cell; visual 9: impact kit only, both every time");
+    int pushes = g_projPushes;
+    g_ini["Projectiles"] = 0; ++g_iniStamp; Tick(1200);
+    Check(g_projPushes > pushes && g_projRows.empty(), "Projectiles=0: the table is emptied");
+    g_ini.erase("Projectiles"); ++g_iniStamp; Tick(1200);
+    Check(g_projRows.size() == 3, "and back when it is 1 again");
+    g_ini["Enabled"] = 0; ++g_iniStamp; Tick(1200);
+    Check(g_projRows.empty(), "Enabled=0: the table is emptied, the module is off");
+    g_ini.erase("Enabled"); ++g_iniStamp; Tick(1200);
+    WriteCsv(originalCsv);
+    Tick(1200);
+    Check(g_projRows.empty(), "the sidecar loses its projectile cells: the table is emptied");
+
     // 14. hot reload of the sidecar
     std::printf("reload\n");
     WriteCsv("ID;TargetPrecastKit\n5;77\n");
@@ -495,6 +534,7 @@ int main(int argc, char** argv)
 
     if (shutdown) shutdown();
     Check(g_tick == nullptr, "shutdown removes the tick");
+    Check(g_projRows.empty(), "shutdown empties the second projectile table");
 
     std::printf(g_failed ? "\n%d FAILED\n" : "\nall passed\n", g_failed);
     return g_failed ? 1 : 0;

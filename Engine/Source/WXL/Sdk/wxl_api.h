@@ -443,6 +443,9 @@ typedef void (*WxlSpellAreaRenderFn)(void* user, uint32_t triFlags, uint32_t pro
 /* WxlSpellVisualPlay.flags */
 #define WXL_SPELLVISUAL_PLAY_BIRTH_HOLD 0x1u /* the kit's models play their birth animation if they have one, then their hold (or stand) on a loop;
                                                 the decay is played by spellVisualClearKitEx with WXL_SPELLVISUAL_CLEAR_DECAY. For looping kits */
+/* spellVisualSetProjectiles: WxlSpellVisualProjectile.flags */
+#define WXL_SPELLVISUAL_PROJ_ALTERNATE 0x1u  /* the spell's two projectiles take turns: one the first time it goes off, the other the second ... */
+#define WXL_SPELLVISUAL_PROJ_RANDOM    0x2u  /* each time it goes off one of the two is picked at random (wins over ALTERNATE when both are set) */
 /* spellVisualClearKitEx flags */
 #define WXL_SPELLVISUAL_CLEAR_DECAY    0x1u /* an effect whose model has a decay animation plays it before it goes (what the client does when
                                                an aura ends); without it every effect vanishes at once */
@@ -479,6 +482,14 @@ typedef struct WxlSpellVisualGoEvent
     uint32_t reserved;
     uint64_t hit[WXL_SPELLVISUAL_MAX_HITS];
 } WxlSpellVisualGoEvent;
+/* One spell visual that has a second projectile (see spellVisualSetProjectiles). */
+typedef struct WxlSpellVisualProjectile
+{
+    uint32_t visualId;          /* SpellVisual.dbc id of the row (a spell finds it through either of its two SpellVisualID) */
+    uint32_t secondVisual;      /* SpellVisual.dbc id the second projectile is taken from; 0 = the spell's own second SpellVisualID (Spell.dbc) */
+    uint32_t secondImpactKit;   /* SpellVisualKit.dbc id played on the target when the second projectile lands; 0 = that visual's own impact kit */
+    uint32_t flags;             /* WXL_SPELLVISUAL_PROJ_*; 0 = both projectiles, and both impact kits, every time */
+} WxlSpellVisualProjectile;
 /* The module's per-frame tick, called once per frame from the client's spell visual update with the client's millisecond
  * clock. reset = 1 instead when the world is being left (loading screen, logout): the effects are gone with their objects, so
  * the module forgets what it played and calls nothing back. Everything else of the module runs from here. */
@@ -707,6 +718,10 @@ typedef struct WxlApi
     /* spellVisualClearKit with flags (WXL_SPELLVISUAL_CLEAR_*). With flags 0 it is spellVisualClearKit. Added after the first release
      * of the spell visual members: check WXL_API_HAS(api, spellVisualClearKitEx) and fall back to spellVisualClearKit. */
     int      (*spellVisualClearKitEx)(uint64_t hostGuid, uint32_t spellId, uint32_t kitId, uint32_t flags);
+    /* Replaces the table of spell visuals that have a second projectile. When such a spell goes off the client launches its second
+     * projectile as well (or instead, or by turns, per flags); a spell with no second visual, or whose visual is not in the table, goes
+     * off as the client always did. count 0 empties the table. */
+    void     (*spellVisualSetProjectiles)(const WxlSpellVisualProjectile* rows, uint32_t count);
 } WxlApi;
 
 #define WXL_API_HAS(api, member) \

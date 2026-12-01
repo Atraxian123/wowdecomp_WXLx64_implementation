@@ -994,6 +994,23 @@ CMissile::~CMissile() {
     this->m_targetHitResults.SetCount(0);
     this->m_targetMissReasons.SetCount(0);
     this->m_targetPoints.SetCount(0);
+    this->m_wxlVisualId = 0;
+    this->m_wxlImpactKit = 0;
+}
+
+// WXL: while a spell's second projectile is being launched (Spell_C.cpp, SpellVisualExtra.csv), the missiles that get created remember the
+// SpellVisual row they come from and the impact kit they were given, so they fly, land and impact as that projectile and not as the first.
+static int32_t s_wxlSecondVisualId = 0;
+static int32_t s_wxlSecondImpactKit = 0;
+
+void CMissile::WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit) {
+    s_wxlSecondVisualId = visualId;
+    s_wxlSecondImpactKit = impactKit;
+}
+
+void CMissile::WxlEndSecondProjectile() {
+    s_wxlSecondVisualId = 0;
+    s_wxlSecondImpactKit = 0;
 }
 
 // VERIFY: 28f4590a auto
@@ -1011,6 +1028,8 @@ CMissile* CMissile::NewMissile() {
     }
 
     missile->m_memHandle = memHandle;
+    missile->m_wxlVisualId = s_wxlSecondVisualId;
+    missile->m_wxlImpactKit = s_wxlSecondImpactKit;
     return missile;
 }
 
@@ -1064,6 +1083,8 @@ CMissile* CMissile::CopyMissile(const CMissile* source) {
     missile->m_random[1] = source->m_random[1];
     missile->m_random[2] = source->m_random[2];
     missile->m_fizzleTime = source->m_fizzleTime;
+    missile->m_wxlVisualId = source->m_wxlVisualId;
+    missile->m_wxlImpactKit = source->m_wxlImpactKit;
     missile->m_model = World::s_m2Scene->DuplicateModel(source->m_model, 0);
     missile->m_targets.Set(source->m_targets.m_count, source->m_targets.m_data);
     missile->m_targetHitResults.Set(source->m_targetHitResults.m_count, source->m_targetHitResults.m_data);
@@ -1277,6 +1298,28 @@ void CMissile::InitializeTrajectory() {
     }
 }
 
+// WXL: the SpellVisual row a missile flies and lands by: its own when it is a second projectile, else the one the client chooses for the spell.
+static const SpellVisualRec* WxlMissileVisual(const CMissile* missile, const SpellRec* spell) {
+    if (missile->m_wxlVisualId) {
+        if (const SpellVisualRec* own = g_spellVisualDB.GetRecord(missile->m_wxlVisualId)) {
+            return own;
+        }
+    }
+
+    return GetSpellVisual(spell);
+}
+
+// WXL: the impact kit of a missile: the one a second projectile was given in SpellVisualExtra.csv, else the visual's own (the client's choice).
+static const SpellVisualKitRec* WxlMissileImpactKit(const CMissile* missile, const SpellVisualRec* visual, int32_t caster) {
+    if (missile->m_wxlImpactKit) {
+        if (const SpellVisualKitRec* own = g_spellVisualKitDB.GetRecord(missile->m_wxlImpactKit)) {
+            return own;
+        }
+    }
+
+    return Spell_C_GetAppropriateImpactKit(visual, caster);
+}
+
 // VERIFY: 859a92cc manual
 // OFFSET: 0x00700E20
 void CMissile::HitTargetAreaEffect(const SpellRec* spell, const SpellVisualRec* visual) {
@@ -1308,8 +1351,8 @@ void CMissile::HitTargetAreaEffect(const SpellRec* spell, const SpellVisualRec* 
         }
     }
 
-    const SpellVisualKitRec* casterKit = Spell_C_GetAppropriateImpactKit(visual, 1);
-    const SpellVisualKitRec* targetKit = Spell_C_GetAppropriateImpactKit(visual, 0);
+    const SpellVisualKitRec* casterKit = WxlMissileImpactKit(this, visual, 1);
+    const SpellVisualKitRec* targetKit = WxlMissileImpactKit(this, visual, 0);
     SpellVisualKitRec* stateKit = g_spellVisualKitDB.GetRecord(visual->m_stateKit);
     uint32_t hitResultCount = this->m_targetHitResults.m_count;
 
@@ -1525,7 +1568,7 @@ void CMissile::HitTarget(CGUnit_C* target, const SpellRec* spell, const SpellVis
 
     if (spell && visual && !this->m_fizzleTime) {
         CGUnit_C* caster = static_cast<CGUnit_C*>(ClntObjMgrObjectPtr(this->m_casterGuid, TYPEMASK_UNIT, __FILE__, __LINE__));
-        const SpellVisualKitRec* kit = Spell_C_GetAppropriateImpactKit(visual, target == caster);
+        const SpellVisualKitRec* kit = WxlMissileImpactKit(this, visual, target == caster);
         C3Vector position(0.0f, 0.0f, 0.0f);
         C3Vector* positionPtr = nullptr;
         WOWGUID transport = WOWGUID();
@@ -1593,7 +1636,7 @@ void CMissile::ReachedTarget(CGUnit_C* target, const C3Vector* direction) {
     SpellRec spell;
 
     if (g_spellDB.GetRecord(this->m_spellID, &spell)) {
-        const SpellVisualRec* visual = GetSpellVisual(&spell);
+        const SpellVisualRec* visual = WxlMissileVisual(this, &spell);
 
         if (target) {
             if (this->IsHit()) {
@@ -2031,7 +2074,7 @@ void CMissile::FireMissiles(const C3Vector* position) {
         return;
     }
 
-    SpellVisualRec* visual = g_spellVisualDB.GetRecord(spell.m_spellVisualID[0]);
+    SpellVisualRec* visual = g_spellVisualDB.GetRecord(this->m_wxlVisualId ? this->m_wxlVisualId : spell.m_spellVisualID[0]);   // WXL: a second projectile's own visual
 
     if (this->m_model) {
         if (this->m_model->m_attachParent) {

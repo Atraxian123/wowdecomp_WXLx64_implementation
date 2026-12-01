@@ -19,6 +19,7 @@ namespace wxl::api::spellvisualhost
     int      PlayKit(const WxlSpellVisualPlay* play);
     int      ClearKit(uint64_t hostGuid, uint32_t spellId, uint32_t kitId);
     int      ClearKitEx(uint64_t hostGuid, uint32_t spellId, uint32_t kitId, uint32_t flags);
+    void     SetProjectiles(const WxlSpellVisualProjectile* rows, uint32_t count);
     uint32_t GoEvents(uint64_t afterSequence, WxlSpellVisualGoEvent* out, uint32_t max);
     void     SetTicker(WxlSpellVisualTickFn fn, void* user);
 }

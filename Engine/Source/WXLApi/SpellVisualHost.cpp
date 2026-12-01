@@ -17,13 +17,17 @@ namespace wxl::api::spellvisualhost
     int      ClearKitEx(uint64_t, uint32_t, uint32_t, uint32_t) { return 0; }
     uint32_t GoEvents(uint64_t, WxlSpellVisualGoEvent*, uint32_t) { return 0; }
     void     SetTicker(WxlSpellVisualTickFn, void*) {}
+    void     SetProjectiles(const WxlSpellVisualProjectile*, uint32_t) {}
+    bool     PlanProjectiles(uint64_t, uint32_t, const int32_t*, int32_t, bool, ProjectilePlan*) { return false; }
     void     Tick(uint32_t) {}
     void     Reset() {}
     void     NoteSpellGo(uint64_t, uint32_t, uint32_t, const float*, uint64_t, const uint64_t*, uint32_t) {}
 }
 #else
 
+#include "Engine/Source/WXL/Ini.h"
 #include "Engine/Source/WXL/Log.h"
+#include "Engine/Source/WXLApi/SpellVisualProjectiles.h"
 #include "Engine/Source/Os/TimeManager.h"
 #include "Engine/Source/Tempest/C3Vector.h"
 #include "WoW/Source/DB/DBClient/DBClient.h"
@@ -54,6 +58,18 @@ namespace wxl::api::spellvisualhost
     {
         WxlSpellVisualTickFn g_ticker = nullptr;
         void*                g_tickerUser = nullptr;
+
+        // the spell visuals that have a second projectile, and the turns taken (see SpellVisualProjectiles.h)
+        ProjectileTable g_projectiles;
+
+        uint32_t NextRandom()
+        {
+            static uint32_t s = OsGetAsyncTimeMs() | 1u;     // xorshift: plenty for a coin flip
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            return s;
+        }
 
         constexpr uint32_t kEventRing = 64;
         WxlSpellVisualGoEvent g_events[kEventRing];
@@ -304,7 +320,46 @@ namespace wxl::api::spellvisualhost
 
     void Reset()
     {
+        g_projectiles.ResetTurns();
         if (g_ticker) CallTicker(OsGetAsyncTimeMs(), 1);
+    }
+
+    void SetProjectiles(const WxlSpellVisualProjectile* rows, uint32_t count)
+    {
+        g_projectiles.Set(rows, count);
+        wxl::LogCat("SVX", "second projectiles: %zu spell visual(s)", g_projectiles.Size());
+    }
+
+    bool PlanProjectiles(uint64_t caster, uint32_t spellId, const int32_t* visualIds, int32_t primaryVisualId, bool reducedViolence, ProjectilePlan* out)
+    {
+        if (!out) return false;
+        *out = ProjectilePlan();
+        if (!g_projectiles.Size()) return false;                // the module has no second projectile to offer: nothing to look at
+
+        ProjectilePlan plan;
+        if (!g_projectiles.Plan(caster, spellId, visualIds, primaryVisualId, reducedViolence, NextRandom(), plan)) return false;
+
+        if (!g_spellVisualDB.GetRecord(plan.secondVisualId))
+        {
+            if (wxl::LogThrottle("svx.proj.visual", 4, 500))
+                wxl::LogCat("SVX", "spell %u: the second projectile's SpellVisual %d is not in SpellVisual.dbc: the spell goes off as usual", spellId, plan.secondVisualId);
+            return false;
+        }
+        if (plan.secondImpactKit && !g_spellVisualKitDB.GetRecord(static_cast<int32_t>(plan.secondImpactKit)))
+        {
+            if (wxl::LogThrottle("svx.proj.kit", 4, 500))
+                wxl::LogCat("SVX", "spell %u: the second projectile's impact kit %u is not in SpellVisualKit.dbc: that visual's own impact kit is used", spellId, plan.secondImpactKit);
+            plan.secondImpactKit = 0;
+        }
+
+        if (wxl::ini::GetInt("SpellVisualExtra", "Debug", 0))
+        {
+            static const char* const kNames[] = { "normal", "the first projectile only", "the second projectile only", "both projectiles" };
+            wxl::LogCat("SVX", "spell %u of %llx: %s (second: SpellVisual %d, impact kit %u)", spellId, static_cast<unsigned long long>(caster), kNames[plan.choice & 3],
+                        plan.secondVisualId, plan.secondImpactKit);
+        }
+        *out = plan;
+        return true;
     }
 
     void NoteSpellGo(uint64_t caster, uint32_t spellId, uint32_t targetFlags, const float* dest, uint64_t objectTarget, const uint64_t* hits, uint32_t hitCount)

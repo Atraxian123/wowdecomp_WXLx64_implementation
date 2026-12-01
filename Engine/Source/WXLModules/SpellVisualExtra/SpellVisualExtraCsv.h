@@ -19,6 +19,12 @@ namespace wxl::spellvisualextra
         uint32_t cast    = 0;   // TargetCastKit:        on the targets hit when the spell goes off
         uint32_t channel = 0;   // TargetChannelKit:     on the channel's target while the caster channels
         uint32_t area    = 0;   // TargetPrecastAreaKit: on the target area while the caster is precasting
+
+        // The second projectile (see SpellVisualExtra.md). A spell visual is opted in when any of the three cells is filled in (a ProjectileFlags of 0 counts).
+        uint32_t secondProjectile = 0;   // SecondProjectile:   a SpellVisual.dbc id to take the second projectile from; 0 = the spell's own second SpellVisualID
+        uint32_t secondImpact     = 0;   // SecondImpactKit:    the SpellVisualKit.dbc id its impact plays; 0 = that visual's own impact kit
+        uint32_t projFlags        = 0;   // ProjectileFlags:    0 both projectiles every time, 1 alternate, 2 random
+        bool     projectiles      = false;
     };
 
     using RowTable = std::unordered_map<uint32_t, Row>;
@@ -94,7 +100,7 @@ namespace wxl::spellvisualextra
     /// line per thing that was wrong ("line 7: ..."); a bad cell is read as "no kit", a bad row is skipped, the rest is kept.
     ///
     /// Columns (named in a header line, in any order, any case): ID, TargetPrecastKit, TargetCastKit, TargetChannelKit,
-    /// TargetPrecastAreaKit. Without a header line the order is the one above. The separator is ';', ',' or a tab. Lines
+    /// TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, ProjectileFlags. Without a header line the order is the one above. The separator is ';', ',' or a tab. Lines
     /// starting with '#' or '//' and empty lines are skipped. An empty cell or 0 means no kit.
     inline size_t ParseSidecar(const std::string& text, RowTable& out, std::string& problems)
     {
@@ -103,8 +109,8 @@ namespace wxl::spellvisualextra
         size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
                       static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
 
-        int col[5] = { 0, 1, 2, 3, 4 };                 // id, precast, cast, channel, area: the cell each is in, -1 = no column
-        static const char* const kNames[5] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit" };
+        int col[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };        // id, precast, cast, channel, area, second projectile, second impact, flags: the cell each is in, -1 = no column
+        static const char* const kNames[8] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit", "SecondProjectile", "SecondImpactKit", "ProjectileFlags" };
         char delim = 0;
         bool first = true;
         int lineNo = 0;
@@ -139,14 +145,17 @@ namespace wxl::spellvisualextra
                         else if (k == "targetcastkit")        col[2] = static_cast<int>(i);
                         else if (k == "targetchannelkit")     col[3] = static_cast<int>(i);
                         else if (k == "targetprecastareakit") col[4] = static_cast<int>(i);
+                        else if (k == "secondprojectile")     col[5] = static_cast<int>(i);
+                        else if (k == "secondimpactkit")      col[6] = static_cast<int>(i);
+                        else if (k == "projectileflags")      col[7] = static_cast<int>(i);
                     }
                     if (col[0] < 0)
                     {
                         problem(lineNo, "the header has no ID column: the file is ignored");
                         return 0;
                     }
-                    if (col[1] < 0 && col[2] < 0 && col[3] < 0 && col[4] < 0)
-                        problem(lineNo, "the header names none of the kit columns (TargetPrecastKit, TargetCastKit, TargetChannelKit, TargetPrecastAreaKit)");
+                    if (col[1] < 0 && col[2] < 0 && col[3] < 0 && col[4] < 0 && col[5] < 0 && col[6] < 0 && col[7] < 0)
+                        problem(lineNo, "the header names none of the kit or projectile columns (TargetPrecastKit, TargetCastKit, TargetChannelKit, TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, ProjectileFlags)");
                     continue;
                 }
             }
@@ -171,7 +180,19 @@ namespace wxl::spellvisualextra
                 else problem(lineNo, std::string(kNames[k + 1]) + " '" + c + "' is not a whole number: read as no kit");
             }
 
-            if (!row.precast && !row.cast && !row.channel && !row.area) continue;      // nothing to draw: not worth a row
+            // the second projectile's three cells: an id, a kit and the flags (a flags cell that is filled in, even with 0, opts the spell visual in)
+            uint32_t* const proj[3] = { &row.secondProjectile, &row.secondImpact, &row.projFlags };
+            for (int k = 0; k < 3; ++k)
+            {
+                const std::string c = cell(col[k + 5]);
+                if (c.empty()) continue;
+                uint32_t v = 0;
+                if (csv::ParseUInt(c, v)) { *proj[k] = v; if (k == 2) row.projectiles = true; }
+                else problem(lineNo, std::string(kNames[k + 5]) + " '" + c + "' is not a whole number: read as empty");
+            }
+            if (row.secondProjectile || row.secondImpact) row.projectiles = true;
+
+            if (!row.precast && !row.cast && !row.channel && !row.area && !row.projectiles) continue;      // nothing to draw: not worth a row
             if (out.count(id)) problem(lineNo, "ID " + std::to_string(id) + " is listed again: this row replaces the earlier one");
             out[id] = row;
         }
