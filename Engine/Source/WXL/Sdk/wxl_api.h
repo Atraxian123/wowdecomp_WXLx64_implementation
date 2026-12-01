@@ -446,8 +446,6 @@ typedef void (*WxlSpellAreaRenderFn)(void* user, uint32_t triFlags, uint32_t pro
 /* spellVisualSetProjectiles: WxlSpellVisualProjectile.flags */
 #define WXL_SPELLVISUAL_PROJ_ALTERNATE 0x1u  /* the spell's two projectiles take turns: one the first time it goes off, the other the second ... */
 #define WXL_SPELLVISUAL_PROJ_RANDOM    0x2u  /* each time it goes off one of the two is picked at random (wins over ALTERNATE when both are set) */
-#define WXL_SPELLVISUAL_PROJ_SECOND_MOTION 0x4u /* the second projectile flies with the SpellMissileMotion and ground-follow settings of its own SpellVisual row;
-                                                   without this bit both projectiles use the motion of the spell's first visual. Combines with 1 and 2 */
 /* spellVisualClearKitEx flags */
 #define WXL_SPELLVISUAL_CLEAR_DECAY    0x1u /* an effect whose model has a decay animation plays it before it goes (what the client does when
                                                an aura ends); without it every effect vanishes at once */

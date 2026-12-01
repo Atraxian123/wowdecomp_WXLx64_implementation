@@ -20,7 +20,7 @@ Put it in `<client folder>\WXL\` (or beside the client executable). It is read a
 | `SecondImpactKit` | once | when the second projectile lands | optional: the `SpellVisualKit.dbc` id its impact plays |
 | `SecondPrecastKit` | looping | while the caster is precasting, when the second projectile is also queued for that cast; removed when the cast ends | optional: on the **caster**, **instead of** the visual's own `PrecastKit`; empty = the visual's own precast kit plays |
 | `SecondCastKit` | once | when the spell goes off, when the second projectile is also played | optional: on the **caster**, **instead of** the visual's own `CastKit`; empty = the visual's own cast kit plays |
-| `ProjectileFlags` | | | a bit set: `0` both projectiles every time, `1` take turns, `2` pick at random, `+4` the second projectile flies with its own visual's motion (add it to the others: `4`, `5`, `6`) |
+| `ProjectileFlags` | | | `0` both projectiles every time, `1` take turns, `2` pick at random |
 
 Each kit column holds a `SpellVisualKit.dbc` id; **0 or empty means no kit**. A row whose kit columns are all empty is ignored.
 The file may have a header line (names in any order and any case, `Target_Precast_Kit` works too) or none (then the order is the one
@@ -71,8 +71,8 @@ A spell can shoot **two different projectiles**. `Spell.dbc` keeps two `SpellVis
 projectile columns a spell visual opts in to a second projectile:
 
 * **The second projectile** is the visual named in `SecondProjectile`; if that cell is empty, the spell's own second `SpellVisualID` from
-  `Spell.dbc`. Its model, path, attachment, offsets, sound and speed come from that `SpellVisual.dbc` row, exactly as for a first
-  projectile. Its **motion** (the `MissileMotion` script and the ground-following settings) is the first visual's unless `ProjectileFlags` has the `4` bit. **If there is no second visual in either place, the spell goes off as the client always did.**
+  `Spell.dbc`. Its model, path, attachment, offsets, motion, sound and speed come from that `SpellVisual.dbc` row, exactly as for a first
+  projectile. **If there is no second visual in either place, the spell goes off as the client always did.**
 * **Its impact kit** is `SecondImpactKit` if given, else the impact kits of that visual row (`CasterImpactKit`, `TargetImpactKit`,
   `ImpactKit`), the way the client picks them for any projectile. The first projectile keeps the impact kits of the spell's own visual.
   The second visual's state kit and impact area kit play when its projectile lands too.
@@ -84,9 +84,7 @@ projectile columns a spell visual opts in to a second projectile:
   | `1` | **alternate**: the first projectile (and its impact kit) the first time, the second the next time, and so on. The turns are counted per caster and spell, and start again when the world is left |
   | `2` | **random**: one of the two, picked at random each time |
 
-  | `+4` | the second projectile uses the `MissileMotion` and the missile ground-follow columns (`MissileFollowGroundHeight`, `DropSpeed`, `Approach`, `Flags`) of **its own** `SpellVisual.dbc` row. Without the `4` bit both projectiles use the motion of the spell's first visual, as the client always did. Add it to the mode: `4` both, `5` take turns, `6` random |
-
-  The flags are a bit set; `1` and `2` together act as `2`, and the `4` bit works with any mode. An empty `ProjectileFlags` cell with no other projectile
+  The flags are a bit set for later additions; `1` and `2` together act as `2`. An empty `ProjectileFlags` cell with no other projectile
   cell leaves the row alone: **a spell visual only gets a second projectile when at least one of the five cells is filled in** (a `0`
   counts), so a spell that has something in its second `SpellVisualID` for other reasons is not changed by a row that only has kits.
 * **`SecondPrecastKit` and `SecondCastKit`** are the precast and cast kits used when the second projectile is played. They are played on the

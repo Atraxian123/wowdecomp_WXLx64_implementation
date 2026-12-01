@@ -19115,7 +19115,7 @@ void CGUnit_C::CreateMissile(const WOWGUID* target, PendingSpellCastData* data, 
 
     missile->m_scale = scale;
     missile->m_soundKitID = visual->m_missileSound;
-    const SpellVisualRec* spellVisual = CMissile::WxlMotionVisual(&spell, visual);   // WXL: a second projectile with ProjectileFlags bit 4 takes its own visual's motion
+    const SpellVisualRec* spellVisual = GetSpellVisual(&spell);
 
     if (spellVisual) {
         float height = spellVisual->m_missileFollowGroundHeight * 0.001f;
@@ -19368,7 +19368,7 @@ void CGUnit_C::CreateMissile(const SpellCastTargetPoint* point, PendingSpellCast
 
     missile->m_scale = scale;
     missile->m_soundKitID = visual->m_missileSound;
-    const SpellVisualRec* spellVisual = CMissile::WxlMotionVisual(&spell, visual);   // WXL: a second projectile with ProjectileFlags bit 4 takes its own visual's motion
+    const SpellVisualRec* spellVisual = GetSpellVisual(&spell);
 
     if (spellVisual) {
         float height = spellVisual->m_missileFollowGroundHeight * 0.001f;
@@ -19557,7 +19557,7 @@ void CGUnit_C::CreateMissile(const TSStackArray<SpellCastTargetPoint>* points, P
 
     missile->m_scale = scale;
     missile->m_soundKitID = visual->m_missileSound;
-    const SpellVisualRec* spellVisual = CMissile::WxlMotionVisual(&spell, visual);   // WXL: a second projectile with ProjectileFlags bit 4 takes its own visual's motion
+    const SpellVisualRec* spellVisual = GetSpellVisual(&spell);
 
     if (spellVisual) {
         float height = spellVisual->m_missileFollowGroundHeight * 0.001f;

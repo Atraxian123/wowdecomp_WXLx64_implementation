@@ -26,7 +26,6 @@ namespace wxl::api::spellvisualhost
         uint32_t secondPrecastKit = 0;  // the kit played on the caster during the precast instead of the visual's own, when the second projectile is queued; 0 = the visual's own
         uint32_t secondCastKit    = 0;  // the kit played on the caster instead of the visual's own cast kit when the spell goes off and the second projectile is played; 0 = the visual's own
         bool     alternate        = false;   // the row takes turns: the turn is counted when the spell goes off, not when the cast starts
-        bool     secondMotion     = false;   // ProjectileFlags bit 4: the second projectile uses its own visual's missile motion and ground-follow; false = it flies with the first visual's
     };
 
     /// Called once per frame from the client's spell visual update (SpellVisualsTick) with the client's millisecond clock.

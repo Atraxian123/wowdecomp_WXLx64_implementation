@@ -18,9 +18,7 @@
 # SecondCastKit         the SpellVisualKit.dbc id played once on the caster when the spell goes off, when the second projectile is also played,
 #                       instead of the visual's own cast kit; empty = the visual's own cast kit plays as usual
 # ProjectileFlags       0 = both projectiles and both impact kits every time, 1 = take turns (first shot the first projectile, the next shot
-#                       the second ...), 2 = pick at random; add 4 to make the second projectile fly with its own visual's MissileMotion and ground-follow
-#                       (without the 4 bit both projectiles use the first visual's motion): 4 = both, 5 = take turns, 6 = random.
-#                       A spell visual gets a second projectile only when one of the five is filled in.
+#                       the second ...), 2 = pick at random. A spell visual gets a second projectile only when one of the five is filled in.
 #
 # Examples (these ids are placeholders, replace them):
 #   100001;5001;5002;0;0        a kit on the target while the caster casts and another when the spell lands

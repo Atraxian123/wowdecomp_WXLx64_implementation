@@ -856,27 +856,6 @@ bool PendingSpellCast::IsCharmedUnitCast() const {
 void ClearSpellCastState(CGUnit_C* unit, PendingSpellCast* cast, const SpellRec* spell) {
     unit->ClearCastingSpell(unit->m_castSpellId, unit->m_unit->m_unitChannelSpell == 0, true);
     unit->ClearEffectKit(cast->m_data.m_spellId, 4, 0, 0, 0);
-
-    // WXL: ClearEffectKit only knows the visual's own precast kit. The SecondPrecastKit of SpellVisualExtra.csv is played in its place, so its looping
-    // effects (and anim hold) carry a different kit id and were never taken off: they stayed looping on the caster after the cast. Clear them here too.
-    {
-        const uint32_t overrideKitId = wxl::api::spellvisualhost::PrecastKitOverride(cast->m_data.m_caster.m_guid, static_cast<uint32_t>(cast->m_data.m_spellId), cast->m_data.m_castCount);
-
-        if (overrideKitId) {
-            CEffect* effect = unit->m_effectList;
-
-            while (effect) {
-                CEffect* next = effect->m_next;
-
-                if (effect->m_kitRec && effect->m_kitRec->m_id == static_cast<int32_t>(overrideKitId) && effect->m_spellId == static_cast<uint32_t>(cast->m_data.m_spellId)) {
-                    effect->MoveToDestroyList();
-                }
-
-                effect = next;
-            }
-        }
-    }
-
     const SpellVisualRec* visual = GetSpellVisual(spell);
 
     if (visual) {
@@ -2287,7 +2266,7 @@ void PendingSpellCast::OnSpellGo(CDataStore* msg) {
                         // visual and impact kit so they fly and land as that projectile
                         const uint32_t secondAmmoDisplayId = showFirst ? 0 : ammoDisplayId;
                         const uint32_t secondAmmoInventoryType = showFirst ? 0 : ammoInventoryType;
-                        CMissile::WxlBeginSecondProjectile(projectilePlan.secondVisualId, static_cast<int32_t>(projectilePlan.secondImpactKit), projectilePlan.secondMotion);
+                        CMissile::WxlBeginSecondProjectile(projectilePlan.secondVisualId, static_cast<int32_t>(projectilePlan.secondImpactKit));
                         CreateMissilesForTargets(hits, unit, &spell, secondVisual, secondAmmoDisplayId, secondAmmoInventoryType, &this->m_data, nullptr, nullptr, delay);
 
                         if (misses.m_count) {
