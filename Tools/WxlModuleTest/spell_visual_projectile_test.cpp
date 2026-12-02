@@ -13,7 +13,7 @@ namespace
     int g_failed = 0;
     void Check(bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++g_failed; }
 
-    WxlSpellVisualProjectile Row(uint32_t visual, uint32_t second, uint32_t impact, uint32_t flags, uint32_t precast = 0, uint32_t cast = 0) { WxlSpellVisualProjectile r = {}; r.visualId = visual; r.secondVisual = second; r.secondImpactKit = impact; r.secondPrecastKit = precast; r.secondCastKit = cast; r.flags = flags; return r; }
+    WxlSpellVisualProjectile Row(uint32_t visual, uint32_t second, uint32_t impact, uint32_t flags, uint32_t precast = 0, uint32_t cast = 0, uint32_t motion = 0) { WxlSpellVisualProjectile r = {}; r.visualId = visual; r.secondVisual = second; r.secondImpactKit = impact; r.secondPrecastKit = precast; r.secondCastKit = cast; r.secondMotion = motion; r.flags = flags; return r; }
 }
 
 int main()
@@ -75,6 +75,12 @@ int main()
     { WxlSpellVisualProjectile rows[] = { Row(100, 0, 0, 0, 0, 42) }; table.Set(rows, 1); }
     Check(table.Plan(1, 5, spellVisuals, 100, false, 0, plan, false) && plan.choice == kProjectileBoth && plan.secondCastKit == 42 && plan.secondPrecastKit == 0 && !plan.alternate,
           "both projectiles: the second kits go with the second projectile every time");
+
+    std::printf("second projectile motion\n");
+    { WxlSpellVisualProjectile rows[] = { Row(100, 0, 0, 0, 0, 0, 555) }; table.Set(rows, 1); }
+    Check(table.Plan(1, 5, spellVisuals, 100, false, 0, plan, false) && plan.secondMotion == 555, "the plan carries the second projectile's motion function");
+    { WxlSpellVisualProjectile rows[] = { Row(100, 0, 0, 0) }; table.Set(rows, 1); }
+    Check(table.Plan(1, 5, spellVisuals, 100, false, 0, plan, false) && plan.secondMotion == 0, "no motion function given: 0 (the first projectile's)");
 
     std::printf("random\n");
     { WxlSpellVisualProjectile rows[] = { Row(100, 0, 0, WXL_SPELLVISUAL_PROJ_RANDOM) }; table.Set(rows, 1); }

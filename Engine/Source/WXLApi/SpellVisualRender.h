@@ -25,6 +25,7 @@ namespace wxl::api::spellvisualhost
         uint32_t secondImpactKit = 0;   // the kit its impact plays instead of that row's own, 0 = the row's own
         uint32_t secondPrecastKit = 0;  // the kit played on the caster during the precast instead of the visual's own, when the second projectile is queued; 0 = the visual's own
         uint32_t secondCastKit    = 0;  // the kit played on the caster instead of the visual's own cast kit when the spell goes off and the second projectile is played; 0 = the visual's own
+        uint32_t secondMotion     = 0;  // the SpellMissileMotion.dbc id the second projectile flies with, 0 = the first projectile's
         bool     alternate        = false;   // the row takes turns: the turn is counted when the spell goes off, not when the cast starts
     };
 

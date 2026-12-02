@@ -264,11 +264,14 @@ namespace wxl::api::spellvisualhost
         // What the call added to the object: the effects of a ground kit with a radius are told to cover it, as a dynamic object
         // (Blizzard, Consecration) is scaled; effects this call did not add are left alone.
         const bool birth = p->structSize >= offsetof(WxlSpellVisualPlay, flags) + sizeof(p->flags) && (p->flags & WXL_SPELLVISUAL_PLAY_BIRTH_HOLD) != 0;
+        const uint64_t precastCaster = (p->structSize >= offsetof(WxlSpellVisualPlay, precastCasterGuid) + sizeof(p->precastCasterGuid) &&
+                                        (p->kitType == WXL_SPELLVISUAL_KIT_LOOP || p->kitType == WXL_SPELLVISUAL_KIT_AREA_LOOP)) ? p->precastCasterGuid : 0;
         uint32_t added = 0, onGround = 0;      // effects this call created; of them, the ones placed in the world (CEffect::InitFromUnit sets 0x8000)
         for (CEffect* e = host->m_effectList; e; e = e->m_next)
         {
             if (e->m_kitRec != kit || std::find(before.begin(), before.end(), e) != before.end()) continue;
             ++added;
+            e->m_wxlScaleCaster = WOWGUID{ precastCaster };   // before the sequences start: CEffect::WxlPrecastSpeed scales them to that caster's cast time
             if (birth) e->WxlBeginBirthHold();        // birth -> hold or stand on a loop (a no-op for an effect without a model)
             if (!(e->m_flags & 0x8000)) continue;
             ++onGround;
@@ -366,6 +369,12 @@ namespace wxl::api::spellvisualhost
                 wxl::LogCat("SVX", "spell %u: the second projectile's precast kit %u is not in SpellVisualKit.dbc: none is played", spellId, plan.secondPrecastKit);
             plan.secondPrecastKit = 0;
         }
+        if (plan.secondMotion && !g_spellMissileMotionDB.GetRecord(static_cast<int32_t>(plan.secondMotion)))
+        {
+            if (wxl::LogThrottle("svx.proj.motion", 4, 500))
+                wxl::LogCat("SVX", "spell %u: the second projectile's motion function %u is not in SpellMissileMotion.dbc: it flies with the first projectile's", spellId, plan.secondMotion);
+            plan.secondMotion = 0;
+        }
         if (plan.secondCastKit && !g_spellVisualKitDB.GetRecord(static_cast<int32_t>(plan.secondCastKit)))
         {
             if (wxl::LogThrottle("svx.proj.cast", 4, 500))
@@ -379,8 +388,8 @@ namespace wxl::api::spellvisualhost
     {
         if (!wxl::ini::GetInt("SpellVisualExtra", "Debug", 0)) return;
         static const char* const kNames[] = { "normal", "the first projectile only", "the second projectile only", "both projectiles" };
-        wxl::LogCat("SVX", "spell %u of %llx (%s): %s (second: SpellVisual %d, impact kit %u, precast kit %u, cast kit %u)", spellId, static_cast<unsigned long long>(caster), when,
-                    kNames[plan.choice & 3], plan.secondVisualId, plan.secondImpactKit, plan.secondPrecastKit, plan.secondCastKit);
+        wxl::LogCat("SVX", "spell %u of %llx (%s): %s (second: SpellVisual %d, impact kit %u, precast kit %u, cast kit %u, motion %u)", spellId, static_cast<unsigned long long>(caster), when,
+                    kNames[plan.choice & 3], plan.secondVisualId, plan.secondImpactKit, plan.secondPrecastKit, plan.secondCastKit, plan.secondMotion);
     }
 
     bool PlanProjectilesAtCastStart(uint64_t caster, uint32_t spellId, uint8_t castCount, const int32_t* visualIds, int32_t primaryVisualId, bool reducedViolence, ProjectilePlan* out)

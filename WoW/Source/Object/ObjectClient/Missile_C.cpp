@@ -1002,15 +1002,23 @@ CMissile::~CMissile() {
 // SpellVisual row they come from and the impact kit they were given, so they fly, land and impact as that projectile and not as the first.
 static int32_t s_wxlSecondVisualId = 0;
 static int32_t s_wxlSecondImpactKit = 0;
+static int32_t s_wxlSecondMotion = 0;
 
-void CMissile::WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit) {
+void CMissile::WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit, int32_t motionId) {
     s_wxlSecondVisualId = visualId;
     s_wxlSecondImpactKit = impactKit;
+    s_wxlSecondMotion = motionId;
 }
 
 void CMissile::WxlEndSecondProjectile() {
     s_wxlSecondVisualId = 0;
     s_wxlSecondImpactKit = 0;
+    s_wxlSecondMotion = 0;
+}
+
+// While a second projectile is being launched its motion function is the one Spell_C.cpp chose (the CSV's, or the first projectile's); otherwise the visual's own.
+int32_t CMissile::WxlMissileMotion(int32_t visualMotionId) {
+    return s_wxlSecondVisualId ? s_wxlSecondMotion : visualMotionId;
 }
 
 // VERIFY: 28f4590a auto

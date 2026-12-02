@@ -53,7 +53,7 @@ namespace wxl::spellvisualextra
             bool        channel    = true;     // TargetChannelKit
             bool        area       = true;     // TargetPrecastAreaKit
             bool        birth      = true;     // BirthAnimation: a looping kit's models play their birth animation, then hold or stand on a loop
-            bool        projectiles = true;    // Projectiles: the second projectile (SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, ProjectileFlags)
+            bool        projectiles = true;    // Projectiles: the second projectile (SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, SecondProjectileMotion, ProjectileFlags)
             bool        decay      = true;     // DecayOnClear: a kit's model plays its decay animation when the kit is taken off
             bool        debug      = false;    // log what is decided and what the client answered (Debug=1)
             int         pollMs     = 33;       // how often the casters are looked at
@@ -194,7 +194,7 @@ namespace wxl::spellvisualextra
             std::vector<WxlSpellVisualProjectile> rows;
             if (g_cfg.enabled && g_cfg.projectiles)
                 for (const auto& kv : g_rows)
-                    if (kv.second.projectiles) rows.push_back({ kv.first, kv.second.secondProjectile, kv.second.secondImpact, kv.second.secondPrecast, kv.second.secondCast, kv.second.projFlags });
+                    if (kv.second.projectiles) rows.push_back({ kv.first, kv.second.secondProjectile, kv.second.secondImpact, kv.second.secondPrecast, kv.second.secondCast, kv.second.secondMotion, kv.second.projFlags });
 
             if (!api || !WXL_API_HAS(api, spellVisualSetProjectiles))
             {
@@ -279,7 +279,7 @@ namespace wxl::spellvisualextra
         }
 
         // Plays a looping kit and remembers it so it can be taken off. False when it was not played (budget, or the object is gone).
-        bool PlayTracked(std::vector<Played>& track, uint64_t host, uint32_t spell, uint32_t kit, uint32_t type, const float* pos, float radius)
+        bool PlayTracked(std::vector<Played>& track, uint64_t host, uint32_t spell, uint32_t kit, uint32_t type, const float* pos, float radius, uint64_t precastCaster = 0)
         {
             if (LoopingKits() >= static_cast<size_t>(g_cfg.maxEffects))
             {
@@ -293,6 +293,7 @@ namespace wxl::spellvisualextra
             p.kitId      = kit;
             p.kitType    = type;
             p.hostGuid   = host;
+            p.precastCasterGuid = precastCaster;   // a precast kit: the core scales its animations to this unit's cast time ([Animation] ScalePrecastToCastTime)
             if (g_cfg.birth) p.flags = WXL_SPELLVISUAL_PLAY_BIRTH_HOLD;      // the looping kits: birth -> hold or stand (loop); the clear plays the decay
             if (pos)
             {
@@ -363,7 +364,7 @@ namespace wxl::spellvisualextra
                 const uint64_t target = p.objectTarget ? p.objectTarget : (dest ? 0 : c.guid);
                 if (!target) Dbg("spell %u: a ground cast has no unit target: no precast kit", c.castSpell);
                 else if (KitUsable(row.precast, c.castSpell))
-                    PlayTracked(st.played, target, c.castSpell, row.precast, WXL_SPELLVISUAL_KIT_LOOP, nullptr, 0.0f);
+                    PlayTracked(st.played, target, c.castSpell, row.precast, WXL_SPELLVISUAL_KIT_LOOP, nullptr, 0.0f, c.guid);
             }
 
             if (wantArea && !st.areaDone)
@@ -377,7 +378,7 @@ namespace wxl::spellvisualextra
                 const float radius = AreaRadius(c.castSpell, c.guid);
                 Dbg("spell %u: target area %s at (%.1f, %.1f, %.1f), radius %.1f", c.castSpell, placed ? "found" : "NOT FOUND (no ground point, no pose of the target)", pos[0], pos[1], pos[2], radius);
                 if (placed && KitUsable(row.area, c.castSpell))
-                    PlayTracked(st.played, c.guid, c.castSpell, row.area, WXL_SPELLVISUAL_KIT_AREA_LOOP, pos, radius);
+                    PlayTracked(st.played, c.guid, c.castSpell, row.area, WXL_SPELLVISUAL_KIT_AREA_LOOP, pos, radius, c.guid);
             }
         }
 

@@ -34,7 +34,7 @@ Additional things:
 - Spell AoE options beyond the basics: enemies-only, instant and triggered spells with a fade, cone angles and custom cone attributes, chain jump radius from the server's table, outline thickness
 - Physics: global multipliers, per-display override CSV, underwater `Buoyancy` that follows how deep the unit is in the water
 - Particle and ribbon multi-texture blend modes (multiply / add) with sliding and rotating layers
-- Precast animation scaled to the cast time
+- Precast kit effect animations scaled to the cast time
 - WMO fixes and options: shader 23 layer blending with outdoor lighting, `_csN` group clusters, deferred blended batches, culling switches, doodad list fix
 - View distance and distance fog CVars with an in-game options addon
 - Patch archives with longer names (`patch-<1-3 digits or letters>.MPQ`)
@@ -385,11 +385,11 @@ These are CVars (`SetCVar` / `Config.wtf`), not `WXLSetup.ini` keys.
 
 ```ini
 [Animation]
-ScalePrecastToCastTime=0   ; 1 = the spell precast (wind-up) animation plays at sequenceDuration / castTime, so it ends with the cast bar (haste included; channels and instants never scaled)
+ScalePrecastToCastTime=0   ; 1 = the animations of the spell precast kits' effect models (the visual effects on the caster while it casts, and the module's target and ground precast kits) play at sequenceDuration / castTime, so they end with the cast bar (haste included; channels and instants never scaled; the caster's own character animations are not touched)
 PrecastMinSpeed=0.5        ; limits of that playback speed (1.0 = authored speed)
 PrecastMaxSpeed=2.0
-LoopShorterAnimations=0    ; 1 = a precast naturally shorter than the cast keeps its authored speed and loops; longer ones are still fitted
-Debug=0                    ; 1 = log to WXL.log (category ANIM) every animation a unit starts while it casts or channels (animation id, behavior id and class; only class 31, the precast, is scaled), and for every precast animation: sequence length, cast time with haste, cast speed modifier, limits, the speed chosen and why (or why it was not scaled)
+LoopShorterAnimations=0    ; 1 = an effect sequence naturally shorter than the cast keeps its authored speed and loops; longer ones are still fitted
+Debug=0                    ; 1 = log to WXL.log (category ANIM) every precast kit effect sequence: kit, sequence, length, cast time with haste, cast speed modifier, limits, the speed chosen and why (or why it was not scaled)
 ```
 
 Flying mounts and units in flight pick the first flight animation their model has (`MOUNT_FLIGHT_*` 548/556/552/554/562, then the
@@ -445,7 +445,7 @@ through either of its two ids). Every kit column is a `SpellVisualKit.dbc` id, 0
 | `TargetCastKit` | one-shot kit on every unit the spell hit, when it goes off |
 | `TargetChannelKit` | looping kit on the target of the channel while the caster channels |
 | `TargetPrecastAreaKit` | looping ground kit on the target area during the precast (like the area kit of Blizzard or Consecration), scaled to the spell's radius |
-| `SecondProjectile`, `SecondImpactKit`, `SecondPrecastKit`, `SecondCastKit`, `ProjectileFlags` | a second projectile, its impact kit, and two caster kits that go with it: `SecondPrecastKit` (looping, during the precast) and `SecondCastKit` (once, when the spell goes off), each played **instead of** the visual's own precast / cast kit when the second projectile is queued for that cast, and falling back on the visual's own kit when empty; flags `0` both every time, `1` alternate, `2` random |
+| `SecondProjectile`, `SecondImpactKit`, `SecondPrecastKit`, `SecondCastKit`, `SecondProjectileMotion`, `ProjectileFlags` | a second projectile, its impact kit, and two caster kits that go with it: `SecondPrecastKit` (looping, during the precast) and `SecondCastKit` (once, when the spell goes off), each played **instead of** the visual's own precast / cast kit when the second projectile is queued for that cast, and falling back on the visual's own kit when empty, and `SecondProjectileMotion`, the `SpellMissileMotion.dbc` motion function the second projectile flies with (empty or 0 = the first projectile's); flags `0` both every time, `1` alternate, `2` random |
 
 Looping kits play their model's **birth** animation, then its **hold** (or **stand**) on a loop, and the **decay** when taken off.
 
@@ -520,7 +520,9 @@ The module runs from `SpellVisualsTick` (once per frame, every `PollMs` it acts)
   `SpellVisualID` (not when the violence setting is below 2, which uses that id as the visual); no second visual means the client does what it
   always did, and so does a row that has none of the three projectile cells filled in;
 * flags `0` both, `1` alternate (turns counted per caster and spell, forgotten when the world is left), `2` random (wins over `1`);
-* the plan also carries `SecondPrecastKit` and `SecondCastKit` (checked against `SpellVisualKit.dbc`; an unknown id is logged and dropped).
+* the plan also carries `SecondPrecastKit` and `SecondCastKit` (checked against `SpellVisualKit.dbc`; an unknown id is logged and dropped) and `SecondProjectileMotion` (checked against `SpellMissileMotion.dbc`, same).
+
+**The motion function.** `Spell_C.cpp` resolves the second projectile's motion as `SecondProjectileMotion`, or the first visual's `m_missileMotion` when that is 0, and passes it to `CMissile::WxlBeginSecondProjectile`. Until `WxlEndSecondProjectile`, `CMissile::WxlMissileMotion(visualMotion)` answers that motion instead of the visual's own, and the three `CGUnit_C::CreateMissile` overloads use it to install the motion script function (and the missile count of its record) on every missile they create. The first projectile is untouched.
 
 **When the choice is made.** The second projectile's precast kit has to play while the cast bar runs, before the spell goes off, so the choice cannot wait
 for the spell-go handler. `SpellVisualsHandleCastStart` calls `PlanProjectilesAtCastStart`, which makes the plan (the random draw, or whose turn it is
@@ -534,9 +536,22 @@ ignored and the choice is made fresh. The `ExD 0x40000` variant is skipped at bo
 spell-go handler plays `SecondCastKit` as a type 0 kit on the caster instead of the visual's own cast kit. **Each kit falls back on its own:** with
 no second kit (empty cell, or an id `SpellVisualKit.dbc` lacks) the visual's own precast or cast kit plays as always, even when the second projectile
 is used. The kit that plays also decides the caster's cast animation: `SpellVisualsHandleCastStart` sets the casting flag when the played kit has animation
-ids, and `CGUnit_C::GetSpellVisualKitAnim`, `GetPrecastStartAnim` and `ClearSpellCastState` ask `PrecastKitOverride` for the cast's second precast kit, so the
-animation goes through `PlayBaseAnimation` and the `[Animation] ScalePrecastToCastTime` scaling (`Engine/Source/WXL/CastAnim.h`) applies to it as it does to the
-visual's own precast kit.
+ids, and `CGUnit_C::GetSpellVisualKitAnim`, `GetPrecastStartAnim` and `ClearSpellCastState` ask `PrecastKitOverride` for the cast's second precast kit.
+The `[Animation] ScalePrecastToCastTime` scaling (`Engine/Source/WXL/CastAnim.h`) applies to the effect models of the precast kit that plays, the second one
+included: `CEffect::WxlPrecastSpeed` finds the kit through the visual's `PrecastKit` or `PrecastKitOverride`.
+
+**Precast kit animation scaling.** `[Animation] ScalePrecastToCastTime` scales the animations of the effect models of the spell's precast kits (the visual
+effects attached to the caster while it casts, and the module's target and ground precast kits), not the caster's own character animations.
+`CEffect::WxlPrecastSpeed(sequence)` returns the speed of a sequence of an effect's model: 1 unless the effect belongs to a precast kit of a spell
+being cast, and then the sequence length over the cast time (haste included) between `PrecastMinSpeed` and `PrecastMaxSpeed`, or the
+`LoopShorterAnimations` variant. The caster is found two ways: for the caster's own precast kit (the visual's `PrecastKit`, or `PrecastKitOverride`), the
+unit the effect is on whose cast is the effect's spell; for `TargetPrecastKit` and `TargetPrecastAreaKit`, which are played on other objects, the module
+hands the caster to the host (`WxlSpellVisualPlay::precastCasterGuid`, appended to the struct and read only when `structSize` covers it), the host stores it
+on each effect it creates (`CEffect::m_wxlScaleCaster`, before the sequences start), and `WxlPrecastSpeed` takes the cast time from that unit. The module
+does not pass it for `TargetChannelKit`, so channel kits are never scaled. It is used where the sequence of the effect starts:
+`CEffect::CreateModelFromEffect` (the stand), `WxlPlayFirstSequence` (the birth, hold or stand of a looping kit) and `CGObject_C::BirthHoldHandler` (birth
+into hold or stand). The speed is fixed when each sequence starts. The cast, channel and impact kits and the decay played when the kit is cleared are not
+scaled.
 
 The handler then launches the first, the second or both. The missiles of the second projectile are created between
 `CMissile::WxlBeginSecondProjectile` and `WxlEndSecondProjectile`, so each `CMissile` remembers its SpellVisual row (`m_wxlVisualId`) and impact kit
@@ -565,7 +580,7 @@ visual. A spell with no flight (speed 0) gets the same choice for its impact kit
 | `File` | `SpellVisualExtra.csv` | the sidecar (looked for in the WXL folder, then beside the executable) |
 | `Own`, `Others` | 1, 1 | the active player's casts, every other visible unit's casts |
 | `Precast`, `Cast`, `Channel`, `Area` | 1 | the four kit columns |
-| `Projectiles` | 1 | the second projectile columns (`SecondProjectile`, `SecondImpactKit`, `SecondPrecastKit`, `SecondCastKit`, `ProjectileFlags`) |
+| `Projectiles` | 1 | the second projectile columns (`SecondProjectile`, `SecondImpactKit`, `SecondPrecastKit`, `SecondCastKit`, `SecondProjectileMotion`, `ProjectileFlags`) |
 | `BirthAnimation` | 1 | birth, then hold or stand on a loop; 0 starts straight on the hold or stand |
 | `DecayOnClear` | 1 | the decay animation plays when a kit is taken off; 0 removes it at once |
 | `PollMs` | 33 | how often the casting units are looked at |

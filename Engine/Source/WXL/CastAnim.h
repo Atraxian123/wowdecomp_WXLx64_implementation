@@ -1,14 +1,16 @@
-// WXL cast animation scaling: stretches or squeezes the spell PRECAST animation to the spell's casting time.
+// WXL cast animation scaling: stretches or squeezes the animations of the spell PRECAST KIT to the spell's casting time.
 // Copyright (C) 2026 WarcraftXL (GPLv3, see Event.h)
 //
-// OPT-IN. The stock client plays the precast (wind-up) sequence at its authored speed, whatever the cast time.
-// With the switch below on, CGUnit_C::PlayBaseAnimation plays it at sequenceDuration / castTime, so the
-// wind-up finishes when the cast bar does. Everything else is stock. In WXLSetup.ini (beside the
+// OPT-IN. The stock client plays the effect models of a spell's precast kit (the visual effects attached to the caster while it
+// casts) at their authored speed, whatever the cast time. With the switch below on, CEffect plays their sequences (birth, hold,
+// stand: see CEffect::WxlPrecastSpeed) at sequenceDuration / castTime, so a wind-up effect finishes when the cast bar does.
+// That covers the caster's own precast kit and the module's TargetPrecastKit / TargetPrecastAreaKit (SpellVisualExtra.csv). The animations of
+// the caster's own character model are NOT touched. Everything else is stock. In WXLSetup.ini (beside the
 // client executable):
 //
 //     [Animation]
-//     ; 1 = scale the spell precast animation (SpellPrecast and the modern aliases of it) to the spell's cast
-//     ; time. Haste is already part of that time. Channeled spells and instant casts are never scaled.
+//     ; 1 = scale the animations of the spell precast kit's effect models to the spell's cast time. Haste is already part
+//     ; of that time. Channeled spells and instant casts are never scaled, and neither are the other kits of the spell.
 //     ScalePrecastToCastTime=0
 //
 //     ; Limits of the playback speed (1.0 = the authored speed). A cast outside the range plays at the limit:
@@ -24,10 +26,9 @@
 //     ;     A precast longer than the cast time is always fitted. Only has an effect with the switch above on.
 //     LoopShorterAnimations=0
 //
-//     ; 1 = log (WXL.log, category ANIM, so [Log] Enabled=1 is needed) what every precast animation did: the sequence length, the cast time
-//     ;     with haste, the unit's cast speed modifier, the limits and the speed that was chosen; or why it was not scaled.
-//     ;     Also logs every animation a unit starts while it casts or channels (animation id, behavior id, behavior class, speed), so
-//     ;     you can see which animation really plays and whether it is a precast one (class 31, the only class that is scaled).
+//     ; 1 = log (WXL.log, category ANIM, so [Log] Enabled=1 is needed) what every precast kit effect sequence did: the effect model,
+//     ;     the sequence, its length, the cast time with haste, the unit's cast speed modifier, the limits and the speed that was
+//     ;     chosen; or why the effect was not scaled.
 //     Debug=0
 //
 // The values are read once, on first use. Edit the ini, restart the client.
@@ -53,14 +54,10 @@ namespace wxl::castanim
     /// [Animation] Debug. False unless the ini sets it.
     bool Debug();
 
-    /// Debug log lines (a no-op unless [Animation] Debug=1). Called by CGUnit_C::PlayBaseAnimation for a precast animation:
+    /// Debug log lines (a no-op unless [Animation] Debug=1). Called by CEffect::WxlPrecastSpeed for a sequence of a precast kit's effect model:
     /// what was decided (`castSpeedMod` is 1 when the spell is not touched by haste), or why nothing was scaled.
-    void LogPrecastDecision(uint32_t spellId, uint32_t animId, uint32_t durationMs, int32_t castTimeMs, float castSpeedMod, float speedBefore, float speedAfter);
-    void LogPrecastSkipped(uint32_t spellId, uint32_t animId, const char* reason);
-
-    /// Debug log line for ANY animation started while the unit casts or channels (a no-op unless [Animation] Debug=1): `behaviorClass` is
-    /// what the scaling looks at (31 = precast, the only class scaled).
-    void LogCastingAnim(uint32_t castSpellId, uint32_t channelSpellId, uint32_t animId, int32_t behaviorId, int32_t behaviorClass, bool castingFlag, float speed);
+    void LogPrecastDecision(uint32_t spellId, uint32_t kitId, uint32_t sequenceId, uint32_t durationMs, int32_t castTimeMs, float castSpeedMod, float speedAfter);
+    void LogPrecastSkipped(uint32_t spellId, uint32_t kitId, uint32_t sequenceId, const char* reason);
 
     /// Playback speed that makes a sequence of `durationMs` last `castTimeMs`, clamped to [minSpeed, maxSpeed].
     /// Returns `fallback` (the speed the caller already has, normally 1.0) when there is nothing to scale: no

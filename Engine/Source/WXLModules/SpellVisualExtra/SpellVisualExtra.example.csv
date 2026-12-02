@@ -17,15 +17,18 @@
 #                       instead of the visual's own precast kit; empty = the visual's own precast kit plays as usual
 # SecondCastKit         the SpellVisualKit.dbc id played once on the caster when the spell goes off, when the second projectile is also played,
 #                       instead of the visual's own cast kit; empty = the visual's own cast kit plays as usual
+# SecondProjectileMotion the SpellMissileMotion.dbc id (the motion function) the second projectile flies with; empty or 0 = the same motion
+#                       function as the first projectile (the first spell visual's Missile Motion)
 # ProjectileFlags       0 = both projectiles and both impact kits every time, 1 = take turns (first shot the first projectile, the next shot
-#                       the second ...), 2 = pick at random. A spell visual gets a second projectile only when one of the five is filled in.
+#                       the second ...), 2 = pick at random. A spell visual gets a second projectile only when one of the six is filled in.
 #
 # Examples (these ids are placeholders, replace them):
 #   100001;5001;5002;0;0        a kit on the target while the caster casts and another when the spell lands
 #   100002;0;0;5003;0           a kit on the target of a channel
 #   100003;0;0;0;5004           a ground kit under a spell's area while it is cast
-#   100004;0;0;0;0;;;;;1        the spell's two projectiles take turns (its second SpellVisualID in Spell.dbc is the second one)
-#   100005;0;0;0;0;100050;5100;;;0 both projectiles at once, the second from SpellVisual 100050 with its own impact kit 5100
-#   100006;0;0;0;0;;;5200;5201;2 one projectile at random; when the second is the one picked, kit 5200 plays on the caster during the precast
+#   100004;0;0;0;0;;;;;;1       the spell's two projectiles take turns (its second SpellVisualID in Spell.dbc is the second one)
+#   100005;0;0;0;0;100050;5100;;;;0 both projectiles at once, the second from SpellVisual 100050 with its own impact kit 5100
+#   100006;0;0;0;0;;;5200;5201;;2 one projectile at random; when the second is the one picked, kit 5200 plays on the caster during the precast
 #                                and kit 5201 when the spell goes off, instead of the visual's own precast and cast kits
-ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;ProjectileFlags
+#   100007;0;0;0;0;;;;;4400;0   both projectiles at once, the second one flying with motion function 4400
+ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;SecondProjectileMotion;ProjectileFlags

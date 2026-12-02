@@ -20,6 +20,7 @@ Put it in `<client folder>\WXL\` (or beside the client executable). It is read a
 | `SecondImpactKit` | once | when the second projectile lands | optional: the `SpellVisualKit.dbc` id its impact plays |
 | `SecondPrecastKit` | looping | while the caster is precasting, when the second projectile is also queued for that cast; removed when the cast ends | optional: on the **caster**, **instead of** the visual's own `PrecastKit`; empty = the visual's own precast kit plays |
 | `SecondCastKit` | once | when the spell goes off, when the second projectile is also played | optional: on the **caster**, **instead of** the visual's own `CastKit`; empty = the visual's own cast kit plays |
+| `SecondProjectileMotion` | (no kit) | the motion function the second projectile flies with | optional: a `SpellMissileMotion.dbc` id; empty or 0 = the first projectile's own motion function |
 | `ProjectileFlags` | | | `0` both projectiles every time, `1` take turns, `2` pick at random |
 
 Each kit column holds a `SpellVisualKit.dbc` id; **0 or empty means no kit**. A row whose kit columns are all empty is ignored.
@@ -67,7 +68,7 @@ they are the caster's cast animations and would otherwise be played by every tar
 ## Second projectile
 
 A spell can shoot **two different projectiles**. `Spell.dbc` keeps two `SpellVisualID`s; the client uses the first as the spell's visual
-(and the second only in place of it when its violence setting is below 2), so the second one is normally unused. With the five
+(and the second only in place of it when its violence setting is below 2), so the second one is normally unused. With the six
 projectile columns a spell visual opts in to a second projectile:
 
 * **The second projectile** is the visual named in `SecondProjectile`; if that cell is empty, the spell's own second `SpellVisualID` from
@@ -85,8 +86,13 @@ projectile columns a spell visual opts in to a second projectile:
   | `2` | **random**: one of the two, picked at random each time |
 
   The flags are a bit set for later additions; `1` and `2` together act as `2`. An empty `ProjectileFlags` cell with no other projectile
-  cell leaves the row alone: **a spell visual only gets a second projectile when at least one of the five cells is filled in** (a `0`
+  cell leaves the row alone: **a spell visual only gets a second projectile when at least one of the six cells is filled in** (a `0`
   counts), so a spell that has something in its second `SpellVisualID` for other reasons is not changed by a row that only has kits.
+* **`SecondProjectileMotion`** is the id of the motion function (`SpellMissileMotion.dbc`, what the `Missile Motion` column of a `SpellVisual.dbc`
+  row names) the second projectile flies with: the path it takes, and how many missiles it launches when the motion record says more than one. **Empty
+  or 0: the second projectile flies with the same motion function as the first projectile**, the missile motion of the spell's first visual, even when
+  the `SecondProjectile` visual has a motion function of its own (name it here to use it). An id that `SpellMissileMotion.dbc` does not have is logged
+  and treated as 0. Only the second projectile is affected; the first one always uses its own visual's motion.
 * **`SecondPrecastKit` and `SecondCastKit`** are the precast and cast kits used when the second projectile is played. They are played on the
   **caster**, exactly where the visual's `PrecastKit` and `CastKit` play, **in their place**, and only when the second projectile is also queued
   for that cast. **If the cell is empty (or 0), the regular `PrecastKit` / `CastKit` of the spell's visual plays as always, even when the second
@@ -120,14 +126,15 @@ a second projectile; a `SecondProjectile` named in the CSV still is. The same go
 projectile, not the client's choice of visual.
 
 ```csv
-ID;TargetCastKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;ProjectileFlags
-100001;0;;;;;1
-100002;0;100050;5100;;;0
-100003;0;;5200;;;2
-100004;0;;;5300;5301;1
+ID;TargetCastKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;SecondProjectileMotion;ProjectileFlags
+100001;0;;;;;;1
+100002;0;100050;5100;;;;0
+100003;0;;5200;;;;2
+100004;0;;;5300;5301;;1
+100005;0;;;;;4400;0
 ```
 
-The last row makes the spell's two projectiles take turns, and on the casts where the second one goes the caster plays kit 5300 during the
+The last row makes the spell's two projectiles fly together, the second one with motion function 4400. The row before it makes the spell's two projectiles take turns, and on the casts where the second one goes the caster plays kit 5300 during the
 precast and kit 5301 when the spell goes off, instead of the visual's own precast and cast kits. On the other casts, and for any of the two
 kits left empty, the visual's own kit plays.
 

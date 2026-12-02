@@ -1,0 +1,377 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -34,7 +34,7 @@
+ - Spell AoE options beyond the basics: enemies-only, instant and triggered spells with a fade, cone angles and custom cone attributes, chain jump radius from the server's table, outline thickness
+ - Physics: global multipliers, per-display override CSV, underwater `Buoyancy` that follows how deep the unit is in the water
+ - Particle and ribbon multi-texture blend modes (multiply / add) with sliding and rotating layers
+-- Precast animation scaled to the cast time
++- Precast kit effect animations scaled to the cast time
+ - WMO fixes and options: shader 23 layer blending with outdoor lighting, `_csN` group clusters, deferred blended batches, culling switches, doodad list fix
+ - View distance and distance fog CVars with an in-game options addon
+ - Patch archives with longer names (`patch-<1-3 digits or letters>.MPQ`)
+@@ -385,11 +385,11 @@
+ 
+ ```ini
+ [Animation]
+-ScalePrecastToCastTime=0   ; 1 = the spell precast (wind-up) animation plays at sequenceDuration / castTime, so it ends with the cast bar (haste included; channels and instants never scaled)
++ScalePrecastToCastTime=0   ; 1 = the animations of the spell precast kit's effect models (the visual effects on the caster while it casts) play at sequenceDuration / castTime, so they end with the cast bar (haste included; channels and instants never scaled; the caster's own character animations are not touched)
+ PrecastMinSpeed=0.5        ; limits of that playback speed (1.0 = authored speed)
+ PrecastMaxSpeed=2.0
+-LoopShorterAnimations=0    ; 1 = a precast naturally shorter than the cast keeps its authored speed and loops; longer ones are still fitted
+-Debug=0                    ; 1 = log to WXL.log (category ANIM) every animation a unit starts while it casts or channels (animation id, behavior id and class; only class 31, the precast, is scaled), and for every precast animation: sequence length, cast time with haste, cast speed modifier, limits, the speed chosen and why (or why it was not scaled)
++LoopShorterAnimations=0    ; 1 = an effect sequence naturally shorter than the cast keeps its authored speed and loops; longer ones are still fitted
++Debug=0                    ; 1 = log to WXL.log (category ANIM) every precast kit effect sequence: kit, sequence, length, cast time with haste, cast speed modifier, limits, the speed chosen and why (or why it was not scaled)
+ ```
+ 
+ Flying mounts and units in flight pick the first flight animation their model has (`MOUNT_FLIGHT_*` 548/556/552/554/562, then the
+@@ -534,9 +534,17 @@
+ spell-go handler plays `SecondCastKit` as a type 0 kit on the caster instead of the visual's own cast kit. **Each kit falls back on its own:** with
+ no second kit (empty cell, or an id `SpellVisualKit.dbc` lacks) the visual's own precast or cast kit plays as always, even when the second projectile
+ is used. The kit that plays also decides the caster's cast animation: `SpellVisualsHandleCastStart` sets the casting flag when the played kit has animation
+-ids, and `CGUnit_C::GetSpellVisualKitAnim`, `GetPrecastStartAnim` and `ClearSpellCastState` ask `PrecastKitOverride` for the cast's second precast kit, so the
+-animation goes through `PlayBaseAnimation` and the `[Animation] ScalePrecastToCastTime` scaling (`Engine/Source/WXL/CastAnim.h`) applies to it as it does to the
+-visual's own precast kit.
++ids, and `CGUnit_C::GetSpellVisualKitAnim`, `GetPrecastStartAnim` and `ClearSpellCastState` ask `PrecastKitOverride` for the cast's second precast kit.
++The `[Animation] ScalePrecastToCastTime` scaling (`Engine/Source/WXL/CastAnim.h`) applies to the effect models of the precast kit that plays, the second one
++included: `CEffect::WxlPrecastSpeed` finds the kit through the visual's `PrecastKit` or `PrecastKitOverride`.
++
++**Precast kit animation scaling.** `[Animation] ScalePrecastToCastTime` scales the animations of the effect models of the spell's precast kit (the visual
++effects attached to the caster while it casts), not the caster's own character animations. `CEffect::WxlPrecastSpeed(sequence)` returns the speed of a
++sequence of an effect's model: 1 unless the effect belongs to the precast kit of the spell its caster is casting, and then the sequence length over the
++cast time (haste included) between `PrecastMinSpeed` and `PrecastMaxSpeed`, or the `LoopShorterAnimations` variant. It is used where the sequence of the
++effect starts: `CEffect::CreateModelFromEffect` (the stand), `WxlPlayFirstSequence` (the birth, hold or stand of a looping kit) and
++`CGObject_C::BirthHoldHandler` (birth into hold or stand). The speed is fixed when each sequence starts. The channel, cast and target kits and the
++decay played when the kit is cleared are not scaled.
+ 
+ The handler then launches the first, the second or both. The missiles of the second projectile are created between
+ `CMissile::WxlBeginSecondProjectile` and `WxlEndSecondProjectile`, so each `CMissile` remembers its SpellVisual row (`m_wxlVisualId`) and impact kit
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+--- a/Example config files/WXLSetup.ini
++++ b/Example config files/WXLSetup.ini
+@@ -155,12 +155,13 @@
+ 
+ [Animation]
+ ScalePrecastToCastTime=1
++; 1 = scale the animations of the spell precast kit's effect models (not the caster's own animations) to the cast time
+ LoopShorterAnimations=0   
+-; 1 = loop shorter precasts instead of stretching them
++; 1 = loop shorter precast kit effect animations instead of stretching them
+ PrecastMinSpeed=0.5
+ PrecastMaxSpeed=10.0
+ Debug=0
+-; 1 = log every animation started while casting or channeling (id, behavior class), and every precast animation (sequence length, hasted cast time, cast speed modifier, speed chosen and why), to WXL.log, category ANIM
++; 1 = log every precast kit effect sequence (kit, sequence, length, hasted cast time, cast speed modifier, speed chosen and why) to WXL.log, category ANIM
+ 
+ [Outline]
+ Enabled=1
+diff --git a/Engine/Source/WXL/CastAnim.cpp b/Engine/Source/WXL/CastAnim.cpp
+--- a/Engine/Source/WXL/CastAnim.cpp
++++ b/Engine/Source/WXL/CastAnim.cpp
+@@ -41,7 +41,7 @@
+                 if (!(maxSpeed >= minSpeed)) maxSpeed = minSpeed;
+ 
+                 if (scalePrecast)
+-                    wxl::LogCat("ANIM", "precast animation scaled to cast time (speed %.2f..%.2f), shorter animations %s", minSpeed, maxSpeed, loopShorter ? "looped (slowed by negative haste first)" : "fitted too");
++                    wxl::LogCat("ANIM", "precast kit effect animations scaled to cast time (speed %.2f..%.2f), shorter animations %s", minSpeed, maxSpeed, loopShorter ? "looped (slowed by negative haste first)" : "fitted too");
+                 else
+                     wxl::LogCat("ANIM", "precast animation: stock behaviour ([Animation] ScalePrecastToCastTime is 0 or absent)");
+             }
+@@ -74,7 +74,7 @@
+     bool LoopShorterAnimations() { return Cfg().loopShorter; }
+     bool Debug() { return Cfg().debug; }
+ 
+-    void LogPrecastDecision(uint32_t spellId, uint32_t animId, uint32_t durationMs, int32_t castTimeMs, float castSpeedMod, float speedBefore, float speedAfter)
++    void LogPrecastDecision(uint32_t spellId, uint32_t kitId, uint32_t sequenceId, uint32_t durationMs, int32_t castTimeMs, float castSpeedMod, float speedAfter)
+     {
+         const Config& c = Cfg();
+         if (!c.debug) return;
+@@ -91,20 +91,13 @@
+             else if (wanted > c.maxSpeed) why = "fitted, but held at PrecastMaxSpeed";
+             else why = "fitted exactly to the cast time";
+         }
+-        wxl::LogCat("ANIM", "precast animation %u of spell %u: sequence %u ms, cast time %d ms (cast speed modifier %.3f), limits %.2f..%.2f, loop mode %d: speed %.3f -> %.3f (%s)",
+-                    animId, spellId, durationMs, castTimeMs, castSpeedMod, c.minSpeed, c.maxSpeed, c.loopShorter ? 1 : 0, speedBefore, speedAfter, why);
++        wxl::LogCat("ANIM", "precast kit %u of spell %u: effect sequence %u, length %u ms, cast time %d ms (cast speed modifier %.3f), limits %.2f..%.2f, loop mode %d: speed 1.000 -> %.3f (%s)",
++                    kitId, spellId, sequenceId, durationMs, castTimeMs, castSpeedMod, c.minSpeed, c.maxSpeed, c.loopShorter ? 1 : 0, speedAfter, why);
+     }
+ 
+-    void LogCastingAnim(uint32_t castSpellId, uint32_t channelSpellId, uint32_t animId, int32_t behaviorId, int32_t behaviorClass, bool castingFlag, float speed)
++    void LogPrecastSkipped(uint32_t spellId, uint32_t kitId, uint32_t sequenceId, const char* reason)
+     {
+         if (!Cfg().debug) return;
+-        wxl::LogCat("ANIM", "animation %u (behavior %d, class %d%s) started while casting: spell %u, channel %u, casting flag %d, speed %.3f", animId, behaviorId, behaviorClass,
+-                    behaviorClass == 31 ? ", precast: can be scaled" : ", not a precast class: never scaled", castSpellId, channelSpellId, castingFlag ? 1 : 0, speed);
+-    }
+-
+-    void LogPrecastSkipped(uint32_t spellId, uint32_t animId, const char* reason)
+-    {
+-        if (!Cfg().debug) return;
+-        wxl::LogCat("ANIM", "precast animation %u (spell %u) not scaled: %s", animId, spellId, reason);
++        wxl::LogCat("ANIM", "precast kit %u of spell %u: effect sequence %u not scaled: %s", kitId, spellId, sequenceId, reason);
+     }
+ }
+diff --git a/Engine/Source/WXL/CastAnim.h b/Engine/Source/WXL/CastAnim.h
+--- a/Engine/Source/WXL/CastAnim.h
++++ b/Engine/Source/WXL/CastAnim.h
+@@ -1,14 +1,15 @@
+-// WXL cast animation scaling: stretches or squeezes the spell PRECAST animation to the spell's casting time.
++// WXL cast animation scaling: stretches or squeezes the animations of the spell PRECAST KIT to the spell's casting time.
+ // Copyright (C) 2026 WarcraftXL (GPLv3, see Event.h)
+ //
+-// OPT-IN. The stock client plays the precast (wind-up) sequence at its authored speed, whatever the cast time.
+-// With the switch below on, CGUnit_C::PlayBaseAnimation plays it at sequenceDuration / castTime, so the
+-// wind-up finishes when the cast bar does. Everything else is stock. In WXLSetup.ini (beside the
++// OPT-IN. The stock client plays the effect models of a spell's precast kit (the visual effects attached to the caster while it
++// casts) at their authored speed, whatever the cast time. With the switch below on, CEffect plays their sequences (birth, hold,
++// stand: see CEffect::WxlPrecastSpeed) at sequenceDuration / castTime, so a wind-up effect finishes when the cast bar does.
++// The animations of the caster's own character model are NOT touched. Everything else is stock. In WXLSetup.ini (beside the
+ // client executable):
+ //
+ //     [Animation]
+-//     ; 1 = scale the spell precast animation (SpellPrecast and the modern aliases of it) to the spell's cast
+-//     ; time. Haste is already part of that time. Channeled spells and instant casts are never scaled.
++//     ; 1 = scale the animations of the spell precast kit's effect models to the spell's cast time. Haste is already part
++//     ; of that time. Channeled spells and instant casts are never scaled, and neither are the other kits of the spell.
+ //     ScalePrecastToCastTime=0
+ //
+ //     ; Limits of the playback speed (1.0 = the authored speed). A cast outside the range plays at the limit:
+@@ -24,10 +25,9 @@
+ //     ;     A precast longer than the cast time is always fitted. Only has an effect with the switch above on.
+ //     LoopShorterAnimations=0
+ //
+-//     ; 1 = log (WXL.log, category ANIM, so [Log] Enabled=1 is needed) what every precast animation did: the sequence length, the cast time
+-//     ;     with haste, the unit's cast speed modifier, the limits and the speed that was chosen; or why it was not scaled.
+-//     ;     Also logs every animation a unit starts while it casts or channels (animation id, behavior id, behavior class, speed), so
+-//     ;     you can see which animation really plays and whether it is a precast one (class 31, the only class that is scaled).
++//     ; 1 = log (WXL.log, category ANIM, so [Log] Enabled=1 is needed) what every precast kit effect sequence did: the effect model,
++//     ;     the sequence, its length, the cast time with haste, the unit's cast speed modifier, the limits and the speed that was
++//     ;     chosen; or why the effect was not scaled.
+ //     Debug=0
+ //
+ // The values are read once, on first use. Edit the ini, restart the client.
+@@ -53,14 +53,10 @@
+     /// [Animation] Debug. False unless the ini sets it.
+     bool Debug();
+ 
+-    /// Debug log lines (a no-op unless [Animation] Debug=1). Called by CGUnit_C::PlayBaseAnimation for a precast animation:
++    /// Debug log lines (a no-op unless [Animation] Debug=1). Called by CEffect::WxlPrecastSpeed for a sequence of a precast kit's effect model:
+     /// what was decided (`castSpeedMod` is 1 when the spell is not touched by haste), or why nothing was scaled.
+-    void LogPrecastDecision(uint32_t spellId, uint32_t animId, uint32_t durationMs, int32_t castTimeMs, float castSpeedMod, float speedBefore, float speedAfter);
+-    void LogPrecastSkipped(uint32_t spellId, uint32_t animId, const char* reason);
+-
+-    /// Debug log line for ANY animation started while the unit casts or channels (a no-op unless [Animation] Debug=1): `behaviorClass` is
+-    /// what the scaling looks at (31 = precast, the only class scaled).
+-    void LogCastingAnim(uint32_t castSpellId, uint32_t channelSpellId, uint32_t animId, int32_t behaviorId, int32_t behaviorClass, bool castingFlag, float speed);
++    void LogPrecastDecision(uint32_t spellId, uint32_t kitId, uint32_t sequenceId, uint32_t durationMs, int32_t castTimeMs, float castSpeedMod, float speedAfter);
++    void LogPrecastSkipped(uint32_t spellId, uint32_t kitId, uint32_t sequenceId, const char* reason);
+ 
+     /// Playback speed that makes a sequence of `durationMs` last `castTimeMs`, clamped to [minSpeed, maxSpeed].
+     /// Returns `fallback` (the speed the caller already has, normally 1.0) when there is nothing to scale: no
+diff --git a/WoW/Source/Object/ObjectClient/Unit_C.cpp b/WoW/Source/Object/ObjectClient/Unit_C.cpp
+--- a/WoW/Source/Object/ObjectClient/Unit_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Unit_C.cpp
+@@ -8,7 +8,6 @@
+ #include "Engine/Source/FrameScript/FrameScript.h"
+ #include "Engine/Source/Model2/M2Model.h"
+ #include "Engine/Source/Model2/ModernM2/FlightAnim.h"
+-#include "Engine/Source/WXL/CastAnim.h"
+ #include "Engine/Source/WXLApi/SpellVisualRender.h"
+ #include "Engine/Source/WXL/UnitState.h"
+ #include "Engine/Source/Model2/M2Scene.h"
+@@ -4511,65 +4510,6 @@
+         }
+     }
+ 
+-    // WXL: opt-in ([Animation] ScalePrecastToCastTime in WXLSetup.ini). The spell precast (wind-up)
+-    // sequence plays at the speed that makes it last the spell's casting time, so it ends with the cast bar.
+-    // GetSpellCastingTime already includes haste, and the speed is fixed here, once, when the sequence starts:
+-    // the cast time of a spell in progress does not change. Channels (they loop their own animation) and instant
+-    // or open-ended casts are left at the stock speed; PrecastSpeed returns the speed it was given for those.
+-    // ([Animation] Debug=1 logs every animation started while the unit casts or channels, and what was decided, or why nothing was scaled, for every precast-class one.)
+-    if (wxl::castanim::Debug() && (this->m_castSpellId || this->m_unit->m_unitChannelSpell || (this->m_animationState & 0x400))) {
+-        const int32_t debugBehavior = GetAnimBehaviorId(anim);
+-        wxl::castanim::LogCastingAnim(this->m_castSpellId, this->m_unit->m_unitChannelSpell, anim, debugBehavior, AnimClassBehavior(debugBehavior), (this->m_animationState & 0x400) != 0, speed);
+-    }
+-
+-    if (wxl::castanim::Debug() && AnimClassBehavior(GetAnimBehaviorId(anim)) == 31) {
+-        if (!wxl::castanim::ScalePrecastEnabled()) {
+-            wxl::castanim::LogPrecastSkipped(this->m_castSpellId, anim, "[Animation] ScalePrecastToCastTime is 0");
+-        } else if (!this->m_castSpellId) {
+-            wxl::castanim::LogPrecastSkipped(0, anim, "the unit has no casting spell");
+-        } else if (this->m_unit->m_unitChannelSpell) {
+-            wxl::castanim::LogPrecastSkipped(this->m_castSpellId, anim, "the unit is channeling");
+-        } else if (!(this->m_animationState & 0x400)) {
+-            wxl::castanim::LogPrecastSkipped(this->m_castSpellId, anim, "the casting flag is not set on the unit");
+-        }
+-    }
+-
+-    if (wxl::castanim::ScalePrecastEnabled() && this->m_castSpellId && !this->m_unit->m_unitChannelSpell
+-        && (this->m_animationState & 0x400) && AnimClassBehavior(GetAnimBehaviorId(anim)) == 31) {
+-        SpellRec castSpell;
+-
+-        if (g_spellDB.GetRecord(this->m_castSpellId, &castSpell)) {
+-            const int32_t castTime = this->GetSpellCastingTime(&castSpell);
+-            const float speedBefore = speed;
+-            float debugCastSpeedMod = 1.0f;
+-
+-            if (wxl::castanim::LoopShorterAnimations()) {
+-                // [Animation] LoopShorterAnimations=1: a precast shorter than the cast keeps its authored speed and
+-                // loops; negative haste slows it by the cast's own factor first (see CastAnim.h). The factor is the
+-                // one GetSpellCastingTime applies, so spells that haste does not touch count as 1.
+-                float castSpeedMod = 1.0f;
+-
+-                if (!(castSpell.m_attributes & 0x30) && !(castSpell.m_attributesExC & 0x20000000)) {
+-                    castSpeedMod = this->m_unit->m_unitModCastSpeed;
+-                }
+-
+-                debugCastSpeedMod = castSpeedMod;
+-
+-                speed = wxl::castanim::PrecastSpeedLooping(info.m_duration, castTime, castSpeedMod,
+-                                                           wxl::castanim::PrecastMinSpeed(), wxl::castanim::PrecastMaxSpeed(), speed);
+-            } else {
+-                speed = wxl::castanim::PrecastSpeed(info.m_duration, castTime,
+-                                                    wxl::castanim::PrecastMinSpeed(), wxl::castanim::PrecastMaxSpeed(), speed);
+-
+-                if (!(castSpell.m_attributes & 0x30) && !(castSpell.m_attributesExC & 0x20000000)) {
+-                    debugCastSpeedMod = this->m_unit->m_unitModCastSpeed;
+-                }
+-            }
+-
+-            wxl::castanim::LogPrecastDecision(this->m_castSpellId, anim, info.m_duration, castTime, debugCastSpeedMod, speedBefore, speed);
+-        }
+-    }
+-
+     int32_t blend = !(flags & 0x1);
+     int32_t blendMount = blend;
+     int32_t blendTorso = blend;
+diff --git a/WoW/Source/Object/ObjectClient/Effect_C.h b/WoW/Source/Object/ObjectClient/Effect_C.h
+--- a/WoW/Source/Object/ObjectClient/Effect_C.h
++++ b/WoW/Source/Object/ObjectClient/Effect_C.h
+@@ -35,6 +35,7 @@
+     void PostInitialize();
+     void WxlBeginBirthHold();     // WXL: birth (127) -> hold (158) or stand (0) on a loop, for the model of a looping kit
+     void WxlPlayFirstSequence();  // WXL: starts that chain: the birth if the model has one, else the hold, else the stand
++    float WxlPrecastSpeed(uint32_t sequenceId);   // WXL: playback speed of a sequence of this effect's model: scaled to the cast time when it is an effect of the caster's precast kit ([Animation] ScalePrecastToCastTime), else 1
+     void UpdateWorldObject(float elapsed, uint32_t flags);
+     void AddLootEffect(CGUnit_C* unit, void (*callback)(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param));
+     static void CleanUpStaticLists();
+diff --git a/WoW/Source/Object/ObjectClient/Effect_C.cpp b/WoW/Source/Object/ObjectClient/Effect_C.cpp
+--- a/WoW/Source/Object/ObjectClient/Effect_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Effect_C.cpp
+@@ -1,4 +1,7 @@
+ #include "Effect_C.h"
++#include "Engine/Source/WXL/CastAnim.h"
++#include "Engine/Source/WXLApi/SpellVisualRender.h"
++#include "WoW/Source/Magic/MagicClient/Spell_C.h"
+ #include <cstring>
+ #include <cmath>
+ #include "Engine/Source/Storm/H/storm.h"
+@@ -376,7 +379,85 @@
+         return;
+     }
+ 
+-    model->SetBoneSequence(0xFFFFFFFF, 0, 0xFFFFFFFF, 0, 1.0f, 1, 1);
++    model->SetBoneSequence(0xFFFFFFFF, 0, 0xFFFFFFFF, 0, effect->WxlPrecastSpeed(0), 1, 1);
++}
++
++// WXL: the playback speed of `sequenceId` on the model of this effect. 1 (stock) unless [Animation] ScalePrecastToCastTime is on and this is an
++// effect of the precast kit of a spell its caster is casting right now (the visual's own precast kit, or the SecondPrecastKit that plays in its place):
++// then the sequence is scaled to the cast time of the spell, haste included (see CastAnim.h). The channel, cast and target kits are left alone, and
++// so are channels and instant casts. The caster's own character animations are not touched. The speed is fixed when the sequence starts.
++float CEffect::WxlPrecastSpeed(uint32_t sequenceId) {
++    if (!wxl::castanim::ScalePrecastEnabled() || !this->m_model || !this->m_kitRec || !this->m_spellId) {
++        return 1.0f;
++    }
++
++    const uint32_t kitId = static_cast<uint32_t>(this->m_kitRec->m_id);
++
++    // the caster: the unit this effect is on whose cast in progress is the spell of the effect
++    CGUnit_C* caster = nullptr;
++    const WOWGUID* owners[2] = { &this->m_targetGuid, &this->m_sourceGuid };
++
++    for (const WOWGUID* guid : owners) {
++        if (!guid->m_guid) {
++            continue;
++        }
++
++        CGUnit_C* unit = static_cast<CGUnit_C*>(ClntObjMgrObjectPtr(*guid, TYPEMASK_UNIT, __FILE__, __LINE__));
++
++        if (unit && unit->m_castSpellId == static_cast<int32_t>(this->m_spellId)) {
++            caster = unit;
++            break;
++        }
++    }
++
++    if (!caster) {
++        return 1.0f;       // not the effect of a cast in progress (an impact, an area kit of someone else's spell, ...): nothing to log either
++    }
++
++    SpellRec spell;
++
++    if (!g_spellDB.GetRecord(static_cast<int32_t>(this->m_spellId), &spell)) {
++        return 1.0f;
++    }
++
++    const SpellVisualRec* visual = GetSpellVisual(&spell);
++    const uint32_t overrideKitId = wxl::api::spellvisualhost::PrecastKitOverride(caster->m_obj->m_guid.m_guid, this->m_spellId, caster->m_castCount);
++    const bool isPrecastKit = (visual && static_cast<uint32_t>(visual->m_precastKit) == kitId) || (overrideKitId && overrideKitId == kitId);
++
++    if (!isPrecastKit) {
++        return 1.0f;       // another kit of the spell (cast, channel, ...): left as it is
++    }
++
++    if (caster->m_unit->m_unitChannelSpell) {
++        wxl::castanim::LogPrecastSkipped(this->m_spellId, kitId, sequenceId, "the unit is channeling");
++        return 1.0f;
++    }
++
++    M2SequenceInfo info;
++    info.Clear();
++    this->m_model->GetSequenceInfo(sequenceId, 0, info);
++
++    const int32_t castTime = caster->GetSpellCastingTime(&spell);
++
++    // the cast time multiplier GetSpellCastingTime applies: spells that haste does not touch count as 1
++    float castSpeedMod = 1.0f;
++
++    if (!(spell.m_attributes & 0x30) && !(spell.m_attributesExC & 0x20000000)) {
++        castSpeedMod = caster->m_unit->m_unitModCastSpeed;
++    }
++
++    float speed;
++
++    if (wxl::castanim::LoopShorterAnimations()) {
++        // [Animation] LoopShorterAnimations=1: a sequence shorter than the cast keeps its authored speed and loops; negative haste slows it
++        // by the cast's own factor first (see CastAnim.h)
++        speed = wxl::castanim::PrecastSpeedLooping(info.m_duration, castTime, castSpeedMod, wxl::castanim::PrecastMinSpeed(), wxl::castanim::PrecastMaxSpeed(), 1.0f);
++    } else {
++        speed = wxl::castanim::PrecastSpeed(info.m_duration, castTime, wxl::castanim::PrecastMinSpeed(), wxl::castanim::PrecastMaxSpeed(), 1.0f);
++    }
++
++    wxl::castanim::LogPrecastDecision(this->m_spellId, kitId, sequenceId, info.m_duration, castTime, castSpeedMod, speed);
++    return speed;
+ }
+ 
+ // WXL: the first sequence of a looping kit's model that plays its birth: the birth (127) if it has one, else the hold (158), else the stand (0).
+@@ -395,7 +476,7 @@
+         first = 158;
+     }
+ 
+-    model->SetBoneSequence(0xFFFFFFFF, first, 0xFFFFFFFF, 0, 1.0f, 1, 1);
++    model->SetBoneSequence(0xFFFFFFFF, first, 0xFFFFFFFF, 0, this->WxlPrecastSpeed(first), 1, 1);
+ }
+ 
+ // WXL: gives the model of this effect the life birth -> hold or stand (loop) -> decay: the handler continues from the birth into the loop,
+diff --git a/WoW/Source/Object/ObjectClient/Object_C.cpp b/WoW/Source/Object/ObjectClient/Object_C.cpp
+--- a/WoW/Source/Object/ObjectClient/Object_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Object_C.cpp
+@@ -516,7 +516,7 @@
+         next = effect->m_model->HasSequence(158) ? 158 : 0;
+     }
+ 
+-    effect->m_model->SetBoneSequence(0xFFFFFFFF, next, 0xFFFFFFFF, 0, 1.0f, 1, 1);
++    effect->m_model->SetBoneSequence(0xFFFFFFFF, next, 0xFFFFFFFF, 0, effect->WxlPrecastSpeed(next), 1, 1);
+ }
+ 
+ // VERIFY: d408d6ed manual

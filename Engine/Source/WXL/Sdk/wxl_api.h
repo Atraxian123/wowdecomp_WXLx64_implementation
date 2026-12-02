@@ -466,6 +466,9 @@ typedef struct WxlSpellVisualPlay
                                    the way a dynamic object (Blizzard, Consecration) is: radius over the model's bounding radius
                                    (or the effect name's AreaEffectSize), times the effect name's scale. 0 = no scaling */
     uint32_t flags;             /* WXL_SPELLVISUAL_PLAY_*, 0 for none (this was reserved and always 0: an older module is unaffected) */
+    uint64_t precastCasterGuid; /* 0 = none. For a looping kit that is the PRECAST kit of a spell cast by this unit (a target's or a ground precast kit):
+                                   with [Animation] ScalePrecastToCastTime=1 the animations of its effect models are scaled to that cast's time.
+                                   Read only when structSize covers it, so an older module is unaffected */
 } WxlSpellVisualPlay;
 /* A spell that has just gone off (SMSG_SPELL_GO), with the units it hit. The core keeps the last 64. sequence counts up from 1. */
 typedef struct WxlSpellVisualGoEvent
@@ -490,6 +493,7 @@ typedef struct WxlSpellVisualProjectile
     uint32_t secondImpactKit;   /* SpellVisualKit.dbc id played on the target when the second projectile lands; 0 = that visual's own impact kit */
     uint32_t secondPrecastKit;  /* SpellVisualKit.dbc id played on the caster during the precast instead of the visual's own precast kit, when the second projectile is queued for this cast; 0 = the visual's own precast kit */
     uint32_t secondCastKit;     /* SpellVisualKit.dbc id played on the caster instead of the visual's own cast kit, when the spell goes off and the second projectile is played; 0 = the visual's own cast kit */
+    uint32_t secondMotion;      /* SpellMissileMotion.dbc id (the motion function) the second projectile flies with; 0 = the first projectile's motion function */
     uint32_t flags;             /* WXL_SPELLVISUAL_PROJ_*; 0 = both projectiles, and both impact kits, every time */
 } WxlSpellVisualProjectile;
 /* The module's per-frame tick, called once per frame from the client's spell visual update with the client's millisecond

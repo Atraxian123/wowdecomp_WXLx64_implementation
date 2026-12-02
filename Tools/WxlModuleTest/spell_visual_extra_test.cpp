@@ -210,9 +210,14 @@ namespace
         n = ParseSidecar("ID;TargetCastKit;ProjectileFlags\n1;2;abc\n", t, prob);
         Check(n == 1 && !t[1].projectiles && prob.find("ProjectileFlags 'abc'") != std::string::npos, "a bad flags cell is named and read as empty");
 
-        n = ParseSidecar("10;0;0;0;0;55;66;77;88;2\n", t, prob);
-        Check(n == 1 && t[10].secondProjectile == 55 && t[10].secondImpact == 66 && t[10].secondPrecast == 77 && t[10].secondCast == 88 && t[10].projFlags == 2 && t[10].projectiles,
-              "no header: the projectile columns follow the four kits, the two second kits come before ProjectileFlags");
+        n = ParseSidecar("10;0;0;0;0;55;66;77;88;99;2\n", t, prob);
+        Check(n == 1 && t[10].secondProjectile == 55 && t[10].secondImpact == 66 && t[10].secondPrecast == 77 && t[10].secondCast == 88 && t[10].secondMotion == 99 && t[10].projFlags == 2 && t[10].projectiles,
+              "no header: the projectile columns follow the four kits, the second kits and the second projectile motion come before ProjectileFlags");
+
+        n = ParseSidecar("ID;ProjectileFlags;SecondProjectileMotion\n1;1;7\n2;;8\n3;;\n4;;x\n", t, prob);
+        Check(n == 2 && t.count(1) && t.count(2) && !t.count(3) && !t.count(4), "SecondProjectileMotion alone opts a row in; a row with neither it nor flags is dropped");
+        Check(t[1].secondMotion == 7 && t[1].projFlags == 1 && t[2].secondMotion == 8 && t[2].projectiles && t[2].projFlags == 0, "the motion column is found by name, in any order");
+        Check(prob.find("SecondProjectileMotion 'x'") != std::string::npos, "a bad SecondProjectileMotion cell is named");
 
         n = ParseSidecar("ID;SecondCastKit;SecondPrecastKit;ProjectileFlags\n1;5;6;1\n2;7;;\n3;;8;\n4;;;\n5;x;;\n", t, prob);
         Check(n == 3 && t.count(1) && t.count(2) && t.count(3) && !t.count(4) && !t.count(5), "SecondPrecastKit and SecondCastKit alone opt a row in; a row with neither is dropped");
@@ -267,6 +272,7 @@ int main(int argc, char** argv)
     g_pending[1] = p;
     Reset(); Tick();
     Check(g_plays.size() == 1 && HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP) && g_plays[0].p.spellId == 100, "TargetPrecastKit: looping kit 11 on the target (guid 2)");
+    Check(g_plays.size() == 1 && g_plays[0].p.precastCasterGuid == 1, "TargetPrecastKit: handed over with the caster (guid 1), so its animations are scaled to that cast");
     Tick(); Tick();
     Check(g_plays.size() == 1, "played once per cast, not once per poll");
     g_casters.clear(); Reset(); Tick();
@@ -286,6 +292,7 @@ int main(int argc, char** argv)
     g_casters = { Caster(1, 200) };
     Reset(); Tick();
     Check(g_plays.size() == 1 && HasPlay(1, 22, WXL_SPELLVISUAL_KIT_AREA_LOOP, true), "TargetPrecastAreaKit: looping ground kit 22 hosted by the caster");
+    Check(g_plays.size() == 1 && g_plays[0].p.precastCasterGuid == 1, "TargetPrecastAreaKit: handed over with the caster too");
     Check(g_plays.size() == 1 && g_plays[0].p.pos[0] == 10 && g_plays[0].p.pos[1] == 20 && g_plays[0].p.pos[2] == 30 && g_plays[0].p.radius == 8.0f, "at the ground point, radius 8 from the spell");
     g_casters.clear(); Reset(); Tick();
     Check(HasClear(1, 200, 22), "ground kit taken off when the cast ends");
@@ -333,6 +340,7 @@ int main(int argc, char** argv)
     g_casters = { Caster(1, 0, 300, 5) };
     Reset(); Tick();
     Check(g_plays.size() == 1 && HasPlay(5, 33, WXL_SPELLVISUAL_KIT_LOOP), "TargetChannelKit: looping kit 33 on the channel's target");
+    Check(g_plays.size() == 1 && g_plays[0].p.precastCasterGuid == 0, "TargetChannelKit: not a precast kit, no caster handed over (never scaled)");
     g_casters = { Caster(1, 0, 300, 6) };
     Reset(); Tick();
     Check(HasClear(5, 300, 33) && HasPlay(6, 33, WXL_SPELLVISUAL_KIT_LOOP), "the channel's target changes: the kit moves with it");
@@ -511,10 +519,11 @@ int main(int argc, char** argv)
     Check(findRow(6) && findRow(6)->secondVisual == 0 && findRow(6)->flags == WXL_SPELLVISUAL_PROJ_RANDOM, "visual 6: the spell's own second visual, random");
     Check(!findRow(7) && findRow(9) && findRow(9)->secondImpactKit == 77 && findRow(9)->flags == 0, "visual 7 has no projectile cell; visual 9: impact kit only, both every time");
     Check(findRow(5) && findRow(5)->secondPrecastKit == 0 && findRow(5)->secondCastKit == 0, "no second precast or cast kit given: 0");
-    WriteCsv("ID;SecondPrecastKit;SecondCastKit;ProjectileFlags\n5;41;42;2\n8;0;43;\n");
+    WriteCsv("ID;SecondPrecastKit;SecondCastKit;SecondProjectileMotion;ProjectileFlags\n5;41;42;77;2\n8;0;43;;\n");
     Tick(1200);
     Check(g_projRows.size() == 2 && findRow(5) && findRow(5)->secondPrecastKit == 41 && findRow(5)->secondCastKit == 42 && findRow(5)->flags == WXL_SPELLVISUAL_PROJ_RANDOM,
           "visual 5: second precast kit 41, second cast kit 42, random");
+    Check(findRow(5)->secondMotion == 77 && findRow(8)->secondMotion == 0, "visual 5: motion function 77 for the second projectile; visual 8: none given, 0 (the first projectile's)");
     Check(findRow(8) && findRow(8)->secondPrecastKit == 0 && findRow(8)->secondCastKit == 43 && findRow(8)->flags == 0, "visual 8: a second cast kit alone, both projectiles");
     WriteCsv("ID;TargetCastKit;SecondProjectile;SecondImpactKit;ProjectileFlags\n5;12;200;300;1\n6;0;;;2\n7;0;;;\n9;0;;77;0\n");
     Tick(1200);

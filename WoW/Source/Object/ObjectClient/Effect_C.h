@@ -35,6 +35,7 @@ class CEffect {
     void PostInitialize();
     void WxlBeginBirthHold();     // WXL: birth (127) -> hold (158) or stand (0) on a loop, for the model of a looping kit
     void WxlPlayFirstSequence();  // WXL: starts that chain: the birth if the model has one, else the hold, else the stand
+    float WxlPrecastSpeed(uint32_t sequenceId);   // WXL: playback speed of a sequence of this effect's model: scaled to the cast time when it is an effect of the caster's precast kit ([Animation] ScalePrecastToCastTime), else 1
     void UpdateWorldObject(float elapsed, uint32_t flags);
     void AddLootEffect(CGUnit_C* unit, void (*callback)(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param));
     static void CleanUpStaticLists();
@@ -87,6 +88,7 @@ class CEffect {
     /* 010C */ uint32_t unused_010C;
     /* WXL */ uint32_t m_wxlBirth;    // 1 = the model plays its birth, then its hold or stand on a loop (WxlBeginBirthHold)
     /* WXL */ float m_wxlAreaRadius;  // yards a ground effect is to cover, set by the spell visual host (an area kit of a spell with a radius); 0 = none
+    /* WXL */ WOWGUID m_wxlScaleCaster;   // the unit whose cast this effect's kit is the (target or ground) PRECAST kit of, set by the spell visual host; 0 = none (see WxlPrecastSpeed)
 
     CEffect();
     ~CEffect();

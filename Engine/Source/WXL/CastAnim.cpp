@@ -41,7 +41,7 @@ namespace wxl::castanim
                 if (!(maxSpeed >= minSpeed)) maxSpeed = minSpeed;
 
                 if (scalePrecast)
-                    wxl::LogCat("ANIM", "precast animation scaled to cast time (speed %.2f..%.2f), shorter animations %s", minSpeed, maxSpeed, loopShorter ? "looped (slowed by negative haste first)" : "fitted too");
+                    wxl::LogCat("ANIM", "precast kit effect animations scaled to cast time (speed %.2f..%.2f), shorter animations %s", minSpeed, maxSpeed, loopShorter ? "looped (slowed by negative haste first)" : "fitted too");
                 else
                     wxl::LogCat("ANIM", "precast animation: stock behaviour ([Animation] ScalePrecastToCastTime is 0 or absent)");
             }
@@ -74,7 +74,7 @@ namespace wxl::castanim
     bool LoopShorterAnimations() { return Cfg().loopShorter; }
     bool Debug() { return Cfg().debug; }
 
-    void LogPrecastDecision(uint32_t spellId, uint32_t animId, uint32_t durationMs, int32_t castTimeMs, float castSpeedMod, float speedBefore, float speedAfter)
+    void LogPrecastDecision(uint32_t spellId, uint32_t kitId, uint32_t sequenceId, uint32_t durationMs, int32_t castTimeMs, float castSpeedMod, float speedAfter)
     {
         const Config& c = Cfg();
         if (!c.debug) return;
@@ -91,20 +91,13 @@ namespace wxl::castanim
             else if (wanted > c.maxSpeed) why = "fitted, but held at PrecastMaxSpeed";
             else why = "fitted exactly to the cast time";
         }
-        wxl::LogCat("ANIM", "precast animation %u of spell %u: sequence %u ms, cast time %d ms (cast speed modifier %.3f), limits %.2f..%.2f, loop mode %d: speed %.3f -> %.3f (%s)",
-                    animId, spellId, durationMs, castTimeMs, castSpeedMod, c.minSpeed, c.maxSpeed, c.loopShorter ? 1 : 0, speedBefore, speedAfter, why);
+        wxl::LogCat("ANIM", "precast kit %u of spell %u: effect sequence %u, length %u ms, cast time %d ms (cast speed modifier %.3f), limits %.2f..%.2f, loop mode %d: speed 1.000 -> %.3f (%s)",
+                    kitId, spellId, sequenceId, durationMs, castTimeMs, castSpeedMod, c.minSpeed, c.maxSpeed, c.loopShorter ? 1 : 0, speedAfter, why);
     }
 
-    void LogCastingAnim(uint32_t castSpellId, uint32_t channelSpellId, uint32_t animId, int32_t behaviorId, int32_t behaviorClass, bool castingFlag, float speed)
+    void LogPrecastSkipped(uint32_t spellId, uint32_t kitId, uint32_t sequenceId, const char* reason)
     {
         if (!Cfg().debug) return;
-        wxl::LogCat("ANIM", "animation %u (behavior %d, class %d%s) started while casting: spell %u, channel %u, casting flag %d, speed %.3f", animId, behaviorId, behaviorClass,
-                    behaviorClass == 31 ? ", precast: can be scaled" : ", not a precast class: never scaled", castSpellId, channelSpellId, castingFlag ? 1 : 0, speed);
-    }
-
-    void LogPrecastSkipped(uint32_t spellId, uint32_t animId, const char* reason)
-    {
-        if (!Cfg().debug) return;
-        wxl::LogCat("ANIM", "precast animation %u (spell %u) not scaled: %s", animId, spellId, reason);
+        wxl::LogCat("ANIM", "precast kit %u of spell %u: effect sequence %u not scaled: %s", kitId, spellId, sequenceId, reason);
     }
 }

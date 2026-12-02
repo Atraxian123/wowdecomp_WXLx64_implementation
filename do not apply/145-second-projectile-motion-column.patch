@@ -1,0 +1,506 @@
+diff -ruN a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -446,8 +446,6 @@
+ /* spellVisualSetProjectiles: WxlSpellVisualProjectile.flags */
+ #define WXL_SPELLVISUAL_PROJ_ALTERNATE 0x1u  /* the spell's two projectiles take turns: one the first time it goes off, the other the second ... */
+ #define WXL_SPELLVISUAL_PROJ_RANDOM    0x2u  /* each time it goes off one of the two is picked at random (wins over ALTERNATE when both are set) */
+-#define WXL_SPELLVISUAL_PROJ_SECOND_MOTION 0x4u /* the second projectile flies with the SpellMissileMotion and ground-follow settings of its own SpellVisual row;
+-                                                   without this bit both projectiles use the motion of the spell's first visual. Combines with 1 and 2 */
+ /* spellVisualClearKitEx flags */
+ #define WXL_SPELLVISUAL_CLEAR_DECAY    0x1u /* an effect whose model has a decay animation plays it before it goes (what the client does when
+                                                an aura ends); without it every effect vanishes at once */
+@@ -492,6 +490,7 @@
+     uint32_t secondImpactKit;   /* SpellVisualKit.dbc id played on the target when the second projectile lands; 0 = that visual's own impact kit */
+     uint32_t secondPrecastKit;  /* SpellVisualKit.dbc id played on the caster during the precast instead of the visual's own precast kit, when the second projectile is queued for this cast; 0 = the visual's own precast kit */
+     uint32_t secondCastKit;     /* SpellVisualKit.dbc id played on the caster instead of the visual's own cast kit, when the spell goes off and the second projectile is played; 0 = the visual's own cast kit */
++    uint32_t secondMotion;      /* SpellMissileMotion.dbc id the second projectile flies with (its motion function); 0 = the motion of the first projectile (the spell's first visual) */
+     uint32_t flags;             /* WXL_SPELLVISUAL_PROJ_*; 0 = both projectiles, and both impact kits, every time */
+ } WxlSpellVisualProjectile;
+ /* The module's per-frame tick, called once per frame from the client's spell visual update with the client's millisecond
+diff -ruN a/Engine/Source/WXLApi/SpellVisualHost.cpp b/Engine/Source/WXLApi/SpellVisualHost.cpp
+--- a/Engine/Source/WXLApi/SpellVisualHost.cpp
++++ b/Engine/Source/WXLApi/SpellVisualHost.cpp
+@@ -33,6 +33,7 @@
+ #include "Engine/Source/Os/TimeManager.h"
+ #include "Engine/Source/Tempest/C3Vector.h"
+ #include "WoW/Source/DB/DBClient/DBClient.h"
++#include "WoW/Source/DB/Rec/SpellMissileMotionRec.h"
+ #include "WoW/Source/DB/Rec/SpellRec.h"
+ #include "WoW/Source/DB/Rec/SpellVisualEffectNameRec.h"
+ #include "WoW/Source/DB/Rec/SpellVisualKitRec.h"
+@@ -372,6 +373,12 @@
+                 wxl::LogCat("SVX", "spell %u: the second projectile's cast kit %u is not in SpellVisualKit.dbc: none is played", spellId, plan.secondCastKit);
+             plan.secondCastKit = 0;
+         }
++        if (plan.secondMotion && !g_spellMissileMotionDB.GetRecord(static_cast<int32_t>(plan.secondMotion)))
++        {
++            if (wxl::LogThrottle("svx.proj.motion", 4, 500))
++                wxl::LogCat("SVX", "spell %u: the second projectile's motion %u is not in SpellMissileMotion.dbc: the first projectile's motion is used", spellId, plan.secondMotion);
++            plan.secondMotion = 0;
++        }
+         return true;
+     }
+ 
+@@ -379,8 +386,8 @@
+     {
+         if (!wxl::ini::GetInt("SpellVisualExtra", "Debug", 0)) return;
+         static const char* const kNames[] = { "normal", "the first projectile only", "the second projectile only", "both projectiles" };
+-        wxl::LogCat("SVX", "spell %u of %llx (%s): %s (second: SpellVisual %d, impact kit %u, precast kit %u, cast kit %u)", spellId, static_cast<unsigned long long>(caster), when,
+-                    kNames[plan.choice & 3], plan.secondVisualId, plan.secondImpactKit, plan.secondPrecastKit, plan.secondCastKit);
++        wxl::LogCat("SVX", "spell %u of %llx (%s): %s (second: SpellVisual %d, impact kit %u, precast kit %u, cast kit %u, motion %u)", spellId, static_cast<unsigned long long>(caster), when,
++                    kNames[plan.choice & 3], plan.secondVisualId, plan.secondImpactKit, plan.secondPrecastKit, plan.secondCastKit, plan.secondMotion);
+     }
+ 
+     bool PlanProjectilesAtCastStart(uint64_t caster, uint32_t spellId, uint8_t castCount, const int32_t* visualIds, int32_t primaryVisualId, bool reducedViolence, ProjectilePlan* out)
+diff -ruN a/Engine/Source/WXLApi/SpellVisualProjectiles.h b/Engine/Source/WXLApi/SpellVisualProjectiles.h
+--- a/Engine/Source/WXLApi/SpellVisualProjectiles.h
++++ b/Engine/Source/WXLApi/SpellVisualProjectiles.h
+@@ -60,7 +60,7 @@
+             out.secondImpactKit = row->secondImpactKit;
+             out.secondPrecastKit = row->secondPrecastKit;
+             out.secondCastKit    = row->secondCastKit;
+-            out.secondMotion     = (row->flags & WXL_SPELLVISUAL_PROJ_SECOND_MOTION) != 0;
++            out.secondMotion     = row->secondMotion;
+             if (row->flags & WXL_SPELLVISUAL_PROJ_RANDOM)
+             {
+                 out.choice = (random & 1u) ? kProjectileSecondOnly : kProjectileFirstOnly;
+diff -ruN a/Engine/Source/WXLApi/SpellVisualRender.h b/Engine/Source/WXLApi/SpellVisualRender.h
+--- a/Engine/Source/WXLApi/SpellVisualRender.h
++++ b/Engine/Source/WXLApi/SpellVisualRender.h
+@@ -26,7 +26,7 @@
+         uint32_t secondPrecastKit = 0;  // the kit played on the caster during the precast instead of the visual's own, when the second projectile is queued; 0 = the visual's own
+         uint32_t secondCastKit    = 0;  // the kit played on the caster instead of the visual's own cast kit when the spell goes off and the second projectile is played; 0 = the visual's own
+         bool     alternate        = false;   // the row takes turns: the turn is counted when the spell goes off, not when the cast starts
+-        bool     secondMotion     = false;   // ProjectileFlags bit 4: the second projectile uses its own visual's missile motion and ground-follow; false = it flies with the first visual's
++        uint32_t secondMotion     = 0;       // the SpellMissileMotion.dbc id the second projectile flies with; 0 = it flies with the first projectile's motion
+     };
+ 
+     /// Called once per frame from the client's spell visual update (SpellVisualsTick) with the client's millisecond clock.
+diff -ruN a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -194,7 +194,7 @@
+             std::vector<WxlSpellVisualProjectile> rows;
+             if (g_cfg.enabled && g_cfg.projectiles)
+                 for (const auto& kv : g_rows)
+-                    if (kv.second.projectiles) rows.push_back({ kv.first, kv.second.secondProjectile, kv.second.secondImpact, kv.second.secondPrecast, kv.second.secondCast, kv.second.projFlags });
++                    if (kv.second.projectiles) rows.push_back({ kv.first, kv.second.secondProjectile, kv.second.secondImpact, kv.second.secondPrecast, kv.second.secondCast, kv.second.secondMotion, kv.second.projFlags });
+ 
+             if (!api || !WXL_API_HAS(api, spellVisualSetProjectiles))
+             {
+diff -ruN a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.example.csv b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.example.csv
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.example.csv
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.example.csv
+@@ -17,17 +17,19 @@
+ #                       instead of the visual's own precast kit; empty = the visual's own precast kit plays as usual
+ # SecondCastKit         the SpellVisualKit.dbc id played once on the caster when the spell goes off, when the second projectile is also played,
+ #                       instead of the visual's own cast kit; empty = the visual's own cast kit plays as usual
++# SecondProjectileMotion the SpellMissileMotion.dbc id the second projectile flies with (its motion function); empty or 0 = it flies with the
++#                       first projectile's motion (the spell's first visual). The ground-follow settings stay the first visual's
+ # ProjectileFlags       0 = both projectiles and both impact kits every time, 1 = take turns (first shot the first projectile, the next shot
+-#                       the second ...), 2 = pick at random; add 4 to make the second projectile fly with its own visual's MissileMotion and ground-follow
+-#                       (without the 4 bit both projectiles use the first visual's motion): 4 = both, 5 = take turns, 6 = random.
+-#                       A spell visual gets a second projectile only when one of the five is filled in.
++#                       the second ...), 2 = pick at random.
++#                       A spell visual gets a second projectile only when one of the six before this one is filled in, or this one is (even with 0).
+ #
+ # Examples (these ids are placeholders, replace them):
+ #   100001;5001;5002;0;0        a kit on the target while the caster casts and another when the spell lands
+ #   100002;0;0;5003;0           a kit on the target of a channel
+ #   100003;0;0;0;5004           a ground kit under a spell's area while it is cast
+-#   100004;0;0;0;0;;;;;1        the spell's two projectiles take turns (its second SpellVisualID in Spell.dbc is the second one)
+-#   100005;0;0;0;0;100050;5100;;;0 both projectiles at once, the second from SpellVisual 100050 with its own impact kit 5100
+-#   100006;0;0;0;0;;;5200;5201;2 one projectile at random; when the second is the one picked, kit 5200 plays on the caster during the precast
++#   100004;0;0;0;0;;;;;;1        the spell's two projectiles take turns (its second SpellVisualID in Spell.dbc is the second one)
++#   100005;0;0;0;0;100050;5100;;;;0 both projectiles at once, the second from SpellVisual 100050 with its own impact kit 5100
++#   100006;0;0;0;0;;;5200;5201;;2 one projectile at random; when the second is the one picked, kit 5200 plays on the caster during the precast
+ #                                and kit 5201 when the spell goes off, instead of the visual's own precast and cast kits
+-ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;ProjectileFlags
++#   100007;0;0;0;0;100050;;;;77;0 both projectiles at once; the second, from SpellVisual 100050, flies with SpellMissileMotion 77
++ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;SecondProjectileMotion;ProjectileFlags
+diff -ruN a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -20,7 +20,8 @@
+ | `SecondImpactKit` | once | when the second projectile lands | optional: the `SpellVisualKit.dbc` id its impact plays |
+ | `SecondPrecastKit` | looping | while the caster is precasting, when the second projectile is also queued for that cast; removed when the cast ends | optional: on the **caster**, **instead of** the visual's own `PrecastKit`; empty = the visual's own precast kit plays |
+ | `SecondCastKit` | once | when the spell goes off, when the second projectile is also played | optional: on the **caster**, **instead of** the visual's own `CastKit`; empty = the visual's own cast kit plays |
+-| `ProjectileFlags` | | | a bit set: `0` both projectiles every time, `1` take turns, `2` pick at random, `+4` the second projectile flies with its own visual's motion (add it to the others: `4`, `5`, `6`) |
++| `SecondProjectileMotion` | | | optional: the `SpellMissileMotion.dbc` id the second projectile flies with; empty or `0` = it flies with the first projectile's motion |
++| `ProjectileFlags` | | | `0` both projectiles every time, `1` take turns, `2` pick at random |
+ 
+ Each kit column holds a `SpellVisualKit.dbc` id; **0 or empty means no kit**. A row whose kit columns are all empty is ignored.
+ The file may have a header line (names in any order and any case, `Target_Precast_Kit` works too) or none (then the order is the one
+@@ -67,12 +68,12 @@
+ ## Second projectile
+ 
+ A spell can shoot **two different projectiles**. `Spell.dbc` keeps two `SpellVisualID`s; the client uses the first as the spell's visual
+-(and the second only in place of it when its violence setting is below 2), so the second one is normally unused. With the five
++(and the second only in place of it when its violence setting is below 2), so the second one is normally unused. With the six
+ projectile columns a spell visual opts in to a second projectile:
+ 
+ * **The second projectile** is the visual named in `SecondProjectile`; if that cell is empty, the spell's own second `SpellVisualID` from
+   `Spell.dbc`. Its model, path, attachment, offsets, sound and speed come from that `SpellVisual.dbc` row, exactly as for a first
+-  projectile. Its **motion** (the `MissileMotion` script and the ground-following settings) is the first visual's unless `ProjectileFlags` has the `4` bit. **If there is no second visual in either place, the spell goes off as the client always did.**
++  projectile. Its **motion** is the first visual's unless `SecondProjectileMotion` is given (below); the ground-following settings are always the first visual's. **If there is no second visual in either place, the spell goes off as the client always did.**
+ * **Its impact kit** is `SecondImpactKit` if given, else the impact kits of that visual row (`CasterImpactKit`, `TargetImpactKit`,
+   `ImpactKit`), the way the client picks them for any projectile. The first projectile keeps the impact kits of the spell's own visual.
+   The second visual's state kit and impact area kit play when its projectile lands too.
+@@ -84,11 +85,14 @@
+   | `1` | **alternate**: the first projectile (and its impact kit) the first time, the second the next time, and so on. The turns are counted per caster and spell, and start again when the world is left |
+   | `2` | **random**: one of the two, picked at random each time |
+ 
+-  | `+4` | the second projectile uses the `MissileMotion` and the missile ground-follow columns (`MissileFollowGroundHeight`, `DropSpeed`, `Approach`, `Flags`) of **its own** `SpellVisual.dbc` row. Without the `4` bit both projectiles use the motion of the spell's first visual, as the client always did. Add it to the mode: `4` both, `5` take turns, `6` random |
+-
+-  The flags are a bit set; `1` and `2` together act as `2`, and the `4` bit works with any mode. An empty `ProjectileFlags` cell with no other projectile
+-  cell leaves the row alone: **a spell visual only gets a second projectile when at least one of the five cells is filled in** (a `0`
+-  counts), so a spell that has something in its second `SpellVisualID` for other reasons is not changed by a row that only has kits.
++  The flags are a bit set for later additions; `1` and `2` together act as `2`. An empty `ProjectileFlags` cell with no other projectile
++  cell leaves the row alone: **a spell visual only gets a second projectile when at least one of the six cells is filled in** (a `0` in
++  `ProjectileFlags` counts), so a spell that has something in its second `SpellVisualID` for other reasons is not changed by a row that only has kits.
++* **`SecondProjectileMotion`** is the `SpellMissileMotion.dbc` id of the motion function the second projectile flies with (the same table the
++  `MissileMotion` column of `SpellVisual.dbc` points to). **If the cell is empty or 0, the second projectile flies with the first projectile's
++  motion**, as the client always did for both. An id that is not in `SpellMissileMotion.dbc` is logged and read as 0. Only the motion function
++  changes: the missile ground-follow settings (`MissileFollowGroundHeight`, `DropSpeed`, `Approach`, `Flags`) stay the spell's first visual's for both
++  projectiles. The first projectile is never affected.
+ * **`SecondPrecastKit` and `SecondCastKit`** are the precast and cast kits used when the second projectile is played. They are played on the
+   **caster**, exactly where the visual's `PrecastKit` and `CastKit` play, **in their place**, and only when the second projectile is also queued
+   for that cast. **If the cell is empty (or 0), the regular `PrecastKit` / `CastKit` of the spell's visual plays as always, even when the second
+@@ -122,11 +126,12 @@
+ projectile, not the client's choice of visual.
+ 
+ ```csv
+-ID;TargetCastKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;ProjectileFlags
+-100001;0;;;;;1
+-100002;0;100050;5100;;;0
+-100003;0;;5200;;;2
+-100004;0;;;5300;5301;1
++ID;TargetCastKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;SecondProjectileMotion;ProjectileFlags
++100001;0;;;;;;1
++100002;0;100050;5100;;;;0
++100003;0;;5200;;;;2
++100004;0;;;5300;5301;;1
++100005;0;100050;;;;77;0
+ ```
+ 
+ The last row makes the spell's two projectiles take turns, and on the casts where the second one goes the caster plays kit 5300 during the
+diff -ruN a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h
+@@ -20,11 +20,12 @@
+         uint32_t channel = 0;   // TargetChannelKit:     on the channel's target while the caster channels
+         uint32_t area    = 0;   // TargetPrecastAreaKit: on the target area while the caster is precasting
+ 
+-        // The second projectile (see SpellVisualExtra.md). A spell visual is opted in when any of the five cells is filled in (a ProjectileFlags of 0 counts).
++        // The second projectile (see SpellVisualExtra.md). A spell visual is opted in when any of the six cells is filled in (a ProjectileFlags of 0 counts).
+         uint32_t secondProjectile = 0;   // SecondProjectile:   a SpellVisual.dbc id to take the second projectile from; 0 = the spell's own second SpellVisualID
+         uint32_t secondImpact     = 0;   // SecondImpactKit:    the SpellVisualKit.dbc id its impact plays; 0 = that visual's own impact kit
+         uint32_t secondPrecast    = 0;   // SecondPrecastKit:   the SpellVisualKit.dbc id played on the caster during the precast when the second projectile is queued; 0 = none
+         uint32_t secondCast       = 0;   // SecondCastKit:      the SpellVisualKit.dbc id played on the caster when the spell goes off with the second projectile; 0 = none
++        uint32_t secondMotion     = 0;   // SecondProjectileMotion: the SpellMissileMotion.dbc id the second projectile flies with; 0 = the first projectile's motion
+         uint32_t projFlags        = 0;   // ProjectileFlags:    0 both projectiles every time, 1 alternate, 2 random
+         bool     projectiles      = false;
+     };
+@@ -102,7 +103,7 @@
+     /// line per thing that was wrong ("line 7: ..."); a bad cell is read as "no kit", a bad row is skipped, the rest is kept.
+     ///
+     /// Columns (named in a header line, in any order, any case): ID, TargetPrecastKit, TargetCastKit, TargetChannelKit,
+-    /// TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, ProjectileFlags. Without a header line the order is the one above. The separator is ';', ',' or a tab. Lines
++    /// TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, SecondProjectileMotion, ProjectileFlags. Without a header line the order is the one above. The separator is ';', ',' or a tab. Lines
+     /// starting with '#' or '//' and empty lines are skipped. An empty cell or 0 means no kit.
+     inline size_t ParseSidecar(const std::string& text, RowTable& out, std::string& problems)
+     {
+@@ -111,8 +112,8 @@
+         size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+                       static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
+ 
+-        int col[10] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };    // id, precast, cast, channel, area, second projectile, second impact, second precast, second cast, flags: the cell each is in, -1 = no column
+-        static const char* const kNames[10] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit", "SecondProjectile", "SecondImpactKit", "SecondPrecastKit", "SecondCastKit", "ProjectileFlags" };
++        int col[11] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };    // id, precast, cast, channel, area, second projectile, second impact, second precast, second cast, second motion, flags: the cell each is in, -1 = no column
++        static const char* const kNames[11] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit", "SecondProjectile", "SecondImpactKit", "SecondPrecastKit", "SecondCastKit", "SecondProjectileMotion", "ProjectileFlags" };
+         char delim = 0;
+         bool first = true;
+         int lineNo = 0;
+@@ -151,15 +152,16 @@
+                         else if (k == "secondimpactkit")      col[6] = static_cast<int>(i);
+                         else if (k == "secondprecastkit")     col[7] = static_cast<int>(i);
+                         else if (k == "secondcastkit")        col[8] = static_cast<int>(i);
+-                        else if (k == "projectileflags")      col[9] = static_cast<int>(i);
++                        else if (k == "secondprojectilemotion" || k == "seconprojectilemotion") col[9] = static_cast<int>(i);   // (the second spelling is a common typo)
++                        else if (k == "projectileflags")      col[10] = static_cast<int>(i);
+                     }
+                     if (col[0] < 0)
+                     {
+                         problem(lineNo, "the header has no ID column: the file is ignored");
+                         return 0;
+                     }
+-                    if (col[1] < 0 && col[2] < 0 && col[3] < 0 && col[4] < 0 && col[5] < 0 && col[6] < 0 && col[7] < 0 && col[8] < 0 && col[9] < 0)
+-                        problem(lineNo, "the header names none of the kit or projectile columns (TargetPrecastKit, TargetCastKit, TargetChannelKit, TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, ProjectileFlags)");
++                    if (col[1] < 0 && col[2] < 0 && col[3] < 0 && col[4] < 0 && col[5] < 0 && col[6] < 0 && col[7] < 0 && col[8] < 0 && col[9] < 0 && col[10] < 0)
++                        problem(lineNo, "the header names none of the kit or projectile columns (TargetPrecastKit, TargetCastKit, TargetChannelKit, TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, SecondProjectileMotion, ProjectileFlags)");
+                     continue;
+                 }
+             }
+@@ -184,17 +186,17 @@
+                 else problem(lineNo, std::string(kNames[k + 1]) + " '" + c + "' is not a whole number: read as no kit");
+             }
+ 
+-            // the second projectile's five cells: a visual id, three kits and the flags (a flags cell that is filled in, even with 0, opts the spell visual in)
+-            uint32_t* const proj[5] = { &row.secondProjectile, &row.secondImpact, &row.secondPrecast, &row.secondCast, &row.projFlags };
+-            for (int k = 0; k < 5; ++k)
++            // the second projectile's six cells: a visual id, three kits, the motion id and the flags (a flags cell that is filled in, even with 0, opts the spell visual in)
++            uint32_t* const proj[6] = { &row.secondProjectile, &row.secondImpact, &row.secondPrecast, &row.secondCast, &row.secondMotion, &row.projFlags };
++            for (int k = 0; k < 6; ++k)
+             {
+                 const std::string c = cell(col[k + 5]);
+                 if (c.empty()) continue;
+                 uint32_t v = 0;
+-                if (csv::ParseUInt(c, v)) { *proj[k] = v; if (k == 4) row.projectiles = true; }
++                if (csv::ParseUInt(c, v)) { *proj[k] = v; if (k == 5) row.projectiles = true; }
+                 else problem(lineNo, std::string(kNames[k + 5]) + " '" + c + "' is not a whole number: read as empty");
+             }
+-            if (row.secondProjectile || row.secondImpact || row.secondPrecast || row.secondCast) row.projectiles = true;
++            if (row.secondProjectile || row.secondImpact || row.secondPrecast || row.secondCast || row.secondMotion) row.projectiles = true;
+ 
+             if (!row.precast && !row.cast && !row.channel && !row.area && !row.projectiles) continue;      // nothing to draw: not worth a row
+             if (out.count(id)) problem(lineNo, "ID " + std::to_string(id) + " is listed again: this row replaces the earlier one");
+diff -ruN a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -445,7 +445,7 @@
+ | `TargetCastKit` | one-shot kit on every unit the spell hit, when it goes off |
+ | `TargetChannelKit` | looping kit on the target of the channel while the caster channels |
+ | `TargetPrecastAreaKit` | looping ground kit on the target area during the precast (like the area kit of Blizzard or Consecration), scaled to the spell's radius |
+-| `SecondProjectile`, `SecondImpactKit`, `SecondPrecastKit`, `SecondCastKit`, `ProjectileFlags` | a second projectile, its impact kit, and two caster kits that go with it: `SecondPrecastKit` (looping, during the precast) and `SecondCastKit` (once, when the spell goes off), each played **instead of** the visual's own precast / cast kit when the second projectile is queued for that cast, and falling back on the visual's own kit when empty; flags `0` both every time, `1` alternate, `2` random |
++| `SecondProjectile`, `SecondImpactKit`, `SecondPrecastKit`, `SecondCastKit`, `SecondProjectileMotion`, `ProjectileFlags` | a second projectile, its impact kit, its motion (a `SpellMissileMotion.dbc` id; empty = the first projectile's), and two caster kits that go with it: `SecondPrecastKit` (looping, during the precast) and `SecondCastKit` (once, when the spell goes off), each played **instead of** the visual's own precast / cast kit when the second projectile is queued for that cast, and falling back on the visual's own kit when empty; flags `0` both every time, `1` alternate, `2` random |
+ 
+ Looping kits play their model's **birth** animation, then its **hold** (or **stand**) on a loop, and the **decay** when taken off.
+ 
+@@ -565,7 +565,7 @@
+ | `File` | `SpellVisualExtra.csv` | the sidecar (looked for in the WXL folder, then beside the executable) |
+ | `Own`, `Others` | 1, 1 | the active player's casts, every other visible unit's casts |
+ | `Precast`, `Cast`, `Channel`, `Area` | 1 | the four kit columns |
+-| `Projectiles` | 1 | the second projectile columns (`SecondProjectile`, `SecondImpactKit`, `SecondPrecastKit`, `SecondCastKit`, `ProjectileFlags`) |
++| `Projectiles` | 1 | the second projectile columns (`SecondProjectile`, `SecondImpactKit`, `SecondPrecastKit`, `SecondCastKit`, `SecondProjectileMotion`, `ProjectileFlags`) |
+ | `BirthAnimation` | 1 | birth, then hold or stand on a loop; 0 starts straight on the hold or stand |
+ | `DecayOnClear` | 1 | the decay animation plays when a kit is taken off; 0 removes it at once |
+ | `PollMs` | 33 | how often the casting units are looked at |
+diff -ruN a/Tools/WxlModuleTest/spell_visual_extra_test.cpp b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+--- a/Tools/WxlModuleTest/spell_visual_extra_test.cpp
++++ b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+@@ -210,9 +210,9 @@
+         n = ParseSidecar("ID;TargetCastKit;ProjectileFlags\n1;2;abc\n", t, prob);
+         Check(n == 1 && !t[1].projectiles && prob.find("ProjectileFlags 'abc'") != std::string::npos, "a bad flags cell is named and read as empty");
+ 
+-        n = ParseSidecar("10;0;0;0;0;55;66;77;88;2\n", t, prob);
+-        Check(n == 1 && t[10].secondProjectile == 55 && t[10].secondImpact == 66 && t[10].secondPrecast == 77 && t[10].secondCast == 88 && t[10].projFlags == 2 && t[10].projectiles,
+-              "no header: the projectile columns follow the four kits, the two second kits come before ProjectileFlags");
++        n = ParseSidecar("10;0;0;0;0;55;66;77;88;99;2\n", t, prob);
++        Check(n == 1 && t[10].secondProjectile == 55 && t[10].secondImpact == 66 && t[10].secondPrecast == 77 && t[10].secondCast == 88 && t[10].secondMotion == 99 && t[10].projFlags == 2 && t[10].projectiles,
++              "no header: the projectile columns follow the four kits, the two second kits and SecondProjectileMotion come before ProjectileFlags");
+ 
+         n = ParseSidecar("ID;SecondCastKit;SecondPrecastKit;ProjectileFlags\n1;5;6;1\n2;7;;\n3;;8;\n4;;;\n5;x;;\n", t, prob);
+         Check(n == 3 && t.count(1) && t.count(2) && t.count(3) && !t.count(4) && !t.count(5), "SecondPrecastKit and SecondCastKit alone opt a row in; a row with neither is dropped");
+@@ -220,6 +220,14 @@
+         Check(t[2].projectiles && t[2].secondCast == 7 && t[2].secondPrecast == 0 && t[2].projFlags == 0, "a second cast kit alone: both projectiles every time");
+         Check(t[3].projectiles && t[3].secondPrecast == 8 && t[3].secondCast == 0, "a second precast kit alone opts in");
+         Check(prob.find("SecondCastKit 'x'") != std::string::npos, "a bad SecondCastKit cell is named");
++
++        n = ParseSidecar("ID;SecondProjectileMotion;ProjectileFlags\n1;77;\n2;;\n3;0;\n4;0;0\n5;abc;\n", t, prob);
++        Check(n == 2 && t.count(1) && t.count(4) && !t.count(2) && !t.count(3) && !t.count(5), "SecondProjectileMotion alone opts a row in when it is a real id; an empty or 0 motion alone does not");
++        Check(t[1].secondMotion == 77 && t[1].projectiles && t[1].projFlags == 0, "the motion id is read; the flags stay 0 (both projectiles)");
++        Check(t[4].secondMotion == 0 && t[4].projectiles, "a ProjectileFlags of 0 still opts in, with no motion (the first projectile's)");
++        Check(prob.find("SecondProjectileMotion 'abc'") != std::string::npos, "a bad SecondProjectileMotion cell is named");
++        n = ParseSidecar("ID;SeconProjectileMotion\n6;55\n", t, prob);
++        Check(n == 1 && t[6].secondMotion == 55, "the header spelling SeconProjectileMotion is read as SecondProjectileMotion");
+     }
+ }
+ 
+@@ -511,6 +519,10 @@
+     Check(findRow(6) && findRow(6)->secondVisual == 0 && findRow(6)->flags == WXL_SPELLVISUAL_PROJ_RANDOM, "visual 6: the spell's own second visual, random");
+     Check(!findRow(7) && findRow(9) && findRow(9)->secondImpactKit == 77 && findRow(9)->flags == 0, "visual 7 has no projectile cell; visual 9: impact kit only, both every time");
+     Check(findRow(5) && findRow(5)->secondPrecastKit == 0 && findRow(5)->secondCastKit == 0, "no second precast or cast kit given: 0");
++    WriteCsv("ID;SecondProjectile;SecondProjectileMotion;ProjectileFlags\n5;200;77;1\n6;200;;0\n");
++    Tick(1200);
++    Check(findRow(5) && findRow(5)->secondMotion == 77 && findRow(5)->flags == 1, "visual 5: the motion id 77 reaches the core with the alternate flag");
++    Check(findRow(6) && findRow(6)->secondMotion == 0, "visual 6: no motion given: 0, the first projectile's");
+     WriteCsv("ID;SecondPrecastKit;SecondCastKit;ProjectileFlags\n5;41;42;2\n8;0;43;\n");
+     Tick(1200);
+     Check(g_projRows.size() == 2 && findRow(5) && findRow(5)->secondPrecastKit == 41 && findRow(5)->secondCastKit == 42 && findRow(5)->flags == WXL_SPELLVISUAL_PROJ_RANDOM,
+diff -ruN a/Tools/WxlModuleTest/spell_visual_projectile_test.cpp b/Tools/WxlModuleTest/spell_visual_projectile_test.cpp
+--- a/Tools/WxlModuleTest/spell_visual_projectile_test.cpp
++++ b/Tools/WxlModuleTest/spell_visual_projectile_test.cpp
+@@ -13,7 +13,7 @@
+     int g_failed = 0;
+     void Check(bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++g_failed; }
+ 
+-    WxlSpellVisualProjectile Row(uint32_t visual, uint32_t second, uint32_t impact, uint32_t flags, uint32_t precast = 0, uint32_t cast = 0) { WxlSpellVisualProjectile r = {}; r.visualId = visual; r.secondVisual = second; r.secondImpactKit = impact; r.secondPrecastKit = precast; r.secondCastKit = cast; r.flags = flags; return r; }
++    WxlSpellVisualProjectile Row(uint32_t visual, uint32_t second, uint32_t impact, uint32_t flags, uint32_t precast = 0, uint32_t cast = 0, uint32_t motion = 0) { WxlSpellVisualProjectile r = {}; r.visualId = visual; r.secondVisual = second; r.secondImpactKit = impact; r.secondPrecastKit = precast; r.secondCastKit = cast; r.secondMotion = motion; r.flags = flags; return r; }
+ }
+ 
+ int main()
+@@ -91,6 +91,14 @@
+     table.Plan(1, 5, spellVisuals, 100, false, 1, plan); const int c2 = plan.choice;
+     Check(c1 == kProjectileSecondOnly && c2 == kProjectileSecondOnly, "random wins when both bits are set (it does not take turns)");
+ 
++    std::printf("second projectile motion\n");
++    { WxlSpellVisualProjectile rows[] = { Row(100, 0, 0, 0, 0, 0, 77) }; table.Set(rows, 1); }
++    Check(table.Plan(1, 5, spellVisuals, 100, false, 0, plan) && plan.secondMotion == 77, "the plan carries the second projectile's motion id");
++    { WxlSpellVisualProjectile rows[] = { Row(100, 0, 0, 0) }; table.Set(rows, 1); }
++    Check(table.Plan(1, 5, spellVisuals, 100, false, 0, plan) && plan.secondMotion == 0, "no motion id: 0, the second projectile flies with the first's");
++    { WxlSpellVisualProjectile rows[] = { Row(100, 0, 0, WXL_SPELLVISUAL_PROJ_RANDOM, 0, 0, 88) }; table.Set(rows, 1); }
++    Check(table.Plan(1, 5, spellVisuals, 100, false, 0, plan) && plan.secondMotion == 88, "the motion id goes with any mode");
++
+     std::printf("table\n");
+     { WxlSpellVisualProjectile rows[] = { Row(0, 5, 5, 0), Row(100, 0, 0, 0), Row(100, 0, 9, 0) }; table.Set(rows, 3); }
+     Check(table.Size() == 1, "a row with no visual id is dropped, a repeated id keeps the later row");
+diff -ruN a/WoW/Source/Magic/MagicClient/Spell_C.cpp b/WoW/Source/Magic/MagicClient/Spell_C.cpp
+--- a/WoW/Source/Magic/MagicClient/Spell_C.cpp
++++ b/WoW/Source/Magic/MagicClient/Spell_C.cpp
+@@ -2287,7 +2287,7 @@
+                         // visual and impact kit so they fly and land as that projectile
+                         const uint32_t secondAmmoDisplayId = showFirst ? 0 : ammoDisplayId;
+                         const uint32_t secondAmmoInventoryType = showFirst ? 0 : ammoInventoryType;
+-                        CMissile::WxlBeginSecondProjectile(projectilePlan.secondVisualId, static_cast<int32_t>(projectilePlan.secondImpactKit), projectilePlan.secondMotion);
++                        CMissile::WxlBeginSecondProjectile(projectilePlan.secondVisualId, static_cast<int32_t>(projectilePlan.secondImpactKit), static_cast<int32_t>(projectilePlan.secondMotion));
+                         CreateMissilesForTargets(hits, unit, &spell, secondVisual, secondAmmoDisplayId, secondAmmoInventoryType, &this->m_data, nullptr, nullptr, delay);
+ 
+                         if (misses.m_count) {
+diff -ruN a/WoW/Source/Object/ObjectClient/Missile_C.cpp b/WoW/Source/Object/ObjectClient/Missile_C.cpp
+--- a/WoW/Source/Object/ObjectClient/Missile_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Missile_C.cpp
+@@ -1002,29 +1002,29 @@
+ // SpellVisual row they come from and the impact kit they were given, so they fly, land and impact as that projectile and not as the first.
+ static int32_t s_wxlSecondVisualId = 0;
+ static int32_t s_wxlSecondImpactKit = 0;
+-static bool s_wxlSecondOwnMotion = false;   // SpellVisualExtra.csv ProjectileFlags bit 4
++static int32_t s_wxlSecondMotion = 0;   // SpellVisualExtra.csv SecondProjectileMotion: the SpellMissileMotion id of the second projectile, 0 = the first projectile's
+ 
+-void CMissile::WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit, bool ownMotion) {
++void CMissile::WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit, int32_t motionId) {
+     s_wxlSecondVisualId = visualId;
+     s_wxlSecondImpactKit = impactKit;
+-    s_wxlSecondOwnMotion = ownMotion;
++    s_wxlSecondMotion = motionId;
+ }
+ 
+ void CMissile::WxlEndSecondProjectile() {
+     s_wxlSecondVisualId = 0;
+     s_wxlSecondImpactKit = 0;
+-    s_wxlSecondOwnMotion = false;
++    s_wxlSecondMotion = 0;
+ }
+ 
+-// WXL: the visual whose missile motion (SpellMissileMotion) and ground-follow settings a missile being created takes. The client reads them from the spell's
+-// own visual. A second projectile launched with ProjectileFlags bit 4 reads them from the visual it is launched with (its own row); every other missile,
+-// the first projectile and a second one without the bit, keeps the client's choice.
+-const SpellVisualRec* CMissile::WxlMotionVisual(const SpellRec* spell, const SpellVisualRec* launchVisual) {
+-    if (s_wxlSecondVisualId && s_wxlSecondOwnMotion && launchVisual) {
+-        return launchVisual;
++// WXL: the SpellMissileMotion id a missile being created flies with. The client takes it from the spell's own visual (`visualMotion`). A second projectile
++// with a SecondProjectileMotion in SpellVisualExtra.csv takes that id instead; every other missile, the first projectile and a second one without a
++// motion id, keeps the client's choice. The ground-follow settings stay the spell's own visual's for both.
++int32_t CMissile::WxlMotionId(int32_t visualMotion) {
++    if (s_wxlSecondVisualId && s_wxlSecondMotion) {
++        return s_wxlSecondMotion;
+     }
+ 
+-    return GetSpellVisual(spell);
++    return visualMotion;
+ }
+ 
+ // VERIFY: 28f4590a auto
+diff -ruN a/WoW/Source/Object/ObjectClient/Missile_C.h b/WoW/Source/Object/ObjectClient/Missile_C.h
+--- a/WoW/Source/Object/ObjectClient/Missile_C.h
++++ b/WoW/Source/Object/ObjectClient/Missile_C.h
+@@ -41,9 +41,9 @@
+     static CMissile* s_inFlightMissileList;
+     static CMissile* s_missileDestroyList;
+     static CMissile* NewMissile();
+-    static void WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit, bool ownMotion = false);   // WXL: the missiles created until the End are a spell's second projectile (ownMotion: they fly with their own visual's motion)
++    static void WxlBeginSecondProjectile(int32_t visualId, int32_t impactKit, int32_t motionId = 0);   // WXL: the missiles created until the End are a spell's second projectile (motionId: the SpellMissileMotion they fly with, 0 = the first projectile's)
+     static void WxlEndSecondProjectile();
+-    static const SpellVisualRec* WxlMotionVisual(const SpellRec* spell, const SpellVisualRec* launchVisual);   // WXL: the visual a missile's motion and ground-follow are read from
++    static int32_t WxlMotionId(int32_t visualMotion);   // WXL: the SpellMissileMotion id a missile being created flies with
+     static CMissile* CopyMissile(const CMissile* source);
+     static void ClearInFlightMissilesWithTarget(WOWGUID target);
+     static uint32_t* s_missileHeap;
+diff -ruN a/WoW/Source/Object/ObjectClient/Unit_C.cpp b/WoW/Source/Object/ObjectClient/Unit_C.cpp
+--- a/WoW/Source/Object/ObjectClient/Unit_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Unit_C.cpp
+@@ -19115,7 +19115,7 @@
+ 
+     missile->m_scale = scale;
+     missile->m_soundKitID = visual->m_missileSound;
+-    const SpellVisualRec* spellVisual = CMissile::WxlMotionVisual(&spell, visual);   // WXL: a second projectile with ProjectileFlags bit 4 takes its own visual's motion
++    const SpellVisualRec* spellVisual = GetSpellVisual(&spell);
+ 
+     if (spellVisual) {
+         float height = spellVisual->m_missileFollowGroundHeight * 0.001f;
+@@ -19234,10 +19234,12 @@
+     missile->m_currentTarget = 0;
+     int32_t missileCount = 1;
+ 
+-    if (spellVisual && spellVisual->m_missileMotion) {
++    const int32_t motionId = CMissile::WxlMotionId(spellVisual ? spellVisual->m_missileMotion : 0);   // WXL: a second projectile may fly with its own SpellMissileMotion
++
++    if (spellVisual && motionId) {
+         missile->m_flags |= 0x3800;
+-        missile->InstallMotionScriptFunction(spellVisual->m_missileMotion);
+-        SpellMissileMotionRec* motion = g_spellMissileMotionDB.GetRecord(spellVisual->m_missileMotion);
++        missile->InstallMotionScriptFunction(motionId);
++        SpellMissileMotionRec* motion = g_spellMissileMotionDB.GetRecord(motionId);
+ 
+         if (motion && motion->m_missileCount >= 1) {
+             missileCount = motion->m_missileCount;
+@@ -19368,7 +19370,7 @@
+ 
+     missile->m_scale = scale;
+     missile->m_soundKitID = visual->m_missileSound;
+-    const SpellVisualRec* spellVisual = CMissile::WxlMotionVisual(&spell, visual);   // WXL: a second projectile with ProjectileFlags bit 4 takes its own visual's motion
++    const SpellVisualRec* spellVisual = GetSpellVisual(&spell);
+ 
+     if (spellVisual) {
+         float height = spellVisual->m_missileFollowGroundHeight * 0.001f;
+@@ -19423,10 +19425,12 @@
+     missile->m_currentTarget = 0;
+     int32_t missileCount = 1;
+ 
+-    if (spellVisual && spellVisual->m_missileMotion) {
++    const int32_t motionId = CMissile::WxlMotionId(spellVisual ? spellVisual->m_missileMotion : 0);   // WXL: a second projectile may fly with its own SpellMissileMotion
++
++    if (spellVisual && motionId) {
+         missile->m_flags |= 0x3800;
+-        missile->InstallMotionScriptFunction(spellVisual->m_missileMotion);
+-        SpellMissileMotionRec* motion = g_spellMissileMotionDB.GetRecord(spellVisual->m_missileMotion);
++        missile->InstallMotionScriptFunction(motionId);
++        SpellMissileMotionRec* motion = g_spellMissileMotionDB.GetRecord(motionId);
+ 
+         if (motion && motion->m_missileCount >= 1) {
+             missileCount = motion->m_missileCount;
+@@ -19557,7 +19561,7 @@
+ 
+     missile->m_scale = scale;
+     missile->m_soundKitID = visual->m_missileSound;
+-    const SpellVisualRec* spellVisual = CMissile::WxlMotionVisual(&spell, visual);   // WXL: a second projectile with ProjectileFlags bit 4 takes its own visual's motion
++    const SpellVisualRec* spellVisual = GetSpellVisual(&spell);
+ 
+     if (spellVisual) {
+         float height = spellVisual->m_missileFollowGroundHeight * 0.001f;
+@@ -19601,10 +19605,12 @@
+     missile->m_currentTarget = 0;
+     int32_t missileCount = 1;
+ 
+-    if (spellVisual && spellVisual->m_missileMotion) {
++    const int32_t motionId = CMissile::WxlMotionId(spellVisual ? spellVisual->m_missileMotion : 0);   // WXL: a second projectile may fly with its own SpellMissileMotion
++
++    if (spellVisual && motionId) {
+         missile->m_flags |= 0x3800;
+-        missile->InstallMotionScriptFunction(spellVisual->m_missileMotion);
+-        SpellMissileMotionRec* motion = g_spellMissileMotionDB.GetRecord(spellVisual->m_missileMotion);
++        missile->InstallMotionScriptFunction(motionId);
++        SpellMissileMotionRec* motion = g_spellMissileMotionDB.GetRecord(motionId);
+ 
+         if (motion && motion->m_missileCount >= 1) {
+             missileCount = motion->m_missileCount;

@@ -516,7 +516,7 @@ void CGObject_C::BirthHoldHandler(CM2Model* model, uint32_t boneId, uint32_t seq
         next = effect->m_model->HasSequence(158) ? 158 : 0;
     }
 
-    effect->m_model->SetBoneSequence(0xFFFFFFFF, next, 0xFFFFFFFF, 0, 1.0f, 1, 1);
+    effect->m_model->SetBoneSequence(0xFFFFFFFF, next, 0xFFFFFFFF, 0, effect->WxlPrecastSpeed(next), 1, 1);
 }
 
 // VERIFY: d408d6ed manual
