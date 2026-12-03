@@ -20,12 +20,22 @@ KeepModel=1          ; the default of an effect that leaves the KeepModel column
 DepthPrepass=1       ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (only for the effects that replace the model)
 AlphaRef=0.35        ; texture alpha below this is cut out (fur, wings and hair cards)
 Brightness=1.0       ; how bright the grayscale texture is before the tint
+FlatCurvature=0.3    ; the sheen fades out on surfaces that curve less than this (1 / yards): flags, banners, flat cloth. 0 = every surface gets the sheen
+FlatDebug=0          ; 1 = paint the sheen's fade instead of the effect: green = sheen, red = flat, no sheen (to tune FlatCurvature)
 FresnelPower=3.0     ; the defaults of an effect of VisualEffectsExtra.csv that leaves its own empty
 FresnelIntensity=1.5
 Debug=0              ; 1 = log the vertex format, the projection and bone constants of the first ghost batch, and the model height found
 ```
 
 The ini is read again when it is saved. Everything is logged under `GHOST` (WXL.log is itself opt-in: `[Log] Enabled=1`).
+
+## The sheen and flat surfaces
+
+The sheen (the Fresnel) is stronger where a surface turns away from the viewer. A surface seen from its back counts as turned away exactly as from the front (a
+two-sided flag used to turn all white from behind). A surface that is flat, with nothing curving in it, would still turn uniformly bright at a slant, so the sheen
+is also scaled by how much the surface curves: the change of its normal per yard, measured across the screen (the pixel shader's derivatives, `ps_2_a`). Below
+`FlatCurvature` the sheen fades out, smoothly. A forearm curves at about 10, a body at 2 to 4, a cloak a little, a flag close to 0. Set `FlatDebug=1` to see the
+fade, and move `FlatCurvature` until the flags are red and what should shine is green. Without `ps_2_a` the sheen is the plain one (it is logged).
 
 ## What it needs, and when it steps aside
 

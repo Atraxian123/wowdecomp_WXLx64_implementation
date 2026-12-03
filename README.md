@@ -284,7 +284,7 @@ optional second projectile (with its own impact, precast and cast kits), from `W
 
 Draws the units that have a ghost effect (`WXL\VisualEffectsExtra.csv`, put on units by the eight `...Effect` columns of `SpellVisualExtra.csv`) as translucent shells in one color
 with an unlit sheen on their edges, more transparent toward the bottom. Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the `KeepModel` column of `VisualEffectsExtra.csv` empty; 0 = the effect replaces the model, 1 = the model stays under it, 3 = it stays and takes the effect's alpha too), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0),
-`FresnelPower` (3.0) and `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and
+`FlatCurvature` (0.3: the sheen fades out on flat surfaces such as flags; 0 = off) and `FlatDebug` (0), `FresnelPower` (3.0) and `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and
 it leaves the models to the client when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
 
 ### Modern water (`wxl_water`)

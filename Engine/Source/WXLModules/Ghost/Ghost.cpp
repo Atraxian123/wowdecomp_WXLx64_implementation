@@ -120,12 +120,17 @@ namespace wxl::ghost
         // The pixel shader: the batch's texture as grayscale, tinted; the sheen on top, unlit; the alpha with the ramp toward the bottom.
         //   c10 = tint (rgb) and opacity (a)   c11 = Fresnel power, Fresnel intensity, ramp fraction (0 = none), alpha reference
         //   c12 = brightness of the grayscale, z of the bottom of the model, 1 / height of the model (both 0 when unknown)
+        //   c13 = FlatCurvature (the sheen fades out below it: 0 = no such fade), debug flag (shows the fade as green = sheen, red = flat)
+        // With GHOST_FLAT defined (ps_2_a, which has the derivatives) the sheen is scaled by how much the surface curves: the change of the normal per unit of
+        // distance across the screen. A flat surface (a flag, a banner, a cloak seen flat) has none, so it gets no sheen, where a plain Fresnel would turn it
+        // uniformly white as soon as it faces away from the viewer.
         const char* const kPixelHLSL =
             "sampler2D s0 : register(s0);\n"
             "float4 cTint : register(c10);\n"
             "float4 cP    : register(c11);\n"
             "float4 cQ    : register(c12);\n"
-            "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2) : COLOR0\n"
+            "float4 cF    : register(c13);\n"
+            "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2, float3 n : TEXCOORD3, float3 p : TEXCOORD4) : COLOR0\n"
             "{\n"
             "    float4 t = tex2D(s0, uv);\n"
             "    clip(t.a - cP.w);\n"
@@ -133,8 +138,17 @@ namespace wxl::ghost
             "    float3 col = cTint.rgb * (0.3 + lum * cQ.x);\n"
             "    float ramp = (cP.z > 0.0) ? saturate(((h - cQ.y) * cQ.z) / cP.z) : 1.0;\n"
             "    float r = pow(saturate(rim), max(cP.x, 0.1)) * cP.y;\n"
+            "#ifdef GHOST_FLAT\n"
+            "    float3 dn1 = ddx(n); float3 dn2 = ddy(n); float3 dp1 = ddx(p); float3 dp2 = ddy(p);\n"
+            "    float curv = sqrt(dot(dn1, dn1) + dot(dn2, dn2)) / max(sqrt(dot(dp1, dp1) + dot(dp2, dp2)), 0.00001);\n"
+            "    float sh = (cF.x > 0.0) ? smoothstep(0.0, max(cF.x, 0.00001), curv) : 1.0;\n"
+            "    r *= sh;\n"
+            "#endif\n"
             "    col += lerp(cTint.rgb, float3(1.0, 1.0, 1.0), 0.5) * r;\n"
             "    float a = saturate((cTint.a + r) * ramp);\n"
+            "#ifdef GHOST_FLAT\n"
+            "    if (cF.y > 0.0) return float4(1.0 - sh, sh, 0.0, 1.0);\n"
+            "#endif\n"
             "    return float4(col, a);\n"
             "}\n";
 
@@ -209,7 +223,7 @@ namespace wxl::ghost
             if (s.normal) h += "    float4 n : NORMAL;\n";
             if (s.uv) h += "    float4 uv : TEXCOORD0;\n";
             h += "};\n";
-            h += "struct VOut {\n    float4 pos : POSITION;\n    float2 uv : TEXCOORD0;\n    float rim : TEXCOORD1;\n    float h : TEXCOORD2;\n};\n";
+            h += "struct VOut {\n    float4 pos : POSITION;\n    float2 uv : TEXCOORD0;\n    float rim : TEXCOORD1;\n    float h : TEXCOORD2;\n    float3 n : TEXCOORD3;\n    float3 p : TEXCOORD4;\n};\n";
             h += "VOut main(VIn i)\n{\n    VOut o;\n    float4 p = float4(i.pos.xyz, 1.0);\n    float3 vp = float3(0.0, 0.0, 0.0);\n    float3 vn = float3(0.0, 0.0, 0.0);\n";
             if (skinned)
             {
@@ -237,8 +251,11 @@ namespace wxl::ghost
             h += "    o.pos = float4(dot(v, gProj0), dot(v, gProj1), dot(v, gProj2), dot(v, gProj3));\n";
             h += s.uv ? "    o.uv = i.uv.xy;\n" : "    o.uv = float2(0.0, 0.0);\n";
             // the sheen: how far the surface turns away from the viewer (view space: the viewer is at the origin)
-            if (s.normal) h += "    o.rim = 1.0 - saturate(dot(normalize(vn), normalize(-vp)));\n";
+            // (the absolute value: a surface seen from its back, a two-sided flag, is as turned away as it is from the front, not 0 and so all rim)
+            if (s.normal) h += "    o.rim = 1.0 - abs(dot(normalize(vn), normalize(-vp)));\n";
             else          h += "    o.rim = 0.0;\n";
+            h += s.normal ? "    o.n = normalize(vn);\n" : "    o.n = float3(0.0, 0.0, 1.0);\n";
+            h += "    o.p = vp;\n";
             h += "    o.h = i.pos.z;\n    return o;\n}\n";
             return h;
         }
@@ -255,6 +272,8 @@ namespace wxl::ghost
             bool  debug = false;        // [Ghost] Debug
             float alphaRef = 0.35f;     // [Ghost] AlphaRef: texture alpha below this is cut out (fur, wings, hair cards)
             float brightness = 1.0f;    // [Ghost] Brightness: how bright the grayscale is before the tint
+            float flatCurvature = 0.3f; // [Ghost] FlatCurvature: below this curvature (1 / yards) a surface gets no sheen; 0 = every surface gets it
+            bool  flatDebug = false;    // [Ghost] FlatDebug: show the sheen's fade as a color
         };
 
         Ghost()
@@ -276,6 +295,9 @@ namespace wxl::ghost
             o_.debug      = IniInt("Debug", 0) != 0;
             o_.alphaRef   = IniFloat("AlphaRef", 0.35f);
             o_.brightness = IniFloat("Brightness", 1.0f);
+            o_.flatCurvature = IniFloat("FlatCurvature", 0.3f);
+            if (o_.flatCurvature < 0.0f) o_.flatCurvature = 0.0f;
+            o_.flatDebug  = IniInt("FlatDebug", 0) != 0;
         }
 
         void OnEndScene(const ev::EndSceneArgs&)
@@ -338,7 +360,14 @@ namespace wxl::ghost
         {
             if (ps_) return true;
             if (psFailed_) return false;
-            ID3DBlob* code = Compile(kPixelHLSL, "ps_2_0", "ghost.ps");
+            // ps_2_a first, with the derivatives that tell a flat surface from a curved one; without it the sheen is the plain one
+            ID3DBlob* code = Compile((std::string("#define GHOST_FLAT 1\n") + kPixelHLSL).c_str(), "ps_2_a", "ghost.ps");
+            flatOk_ = code != nullptr;
+            if (!code)
+            {
+                wxl::LogCat(kLog, "ps_2_a is not available: the sheen is drawn on flat surfaces too (FlatCurvature does nothing)");
+                code = Compile(kPixelHLSL, "ps_2_0", "ghost.ps");
+            }
             if (code)
             {
                 dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &ps_);
@@ -538,6 +567,8 @@ namespace wxl::ghost
                     { o_.brightness, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f },
                 };
                 dev->SetPixelShaderConstantF(kPsTintReg, &psParams[0][0], 3);
+                const float flatParams[4] = { flatOk_ ? o_.flatCurvature : 0.0f, flatOk_ && o_.flatDebug ? 1.0f : 0.0f, 0.0f, 0.0f };
+                dev->SetPixelShaderConstantF(13, flatParams, 1);
 
                 if (st.keepModel)
                 {
@@ -593,6 +624,7 @@ namespace wxl::ghost
         IDirect3DPixelShader9* ps_ = nullptr;
         IDirect3DPixelShader9* psUnder_ = nullptr;   // KeepModel 3: the model underneath
         bool psUnderFailed_ = false;
+        bool flatOk_ = false;           // the pixel shader is the ps_2_a one that can tell flat surfaces
         bool psFailed_ = false;
         std::unordered_map<std::string, VsEntry> vs_;
         void*    pendingModel_ = nullptr;
