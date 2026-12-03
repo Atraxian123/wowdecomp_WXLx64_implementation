@@ -499,6 +499,7 @@ typedef struct WxlGhostEffect
     uint32_t durationMs;        /* for the cast moment of the module: how long it lasts (the core does not use it) */
     uint32_t keepModel;         /* WXL_GHOST_KEEP_*: 1 = the unit's normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is
                                    see-through); 3 = blended over the model, which takes the same alpha and ramp, fading in and out with the effect */
+    uint32_t fresnelColorArgb;  /* the sheen's color, 0xAARRGGBB; 0 = the default: the tint, half way to white */
 } WxlGhostEffect;
 /* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
  * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model
@@ -515,6 +516,7 @@ typedef struct WxlGhostState
     uint32_t    keepModel;      /* the effect's keepModel (WXL_GHOST_KEEP_*) */
     float       fade;           /* the layer's weight on the unit, 0..1 (how far it has faded in or out, and its share while one effect hands over to another): alpha is the
                                    effect's own alpha times this. Appended: read it only from a core that has it (it is in every core that has WXL_GHOST_KEEP_FADE) */
+    uint32_t    fresnelColorArgb;   /* the effect's fresnelColorArgb: 0 = the default, the tint half way to white */
 } WxlGhostState;
 /* A visible unit that carries an aura of one of the asked spells. */
 typedef struct WxlGhostAuraHolder

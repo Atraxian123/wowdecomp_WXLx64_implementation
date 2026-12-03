@@ -1,7 +1,7 @@
 # Ghost effects (`wxl_ghost.dll`)
 
 Draws the units that have a **ghost effect** as translucent shells blended over their normal look: the texture as a grayscale tinted in one color, an unlit
-sheen on the polygons at the edges of the model, and an opacity that rises from the bottom of the model upward. Where the effect is faded (below the ramp,
+sheen on the polygons at the edges of the model (in its own color when the effect has one), and an opacity that rises from the bottom of the model upward. Where the effect is faded (below the ramp,
 while it fades in or out, while it hands over to another effect) the unit's normal model shows, so the effect grows out of the model and goes back into it.
 When a unit passes from one effect to another (or to the same one again) both are drawn for the length of the new one's fade in, one growing as the other
 shrinks, so the unit never goes bare in between. The effects are defined in `WXL\VisualEffectsExtra.csv` and put on

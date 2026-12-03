@@ -20,6 +20,9 @@ int main()
     Check(t[1].transparency == 40 && t[1].rampUp == 60 && t[1].color == 5 && t[1].colorLevel == 1 && t[1].type == 1 && t[1].colorSlot == 0, "the cells are read");
     Check(t[2].transparency == 100 && t[2].rampUp == 0 && t[2].color == 0 && t[2].type == 0 && t[2].fresnelPower < 0 && t[2].fadeMs == 0, "an empty row is the plain defaults");
 
+    n = ParseEffects("ID;FresnelColor;FresnelColorLevel;FresnelColorSlot\n1;7;2;1\n2;;;\n3;x;9;9\n", t, prob);
+    Check(n == 3 && t[1].fresnelColor == 7 && t[1].fresnelColorLevel == 2 && t[1].fresnelColorSlot == 1 && t[2].fresnelColor == 0 && t[3].fresnelColor == 0 && t[3].fresnelColorLevel == 0 && t[3].fresnelColorSlot == 0 && !prob.empty(), "FresnelColor, level and slot: read, empty = 0 = the default sheen color, bad = 0");
+
     n = ParseEffects("ID;KeepModel\n1;0\n2;1\n3;\n4;5\n5;x\n6;3\n7;2\n", t, prob);
     Check(n == 7 && t[1].keepModel == 0 && t[2].keepModel == 1 && t[3].keepModel < 0 && t[4].keepModel < 0 && t[5].keepModel < 0 && t[6].keepModel == 3 && t[7].keepModel < 0 && !prob.empty(), "KeepModel: 0 replaces, 1 keeps, 3 keeps and fades the model, empty or bad (also 2) = the ini default");
 

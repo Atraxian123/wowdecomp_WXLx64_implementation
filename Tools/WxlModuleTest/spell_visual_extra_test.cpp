@@ -579,11 +579,13 @@ int main(int argc, char** argv)
 
         mkdir("WXL", 0755);
         { std::ofstream f("WXL/VisualEffectsExtra.csv", std::ios::binary | std::ios::trunc);
-          f << "ID;StateTransparency;AlphaRampUp;Color;ColorLevel;EffectType;FadeMs;DurationMs;KeepModel\n1;40;60;5;1;1;300;;0\n2;70;;;;0;;1500;1\n3;50;;99;;;;;\n4;50;;;;;;;3\n"; }
+          f << "ID;StateTransparency;AlphaRampUp;Color;ColorLevel;EffectType;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel\n1;40;60;5;1;1;300;;0;5;2\n2;70;;;;0;;1500;1\n3;50;;99;;;;;;99\n4;50;;;;;;;3\n"; }
         WriteCsv("ID;CasterPrecastEffect;TargetPrecastEffect;CasterCastEffect;TargetCastEffect;CasterChannelEffect;TargetChannelEffect;CasterStateEffect;TargetStateEffect\n5;1;2;2;1;1;2;1;2\n");
         Tick(1200);
 
         Check(g_ghostLib.size() == 4 && lib(1) && lib(2) && lib(3), "the effect library is handed to the core");
+        Check(lib(1) && lib(1)->fresnelColorArgb == 0xFF112235u && lib(2) && lib(2)->fresnelColorArgb == 0, "the sheen color: ParticleColor 5 level 2, made opaque; empty = 0 = the default");
+        Check(lib(3) && lib(3)->fresnelColorArgb == 0 && LogHas("sheen color 99 is not in ParticleColor.dbc"), "a sheen color the DBC does not have: the default, and it is said");
         Check(lib(4) && lib(4)->keepModel == WXL_GHOST_KEEP_FADE, "KeepModel 3 reaches the core as WXL_GHOST_KEEP_FADE");
         Check(lib(1) && lib(1)->alpha > 0.399f && lib(1)->alpha < 0.401f && lib(1)->ramp > 0.599f && lib(1)->ramp < 0.601f && lib(1)->type == WXL_GHOST_TYPE_FRESNEL && lib(1)->fadeMs == 300,
               "effect 1: 40% opaque, the ramp over 60% of the height, Fresnel, 300 ms fade");

@@ -343,6 +343,12 @@ namespace wxl::spellvisualextra
                         argb = 0xFFFFFFFFu;
                     }
                     e.colorArgb = argb | 0xFF000000u;
+                    if (r.fresnelColor)
+                    {
+                        const uint32_t f = Api()->ghostParticleColor(r.fresnelColor, r.fresnelColorSlot, r.fresnelColorLevel);
+                        if (f) e.fresnelColorArgb = f | 0xFF000000u;
+                        else wxl::LogCat(kLog, "%s: effect %u: sheen color %u is not in ParticleColor.dbc: the default sheen color", g_cfg.effectsFile.c_str(), kv.first, r.fresnelColor);
+                    }
                     e.type = r.type ? WXL_GHOST_TYPE_FRESNEL : WXL_GHOST_TYPE_PLAIN;
                     e.fresnelPower = r.fresnelPower >= 0.0f ? r.fresnelPower : defPower;
                     e.fresnelIntensity = r.fresnelIntensity >= 0.0f ? r.fresnelIntensity : defIntensity;

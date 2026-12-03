@@ -26,6 +26,9 @@ namespace wxl::spellvisualextra
         uint32_t fadeMs       = 0;       // FadeMs: fade in and out
         uint32_t durationMs   = 0;       // DurationMs: for a cast effect, how long it lasts; 0 = the module's default
         int32_t  keepModel    = -1;      // KeepModel: 0 = the effect replaces the model, 1 = the model stays and the effect is blended over it, 3 = as 1 and the model underneath follows the effect's alpha; < 0 = the [Ghost] ini default
+        uint32_t fresnelColor      = 0;  // FresnelColor: a ParticleColor.dbc id, the color of the sheen; 0 = the default (the tint, half way to white)
+        uint32_t fresnelColorLevel = 0;  // FresnelColorLevel: 0 start, 1 middle, 2 end color of the row
+        uint32_t fresnelColorSlot  = 0;  // FresnelColorSlot: 0..2, which of the row's three color slots
     };
 
     using EffectTable = std::unordered_map<uint32_t, EffectRow>;
@@ -53,9 +56,10 @@ namespace wxl::spellvisualextra
         size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
                       static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
 
-        static const char* const kNames[12] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "EffectType",
-                                                "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel" };
-        int col[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };      // the cell each is in, -1 = no column
+        static const char* const kNames[15] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "EffectType",
+                                                "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel",
+                                                "FresnelColor", "FresnelColorLevel", "FresnelColorSlot" };
+        int col[15] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };      // the cell each is in, -1 = no column
         char delim = 0;
         bool first = true;
         int lineNo = 0;
@@ -86,7 +90,7 @@ namespace wxl::spellvisualextra
                     {
                         const std::string k = csv::Key(cells[i]);
                         if (k == "effectid") { col[0] = static_cast<int>(i); continue; }
-                        for (int f = 0; f < 12; ++f)
+                        for (int f = 0; f < 15; ++f)
                             if (k == csv::Key(kNames[f])) col[f] = static_cast<int>(i);
                     }
                     if (col[0] < 0)
@@ -147,12 +151,24 @@ namespace wxl::spellvisualextra
                 }
             }
 
+            uint32_t* const fcol[3] = { &row.fresnelColor, &row.fresnelColorLevel, &row.fresnelColorSlot };
+            for (int k = 0; k < 3; ++k)
+            {
+                const std::string c = cell(col[k + 12]);
+                if (c.empty()) continue;
+                uint32_t v = 0;
+                if (csv::ParseUInt(c, v)) *fcol[k] = v;
+                else problem(lineNo, std::string(kNames[k + 12]) + " '" + c + "' is not a whole number: read as empty");
+            }
+
             // keep the values to what the renderer takes
             if (row.transparency == 0) row.transparency = 100;
             if (row.transparency > 100) { problem(lineNo, "StateTransparency above 100: read as 100"); row.transparency = 100; }
             if (row.rampUp > 100) { problem(lineNo, "AlphaRampUp above 100: read as 100"); row.rampUp = 100; }
             if (row.colorLevel > 2) { problem(lineNo, "ColorLevel is 0, 1 or 2: read as 0"); row.colorLevel = 0; }
             if (row.colorSlot > 2) { problem(lineNo, "ColorSlot is 0, 1 or 2: read as 0"); row.colorSlot = 0; }
+            if (row.fresnelColorLevel > 2) { problem(lineNo, "FresnelColorLevel is 0, 1 or 2: read as 0"); row.fresnelColorLevel = 0; }
+            if (row.fresnelColorSlot > 2) { problem(lineNo, "FresnelColorSlot is 0, 1 or 2: read as 0"); row.fresnelColorSlot = 0; }
             if (row.type > 1) { problem(lineNo, "EffectType " + std::to_string(row.type) + " is not known (0 or 1): read as 0"); row.type = 0; }
 
             if (out.count(id)) problem(lineNo, "ID " + std::to_string(id) + " is listed again: this row replaces the earlier one");

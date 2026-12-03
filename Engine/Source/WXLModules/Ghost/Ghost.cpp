@@ -121,6 +121,7 @@ namespace wxl::ghost
         //   c10 = tint (rgb) and opacity (a)   c11 = Fresnel power, Fresnel intensity, ramp fraction (0 = none), alpha reference
         //   c12 = brightness of the grayscale, z of the bottom of the model, 1 / height of the model (both 0 when unknown)
         //   c13 = FlatCurvature (the sheen fades out below it: 0 = no such fade), debug flag (shows the fade as green = sheen, red = flat)
+        //   c14 = the sheen's color (rgb), and 1 when the effect has one (0: the default, the tint half way to white)
         // With GHOST_FLAT defined (ps_2_a, which has the derivatives) the sheen is scaled by how much the surface curves: the change of the normal per unit of
         // distance across the screen. A flat surface (a flag, a banner, a cloak seen flat) has none, so it gets no sheen, where a plain Fresnel would turn it
         // uniformly white as soon as it faces away from the viewer.
@@ -130,6 +131,7 @@ namespace wxl::ghost
             "float4 cP    : register(c11);\n"
             "float4 cQ    : register(c12);\n"
             "float4 cF    : register(c13);\n"
+            "float4 cR    : register(c14);\n"
             "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2, float3 n : TEXCOORD3, float3 p : TEXCOORD4) : COLOR0\n"
             "{\n"
             "    float4 t = tex2D(s0, uv);\n"
@@ -144,7 +146,8 @@ namespace wxl::ghost
             "    float sh = (cF.x > 0.0) ? smoothstep(0.0, max(cF.x, 0.00001), curv) : 1.0;\n"
             "    r *= sh;\n"
             "#endif\n"
-            "    col += lerp(cTint.rgb, float3(1.0, 1.0, 1.0), 0.5) * r;\n"
+            "    float3 rc = lerp(lerp(cTint.rgb, float3(1.0, 1.0, 1.0), 0.5), cR.rgb, cR.w);\n"
+            "    col += rc * r;\n"
             "    float a = saturate((cTint.a + r) * ramp);\n"
             "#ifdef GHOST_FLAT\n"
             "    if (cF.y > 0.0) return float4(1.0 - sh, sh, 0.0, 1.0);\n"
@@ -569,6 +572,8 @@ namespace wxl::ghost
                 dev->SetPixelShaderConstantF(kPsTintReg, &psParams[0][0], 3);
                 const float flatParams[4] = { flatOk_ ? o_.flatCurvature : 0.0f, flatOk_ && o_.flatDebug ? 1.0f : 0.0f, 0.0f, 0.0f };
                 dev->SetPixelShaderConstantF(13, flatParams, 1);
+                const float sheenColor[4] = { ArgbChannel(st.fresnelColorArgb, 16), ArgbChannel(st.fresnelColorArgb, 8), ArgbChannel(st.fresnelColorArgb, 0), st.fresnelColorArgb ? 1.0f : 0.0f };
+                dev->SetPixelShaderConstantF(14, sheenColor, 1);
 
                 if (st.keepModel)
                 {

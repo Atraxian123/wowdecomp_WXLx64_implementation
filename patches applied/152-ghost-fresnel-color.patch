@@ -1,0 +1,236 @@
+diff --git a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+index 59b81c1..93f0823 100644
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -499,6 +499,7 @@ typedef struct WxlGhostEffect
+     uint32_t durationMs;        /* for the cast moment of the module: how long it lasts (the core does not use it) */
+     uint32_t keepModel;         /* WXL_GHOST_KEEP_*: 1 = the unit's normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is
+                                    see-through); 3 = blended over the model, which takes the same alpha and ramp, fading in and out with the effect */
++    uint32_t fresnelColorArgb;  /* the sheen's color, 0xAARRGGBB; 0 = the default: the tint, half way to white */
+ } WxlGhostEffect;
+ /* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
+  * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model
+@@ -515,6 +516,7 @@ typedef struct WxlGhostState
+     uint32_t    keepModel;      /* the effect's keepModel (WXL_GHOST_KEEP_*) */
+     float       fade;           /* the layer's weight on the unit, 0..1 (how far it has faded in or out, and its share while one effect hands over to another): alpha is the
+                                    effect's own alpha times this. Appended: read it only from a core that has it (it is in every core that has WXL_GHOST_KEEP_FADE) */
++    uint32_t    fresnelColorArgb;   /* the effect's fresnelColorArgb: 0 = the default, the tint half way to white */
+ } WxlGhostState;
+ /* A visible unit that carries an aura of one of the asked spells. */
+ typedef struct WxlGhostAuraHolder
+diff --git a/Engine/Source/WXLApi/GhostHost.cpp b/Engine/Source/WXLApi/GhostHost.cpp
+index 5702d37..ecf9d65 100644
+--- a/Engine/Source/WXLApi/GhostHost.cpp
++++ b/Engine/Source/WXLApi/GhostHost.cpp
+@@ -105,7 +105,7 @@ namespace wxl::api::ghosthost
+             const void* root = RootModel(Unit(shown[i].unit));
+             if (!root) continue;                                   // not visible (or no model yet): nothing to draw this frame
+             const WxlGhostEffect& fx = *shown[i].fx;
+-            out[count++] = { root, fx.alpha * shown[i].fade, fx.ramp, fx.colorArgb, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade };
++            out[count++] = { root, fx.alpha * shown[i].fade, fx.ramp, fx.colorArgb, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, fx.fresnelColorArgb };
+         }
+         return count;
+     }
+diff --git a/Engine/Source/WXLModules/Ghost/Ghost.cpp b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+index d442293..01c836e 100644
+--- a/Engine/Source/WXLModules/Ghost/Ghost.cpp
++++ b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+@@ -121,6 +121,7 @@ namespace wxl::ghost
+         //   c10 = tint (rgb) and opacity (a)   c11 = Fresnel power, Fresnel intensity, ramp fraction (0 = none), alpha reference
+         //   c12 = brightness of the grayscale, z of the bottom of the model, 1 / height of the model (both 0 when unknown)
+         //   c13 = FlatCurvature (the sheen fades out below it: 0 = no such fade), debug flag (shows the fade as green = sheen, red = flat)
++        //   c14 = the sheen's color (rgb), and 1 when the effect has one (0: the default, the tint half way to white)
+         // With GHOST_FLAT defined (ps_2_a, which has the derivatives) the sheen is scaled by how much the surface curves: the change of the normal per unit of
+         // distance across the screen. A flat surface (a flag, a banner, a cloak seen flat) has none, so it gets no sheen, where a plain Fresnel would turn it
+         // uniformly white as soon as it faces away from the viewer.
+@@ -130,6 +131,7 @@ namespace wxl::ghost
+             "float4 cP    : register(c11);\n"
+             "float4 cQ    : register(c12);\n"
+             "float4 cF    : register(c13);\n"
++            "float4 cR    : register(c14);\n"
+             "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2, float3 n : TEXCOORD3, float3 p : TEXCOORD4) : COLOR0\n"
+             "{\n"
+             "    float4 t = tex2D(s0, uv);\n"
+@@ -144,7 +146,8 @@ namespace wxl::ghost
+             "    float sh = (cF.x > 0.0) ? smoothstep(0.0, max(cF.x, 0.00001), curv) : 1.0;\n"
+             "    r *= sh;\n"
+             "#endif\n"
+-            "    col += lerp(cTint.rgb, float3(1.0, 1.0, 1.0), 0.5) * r;\n"
++            "    float3 rc = lerp(lerp(cTint.rgb, float3(1.0, 1.0, 1.0), 0.5), cR.rgb, cR.w);\n"
++            "    col += rc * r;\n"
+             "    float a = saturate((cTint.a + r) * ramp);\n"
+             "#ifdef GHOST_FLAT\n"
+             "    if (cF.y > 0.0) return float4(1.0 - sh, sh, 0.0, 1.0);\n"
+@@ -569,6 +572,8 @@ namespace wxl::ghost
+                 dev->SetPixelShaderConstantF(kPsTintReg, &psParams[0][0], 3);
+                 const float flatParams[4] = { flatOk_ ? o_.flatCurvature : 0.0f, flatOk_ && o_.flatDebug ? 1.0f : 0.0f, 0.0f, 0.0f };
+                 dev->SetPixelShaderConstantF(13, flatParams, 1);
++                const float sheenColor[4] = { ArgbChannel(st.fresnelColorArgb, 16), ArgbChannel(st.fresnelColorArgb, 8), ArgbChannel(st.fresnelColorArgb, 0), st.fresnelColorArgb ? 1.0f : 0.0f };
++                dev->SetPixelShaderConstantF(14, sheenColor, 1);
+ 
+                 if (st.keepModel)
+                 {
+diff --git a/Engine/Source/WXLModules/Ghost/README.md b/Engine/Source/WXLModules/Ghost/README.md
+index a1714d3..2e57c89 100644
+--- a/Engine/Source/WXLModules/Ghost/README.md
++++ b/Engine/Source/WXLModules/Ghost/README.md
+@@ -1,7 +1,7 @@
+ # Ghost effects (`wxl_ghost.dll`)
+ 
+ Draws the units that have a **ghost effect** as translucent shells blended over their normal look: the texture as a grayscale tinted in one color, an unlit
+-sheen on the polygons at the edges of the model, and an opacity that rises from the bottom of the model upward. Where the effect is faded (below the ramp,
++sheen on the polygons at the edges of the model (in its own color when the effect has one), and an opacity that rises from the bottom of the model upward. Where the effect is faded (below the ramp,
+ while it fades in or out, while it hands over to another effect) the unit's normal model shows, so the effect grows out of the model and goes back into it.
+ When a unit passes from one effect to another (or to the same one again) both are drawn for the length of the new one's fade in, one growing as the other
+ shrinks, so the unit never goes bare in between. The effects are defined in `WXL\VisualEffectsExtra.csv` and put on
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+index b4a058a..32774e6 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -343,6 +343,12 @@ namespace wxl::spellvisualextra
+                         argb = 0xFFFFFFFFu;
+                     }
+                     e.colorArgb = argb | 0xFF000000u;
++                    if (r.fresnelColor)
++                    {
++                        const uint32_t f = Api()->ghostParticleColor(r.fresnelColor, r.fresnelColorSlot, r.fresnelColorLevel);
++                        if (f) e.fresnelColorArgb = f | 0xFF000000u;
++                        else wxl::LogCat(kLog, "%s: effect %u: sheen color %u is not in ParticleColor.dbc: the default sheen color", g_cfg.effectsFile.c_str(), kv.first, r.fresnelColor);
++                    }
+                     e.type = r.type ? WXL_GHOST_TYPE_FRESNEL : WXL_GHOST_TYPE_PLAIN;
+                     e.fresnelPower = r.fresnelPower >= 0.0f ? r.fresnelPower : defPower;
+                     e.fresnelIntensity = r.fresnelIntensity >= 0.0f ? r.fresnelIntensity : defIntensity;
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+index 7635046..137ad1d 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -159,10 +159,13 @@ translucent, in one color, with an unlit sheen on its edges, fading toward the b
+ | `ID` | The id the `...Effect` columns use (a whole number above 0). |
+ | `StateTransparency` | The opacity of the model once ramped up, in percent (1 to 100). Empty or 0 = 100. |
+ | `AlphaRampUp` | The percent of the model's height, from the bottom, over which the opacity rises from 0 to `StateTransparency`: the lower part of the model is the more transparent. Empty or 0 = no ramp, one opacity all over. |
+-| `Color` | A `ParticleColor.dbc` id: the color the grayscale texture is tinted with, and the color of the sheen. Empty or 0 = white (a plain grayscale). |
++| `Color` | A `ParticleColor.dbc` id: the color the grayscale texture is tinted with, and the color of the sheen too, unless `FresnelColor` gives it its own. Empty or 0 = white (a plain grayscale). |
+ | `ColorLevel` | Which color of the row: 0 start, 1 middle, 2 end. Empty = 0. |
+ | `ColorSlot` | Optional: which of the row's three color slots (0 to 2). Empty = 0. A `ParticleColor.dbc` row holds three slots, each with a start, middle and end color. |
+ | `EffectType` | `0` (or empty): the ghost, with no sheen. `1`: plus the Fresnel sheen, an unlit glow on the polygons that turn away from the camera, at the edges of the model. |
++| `FresnelColor` | A `ParticleColor.dbc` id: the color of the sheen, apart from `Color` (the tint of the model). Empty or 0 = the default sheen color, the tint half way to white (as before). |
++| `FresnelColorLevel` | Which color of the `FresnelColor` row: 0 start, 1 middle, 2 end. Empty = 0. |
++| `FresnelColorSlot` | Optional: which of the row's three color slots (0 to 2). Empty = 0. |
+ | `FresnelPower` | How tight the sheen hugs the edges (higher = thinner). Empty = `[Ghost] FresnelPower` (3.0). |
+ | `FresnelIntensity` | How bright the sheen is. Empty = `[Ghost] FresnelIntensity` (1.5). |
+ | `FadeMs` | The effect fades in over this time when it starts and out when it ends. Empty = no fade. |
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
+index 25d0ac6..feacac0 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
+@@ -15,6 +15,9 @@
+ # FresnelIntensity   how bright it is, e.g. 1.5; empty = [Ghost] FresnelIntensity
+ # FadeMs             fade in when it starts and out when it ends, in ms; empty = none
+ # DurationMs         for a Cast effect: how long it lasts; empty = 3000
++# FresnelColor       a ParticleColor.dbc id: the color of the sheen, apart from Color; empty or 0 = the tint half way to white (the default)
++# FresnelColorLevel  0 = the row's start color, 1 = middle, 2 = end
++# FresnelColorSlot   optional: which of the row's three color slots (0..2); empty = 0
+ # KeepModel          0 = the effect replaces the unit's model (what is faded is see-through), 1 = the normal model stays and the effect is blended
+ #                    over it (what is faded shows the normal look), 3 = as 1, and the model underneath takes the same alpha and ramp, easing in when the
+ #                    effect starts and back to normal when it ends (drawn by the module, unlit: the client's lighting is not applied to it);
+@@ -24,4 +27,4 @@
+ #   1;45;60;9001;1;1;3;1.5;400;     a spirit: 45% opaque above, fading out over the lower 60% of the model, the middle color of ParticleColor 9001, with the sheen
+ #   2;30;0;9002;0;0;;;250;          a plain translucent tint, no ramp, no sheen
+ #   3;60;80;9003;2;1;2;2;300;1500   a flash of 1.5 seconds (as a Cast effect)
+-ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel
++ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
+index 9cf791f..08216f6 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
+@@ -26,6 +26,9 @@ namespace wxl::spellvisualextra
+         uint32_t fadeMs       = 0;       // FadeMs: fade in and out
+         uint32_t durationMs   = 0;       // DurationMs: for a cast effect, how long it lasts; 0 = the module's default
+         int32_t  keepModel    = -1;      // KeepModel: 0 = the effect replaces the model, 1 = the model stays and the effect is blended over it, 3 = as 1 and the model underneath follows the effect's alpha; < 0 = the [Ghost] ini default
++        uint32_t fresnelColor      = 0;  // FresnelColor: a ParticleColor.dbc id, the color of the sheen; 0 = the default (the tint, half way to white)
++        uint32_t fresnelColorLevel = 0;  // FresnelColorLevel: 0 start, 1 middle, 2 end color of the row
++        uint32_t fresnelColorSlot  = 0;  // FresnelColorSlot: 0..2, which of the row's three color slots
+     };
+ 
+     using EffectTable = std::unordered_map<uint32_t, EffectRow>;
+@@ -53,9 +56,10 @@ namespace wxl::spellvisualextra
+         size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+                       static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
+ 
+-        static const char* const kNames[12] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "EffectType",
+-                                                "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel" };
+-        int col[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };      // the cell each is in, -1 = no column
++        static const char* const kNames[15] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "EffectType",
++                                                "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel",
++                                                "FresnelColor", "FresnelColorLevel", "FresnelColorSlot" };
++        int col[15] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };      // the cell each is in, -1 = no column
+         char delim = 0;
+         bool first = true;
+         int lineNo = 0;
+@@ -86,7 +90,7 @@ namespace wxl::spellvisualextra
+                     {
+                         const std::string k = csv::Key(cells[i]);
+                         if (k == "effectid") { col[0] = static_cast<int>(i); continue; }
+-                        for (int f = 0; f < 12; ++f)
++                        for (int f = 0; f < 15; ++f)
+                             if (k == csv::Key(kNames[f])) col[f] = static_cast<int>(i);
+                     }
+                     if (col[0] < 0)
+@@ -147,12 +151,24 @@ namespace wxl::spellvisualextra
+                 }
+             }
+ 
++            uint32_t* const fcol[3] = { &row.fresnelColor, &row.fresnelColorLevel, &row.fresnelColorSlot };
++            for (int k = 0; k < 3; ++k)
++            {
++                const std::string c = cell(col[k + 12]);
++                if (c.empty()) continue;
++                uint32_t v = 0;
++                if (csv::ParseUInt(c, v)) *fcol[k] = v;
++                else problem(lineNo, std::string(kNames[k + 12]) + " '" + c + "' is not a whole number: read as empty");
++            }
++
+             // keep the values to what the renderer takes
+             if (row.transparency == 0) row.transparency = 100;
+             if (row.transparency > 100) { problem(lineNo, "StateTransparency above 100: read as 100"); row.transparency = 100; }
+             if (row.rampUp > 100) { problem(lineNo, "AlphaRampUp above 100: read as 100"); row.rampUp = 100; }
+             if (row.colorLevel > 2) { problem(lineNo, "ColorLevel is 0, 1 or 2: read as 0"); row.colorLevel = 0; }
+             if (row.colorSlot > 2) { problem(lineNo, "ColorSlot is 0, 1 or 2: read as 0"); row.colorSlot = 0; }
++            if (row.fresnelColorLevel > 2) { problem(lineNo, "FresnelColorLevel is 0, 1 or 2: read as 0"); row.fresnelColorLevel = 0; }
++            if (row.fresnelColorSlot > 2) { problem(lineNo, "FresnelColorSlot is 0, 1 or 2: read as 0"); row.fresnelColorSlot = 0; }
+             if (row.type > 1) { problem(lineNo, "EffectType " + std::to_string(row.type) + " is not known (0 or 1): read as 0"); row.type = 0; }
+ 
+             if (out.count(id)) problem(lineNo, "ID " + std::to_string(id) + " is listed again: this row replaces the earlier one");
+diff --git a/Tools/WxlModuleTest/spell_visual_extra_test.cpp b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+index cfafdf7..72da654 100644
+--- a/Tools/WxlModuleTest/spell_visual_extra_test.cpp
++++ b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+@@ -579,11 +579,13 @@ int main(int argc, char** argv)
+ 
+         mkdir("WXL", 0755);
+         { std::ofstream f("WXL/VisualEffectsExtra.csv", std::ios::binary | std::ios::trunc);
+-          f << "ID;StateTransparency;AlphaRampUp;Color;ColorLevel;EffectType;FadeMs;DurationMs;KeepModel\n1;40;60;5;1;1;300;;0\n2;70;;;;0;;1500;1\n3;50;;99;;;;;\n4;50;;;;;;;3\n"; }
++          f << "ID;StateTransparency;AlphaRampUp;Color;ColorLevel;EffectType;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel\n1;40;60;5;1;1;300;;0;5;2\n2;70;;;;0;;1500;1\n3;50;;99;;;;;;99\n4;50;;;;;;;3\n"; }
+         WriteCsv("ID;CasterPrecastEffect;TargetPrecastEffect;CasterCastEffect;TargetCastEffect;CasterChannelEffect;TargetChannelEffect;CasterStateEffect;TargetStateEffect\n5;1;2;2;1;1;2;1;2\n");
+         Tick(1200);
+ 
+         Check(g_ghostLib.size() == 4 && lib(1) && lib(2) && lib(3), "the effect library is handed to the core");
++        Check(lib(1) && lib(1)->fresnelColorArgb == 0xFF112235u && lib(2) && lib(2)->fresnelColorArgb == 0, "the sheen color: ParticleColor 5 level 2, made opaque; empty = 0 = the default");
++        Check(lib(3) && lib(3)->fresnelColorArgb == 0 && LogHas("sheen color 99 is not in ParticleColor.dbc"), "a sheen color the DBC does not have: the default, and it is said");
+         Check(lib(4) && lib(4)->keepModel == WXL_GHOST_KEEP_FADE, "KeepModel 3 reaches the core as WXL_GHOST_KEEP_FADE");
+         Check(lib(1) && lib(1)->alpha > 0.399f && lib(1)->alpha < 0.401f && lib(1)->ramp > 0.599f && lib(1)->ramp < 0.601f && lib(1)->type == WXL_GHOST_TYPE_FRESNEL && lib(1)->fadeMs == 300,
+               "effect 1: 40% opaque, the ramp over 60% of the height, Fresnel, 300 ms fade");
+diff --git a/Tools/WxlModuleTest/visual_effects_csv_test.cpp b/Tools/WxlModuleTest/visual_effects_csv_test.cpp
+index f88a083..4eb8c43 100644
+--- a/Tools/WxlModuleTest/visual_effects_csv_test.cpp
++++ b/Tools/WxlModuleTest/visual_effects_csv_test.cpp
+@@ -20,6 +20,9 @@ int main()
+     Check(t[1].transparency == 40 && t[1].rampUp == 60 && t[1].color == 5 && t[1].colorLevel == 1 && t[1].type == 1 && t[1].colorSlot == 0, "the cells are read");
+     Check(t[2].transparency == 100 && t[2].rampUp == 0 && t[2].color == 0 && t[2].type == 0 && t[2].fresnelPower < 0 && t[2].fadeMs == 0, "an empty row is the plain defaults");
+ 
++    n = ParseEffects("ID;FresnelColor;FresnelColorLevel;FresnelColorSlot\n1;7;2;1\n2;;;\n3;x;9;9\n", t, prob);
++    Check(n == 3 && t[1].fresnelColor == 7 && t[1].fresnelColorLevel == 2 && t[1].fresnelColorSlot == 1 && t[2].fresnelColor == 0 && t[3].fresnelColor == 0 && t[3].fresnelColorLevel == 0 && t[3].fresnelColorSlot == 0 && !prob.empty(), "FresnelColor, level and slot: read, empty = 0 = the default sheen color, bad = 0");
++
+     n = ParseEffects("ID;KeepModel\n1;0\n2;1\n3;\n4;5\n5;x\n6;3\n7;2\n", t, prob);
+     Check(n == 7 && t[1].keepModel == 0 && t[2].keepModel == 1 && t[3].keepModel < 0 && t[4].keepModel < 0 && t[5].keepModel < 0 && t[6].keepModel == 3 && t[7].keepModel < 0 && !prob.empty(), "KeepModel: 0 replaces, 1 keeps, 3 keeps and fades the model, empty or bad (also 2) = the ini default");
+ 

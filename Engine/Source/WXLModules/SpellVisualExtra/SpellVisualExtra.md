@@ -159,10 +159,13 @@ translucent, in one color, with an unlit sheen on its edges, fading toward the b
 | `ID` | The id the `...Effect` columns use (a whole number above 0). |
 | `StateTransparency` | The opacity of the model once ramped up, in percent (1 to 100). Empty or 0 = 100. |
 | `AlphaRampUp` | The percent of the model's height, from the bottom, over which the opacity rises from 0 to `StateTransparency`: the lower part of the model is the more transparent. Empty or 0 = no ramp, one opacity all over. |
-| `Color` | A `ParticleColor.dbc` id: the color the grayscale texture is tinted with, and the color of the sheen. Empty or 0 = white (a plain grayscale). |
+| `Color` | A `ParticleColor.dbc` id: the color the grayscale texture is tinted with, and the color of the sheen too, unless `FresnelColor` gives it its own. Empty or 0 = white (a plain grayscale). |
 | `ColorLevel` | Which color of the row: 0 start, 1 middle, 2 end. Empty = 0. |
 | `ColorSlot` | Optional: which of the row's three color slots (0 to 2). Empty = 0. A `ParticleColor.dbc` row holds three slots, each with a start, middle and end color. |
 | `EffectType` | `0` (or empty): the ghost, with no sheen. `1`: plus the Fresnel sheen, an unlit glow on the polygons that turn away from the camera, at the edges of the model. |
+| `FresnelColor` | A `ParticleColor.dbc` id: the color of the sheen, apart from `Color` (the tint of the model). Empty or 0 = the default sheen color, the tint half way to white (as before). |
+| `FresnelColorLevel` | Which color of the `FresnelColor` row: 0 start, 1 middle, 2 end. Empty = 0. |
+| `FresnelColorSlot` | Optional: which of the row's three color slots (0 to 2). Empty = 0. |
 | `FresnelPower` | How tight the sheen hugs the edges (higher = thinner). Empty = `[Ghost] FresnelPower` (3.0). |
 | `FresnelIntensity` | How bright the sheen is. Empty = `[Ghost] FresnelIntensity` (1.5). |
 | `FadeMs` | The effect fades in over this time when it starts and out when it ends. Empty = no fade. |
