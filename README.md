@@ -282,10 +282,24 @@ optional second projectile (with its own impact, precast and cast kits), from `W
 
 ### Ghost effects (`wxl_ghost`)
 
-Draws the units that have a ghost effect (`WXL\VisualEffectsExtra.csv`, put on units by the eight `...Effect` columns of `SpellVisualExtra.csv`) as translucent shells in one color
-with an unlit sheen on their edges, more transparent toward the bottom. Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the `KeepModel` column of `VisualEffectsExtra.csv` empty; 0 = the effect replaces the model, 1 = the model stays under it, 3 = it stays and takes the effect's alpha too), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0),
-`FlatCurvature` (0.3: the sheen fades out on flat surfaces such as flags; 0 = off) and `FlatDebug` (0), `FresnelPower` (3.0) and `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and
-it leaves the models to the client when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
+Draws the units that have a ghost effect (`WXL\VisualEffectsExtra.csv`, put on units by the eight `...Effect` columns of `SpellVisualExtra.csv`) as translucent
+shells tinted in one color, with an unlit sheen (a Fresnel) on their edges, more transparent toward the bottom. Each effect of the CSV chooses, among other things,
+whether it **replaces** the unit's model or is blended **over** it, and the color of the tint and of the sheen. The columns are listed in
+`Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`; the ones that shape the look are:
+
+| Column | Meaning |
+|---|---|
+| `StateTransparency`, `AlphaRampUp` | opacity once ramped up (percent), and the part of the model's height, from the bottom, over which it rises from 0 |
+| `Color`, `ColorLevel`, `ColorSlot` | a `ParticleColor.dbc` id, and which of its colors: the tint of the grayscale model (and of the sheen, unless the next ones say otherwise) |
+| `FresnelColor`, `FresnelColorLevel`, `FresnelColorSlot` | the sheen's own color, the same way. Empty or 0 = the tint half way to white |
+| `EffectType`, `FresnelPower`, `FresnelIntensity` | 1 adds the sheen; how tight it hugs the edges; how bright it is |
+| `FadeMs`, `DurationMs` | fade in and out; how long a cast effect lasts |
+| `KeepModel` | `0` the effect replaces the model (what is faded is see-through); `1` the model stays and the effect is blended over it; `3` as 1, and the model underneath takes the same alpha and ramp, eased in as the effect starts and back to normal as it ends (the module draws that model itself, unlit). Empty = `[Ghost] KeepModel` |
+
+Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
+out on surfaces that curve less than this, 1 / yards, such as flags; 0 = off), `FlatDebug` (0: paints the fade, green = sheen, red = flat, to tune `FlatCurvature`), `FresnelPower` (3.0) and
+`FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and it leaves the models to the client
+when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
 
 ### Modern water (`wxl_water`)
 
@@ -437,7 +451,7 @@ Details: `Engine/Source/WXLModules/ModernM2/README.md` and `Engine/Source/WXLMod
 ## Ghost effects: implementation
 
 **The library and the moments** (`wxl_spellvisualextra`, `VisualEffectsExtraCsv.h`, `SpellVisualExtra.cpp`). `VisualEffectsExtra.csv` is parsed by `ParseEffects` into an
-`EffectTable` (an effect per id: opacity, ramp, `ParticleColor` id, level and slot, type, Fresnel power and intensity, fade, duration, keep-model), and handed to the core by
+`EffectTable` (an effect per id: opacity, ramp, `ParticleColor` id, level and slot, type, Fresnel power and intensity and color, fade, duration, keep-model), and handed to the core by
 `ghostSetEffects` as `WxlGhostEffect`s with the color already read from `ParticleColor.dbc` (`ghostParticleColor`, a `CImVector`: `0xAARRGGBB`) and the ini defaults filled in.
 The eight `...Effect` columns of `SpellVisualExtra.csv` are `Row::fx[8]` (`kFxCasterPrecast` .. `kFxTargetState`), and a row with only effects is kept. The module puts
 an effect on a unit with `ghostApply(unit, token, effect, duration)` and ends it with `ghostRelease(unit, token)`; the token is the module's own id of that moment, so
@@ -458,16 +472,33 @@ through `CM2Model::m_attachParent`: a mounted unit's root is its mount, so mount
 (`M2BatchDrawPreArgs {device, model, skip}`) just before its `DrawIndexedPrimitive`, for the batches the renderer names; a subscriber that sets `*skip` stops the native draw, and
 `OnM2BatchDraw` still follows with the same parameters, so the module draws the batch itself with the buffers bound. The renderer names every batch of every pass
 (`BlendedM2BatchesWanted`) only while `ghostSetRendererActive(1)` is in force, which the module sets while some unit has an effect. For each batch of a ghost's model (found by
-following `modelInfo` parents to the root `ghostStates` names) the module draws: a vertex shader built from the **bound vertex declaration** that repeats the client's M2 vertex
-shader (bone palette from `c31`, three registers a bone; projection in `c2..c5`: both from `ShaderEffect.cpp`) and also outputs the view-space normal's facing (the sheen,
-`1 - saturate(dot(N, V))`, the viewer being the origin of view space) and the vertex's height in its model (`(z - zMin) / height` from the bounding box, for the ramp); a pixel
-shader that takes the batch's texture as luminance, tints it, adds the sheen unlit, and ramps the alpha; a depth-only pass first when `DepthPrepass=1`. The device state is saved and
-put back with `d3d9guard::ScopedDeviceState`. Whatever fails (no shaders, a shader that does not compile, no state block) leaves the batch to the client: the draw is only
-skipped after everything for it exists. `[Ghost] Debug=1` logs the vertex format, the projection and bone constants of the first ghost batch, and the model height it found.
+following `modelInfo` parents to the root `ghostStates` names) the module draws one **layer per effect** the unit has (two or more while one effect hands over to another; their
+weights, `WxlGhostState::fade`, add up to at most 1 and the alpha already carries them). A layer is:
+
+* a vertex shader built from the **bound vertex declaration** that repeats the client's M2 vertex shader (bone palette from `c31`, three registers a bone; projection in `c2..c5`:
+  both from `ShaderEffect.cpp`) and outputs the uv, the sheen's rim (`1 - abs(dot(N, V))`, the viewer being the origin of view space; the absolute value so that the back of a
+  two-sided surface is as turned away as its front), the vertex's height in its model (`(z - zMin) / height` from the bounding box, for the ramp), and the view-space normal and position;
+* a pixel shader that takes the batch's texture as luminance, tints it, adds the sheen unlit in the sheen color (`FresnelColor`, else the tint half way to white), and ramps the alpha.
+  The shader is compiled as `ps_2_a`, whose derivatives measure how much the surface **curves** (the change of the normal per unit of distance across the screen); the sheen is
+  scaled by `smoothstep(0, FlatCurvature, curvature)`, so a flat surface (a flag) gets none. Without `ps_2_a` it falls back to `ps_2_0` and the plain sheen, and says so in the log.
+
+**Keeping or replacing the model** is per layer, `WxlGhostState::keepModel`. In `OnM2BatchDrawPre` the client's own draw is stopped when any layer of the unit replaces the model (`0`) or
+asks for the model underneath to follow it (`3`); otherwise it runs and the layers are blended over it. A layer that keeps the model draws with no depth write and a small depth
+bias toward the viewer (the sign following the client's depth function) so it does not fight the draw under it; a layer that replaces it restores the client's depth state, and the first
+of them does the depth-only pass first when `DepthPrepass=1`. For `3` the module draws the model itself first (`kUnderHLSL`: the texture as it is, with the opacity
+`1 - sum(weight * (1 - alpha * ramp))` over the unit's mode-3 layers, at most four), so the model eases into the effect's alpha and ramp as it fades in and back as it fades
+out, and the overlay is drawn over it as with `1`. That model is unlit (the client's own shaders are not reproduced), and without its shader the batch is left to the client. The
+device state is saved and put back with `d3d9guard::ScopedDeviceState`. Whatever fails (no shaders, a shader that does not compile, no state block) leaves the batch to the client: the
+draw is only skipped after everything for it exists. `[Ghost] Debug=1` logs the vertex format, the projection and bone constants of the first ghost batch, and the model height it
+found; `FlatDebug=1` paints the sheen's fade instead of the effect.
+
+**The API's shape.** `WxlGhostEffect` (the library) and `WxlGhostState` (what `ghostStates` answers) grow by fields at the end (`keepModel`, `fresnelColorArgb`, and in the state
+`fade`), so the core and the modules that use them are built together.
 
 Limits: the batches of a model draw in the client's order, so one drawn before the one in front of it blends under it (the depth pass only keeps one layer **within** a batch);
 a batch with several texture layers is drawn once per layer; textures with a soft alpha are cut at `AlphaRef` instead of blended; the model's own shadow and the unit
-outline are not changed. The vertex shader assumes the constant layout above, read from the source: `Debug=1` is how to confirm it on a given client.
+outline are not changed; the curvature test is a screen-space estimate, so a flag that ripples a lot may need a higher `FlatCurvature`. The vertex shader assumes the constant layout above,
+read from the source: `Debug=1` is how to confirm it on a given client.
 
 ## Spell visual extras (`SpellVisualExtra.csv`): implementation
 
