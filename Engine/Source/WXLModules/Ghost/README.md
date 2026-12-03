@@ -1,7 +1,10 @@
 # Ghost effects (`wxl_ghost.dll`)
 
-Draws the units that have a **ghost effect** as translucent shells: the texture as a grayscale tinted in one color, an unlit sheen on the polygons at the
-edges of the model, and an opacity that rises from the bottom of the model upward. The effects are defined in `WXL\VisualEffectsExtra.csv` and put on
+Draws the units that have a **ghost effect** as translucent shells blended over their normal look: the texture as a grayscale tinted in one color, an unlit
+sheen on the polygons at the edges of the model, and an opacity that rises from the bottom of the model upward. Where the effect is faded (below the ramp,
+while it fades in or out, while it hands over to another effect) the unit's normal model shows, so the effect grows out of the model and goes back into it.
+When a unit passes from one effect to another (or to the same one again) both are drawn for the length of the new one's fade in, one growing as the other
+shrinks, so the unit never goes bare in between. The effects are defined in `WXL\VisualEffectsExtra.csv` and put on
 units by the eight `...Effect` columns of `WXL\SpellVisualExtra.csv`: see `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`. This module
 draws; it does not decide who has what.
 
@@ -13,7 +16,8 @@ the module instead of by the client, batch by batch.
 ```ini
 [Ghost]
 Enabled=1            ; 0 = the module does not load (needs a restart)
-DepthPrepass=1       ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself
+KeepModel=1          ; 1 = the normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is see-through)
+DepthPrepass=1       ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (KeepModel=0 only)
 AlphaRef=0.35        ; texture alpha below this is cut out (fur, wings and hair cards)
 Brightness=1.0       ; how bright the grayscale texture is before the tint
 FresnelPower=3.0     ; the defaults of an effect of VisualEffectsExtra.csv that leaves its own empty
@@ -38,7 +42,7 @@ The ini is read again when it is saved. Everything is logged under `GHOST` (WXL.
 * Textures with a soft alpha channel are cut out at `AlphaRef` rather than blended.
 * The model's own shadow and the unit outline (`wxl_outline`) are not changed by it.
 * The sheen needs normals in the vertex format, and the fade needs the model's bounding box; without them the batch is drawn without the sheen or without the fade.
-* The vertex shader repeats what the client's does for M2 models, from the client's source: the bone palette from register `c31` (three registers a bone), the
+* The vertex shader repeats what the client's does for M2 models, from the client's source: the bone palette from register `c31` (three registers a bone, up to 75 bones: `c31` to `c255`, so the shader keeps no constants of its own in that range), the
   projection in `c2` to `c5`. If a model comes out wrong (distorted, or in the wrong place), set `Debug=1` and send the `GHOST` lines of `WXL.log`: they
   show the vertex format and the constants the shader read.
 

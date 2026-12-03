@@ -51,8 +51,14 @@ int main()
     std::printf("several sources on one unit\n");
     t.Apply(300, 1, 1, 0, 20000);
     t.Apply(300, 2, 2, 0, 21000);
-    Check(t.Resolve(21500, shown, 8) == 1 && shown[0].fx->id == 2, "the latest started shows");
-    t.Release(300, 2, 22000);
+    {
+        const uint32_t n = t.Resolve(21500, shown, 8);
+        Check(n == 2 && shown[0].fx->id == 1 && shown[1].fx->id == 2, "the latest started shows over the earlier one, which is drawn first");
+        Check(n == 2 && shown[1].fade > 0.49f && shown[1].fade < 0.51f && shown[0].fade + shown[1].fade > 0.999f && shown[0].fade + shown[1].fade < 1.001f,
+              "halfway through its fade in the two share the unit and add up to 1");
+        Check(t.Resolve(22000, shown, 8) == 1 && shown[0].fx->id == 2 && shown[0].fade == 1.0f, "once it has faded in it is alone");
+    }
+    t.Release(300, 2, 22500);
     Check(t.Resolve(23500, shown, 8) == 1 && shown[0].fx->id == 1 && shown[0].fade == 1.0f, "when it has ended the earlier one is back");
     t.Release(300, 1, 24000);
     Check(t.Resolve(24100, shown, 8) == 0, "and when that ends the unit has none");
@@ -60,11 +66,48 @@ int main()
     std::printf("same source again\n");
     t.Apply(400, 1, 1, 0, 30000);
     Check(t.Apply(400, 1, 2, 0, 30500), "the same source takes another effect");
-    Check(t.Entries() == 1, "still one entry");
-    Check(t.Resolve(30600, shown, 8) == 1 && shown[0].fx->id == 2, "the new effect shows");
-    t.Release(400, 1, 31000);
-    t.Apply(400, 1, 2, 0, 31200);
-    Check(t.Resolve(32500, shown, 8) == 1 && shown[0].fade == 1.0f, "applied again while ending: it starts over");
+    Check(t.Entries() == 2, "the earlier effect stays until the new one has faded in");
+    {
+        const uint32_t n = t.Resolve(30600, shown, 8);
+        Check(n == 2 && shown[0].fx->id == 1 && shown[1].fx->id == 2, "both show while it hands over");
+    }
+    Check(t.Resolve(31500, shown, 8) == 1 && shown[0].fx->id == 2, "and then only the new one");
+    t.Release(400, 1, 32000);
+    t.Resolve(32400, shown, 8);                  // 400 ms into the 1000 ms fade out: 0.6 visible
+    t.Apply(400, 1, 2, 0, 32400);
+    Check(t.Resolve(32400, shown, 8) == 1 && shown[0].fade > 0.59f && shown[0].fade < 0.61f, "applied again while ending: it goes on from how visible it is, not from nothing");
+    Check(t.Resolve(34000, shown, 8) == 1 && shown[0].fade == 1.0f, "and fades back in");
+
+    std::printf("hand-over between effects\n");
+    t.Clear();
+    t.Apply(500, 1, 2, 0, 50000);
+    t.Apply(500, 2, 2, 0, 50000 + 2000);         // the same effect again from another source: no dip
+    t.Release(500, 1, 50000 + 2010);             // the old source is let go right after
+    {
+        float lowest = 2.0f;
+        for (uint32_t at = 52000; at <= 53200; at += 50)
+        {
+            const uint32_t n = t.Resolve(at, shown, 8);
+            float sum = 0; for (uint32_t i = 0; i < n; ++i) sum += shown[i].fade;
+            if (sum < lowest) lowest = sum;
+        }
+        Check(lowest > 0.999f, "the unit keeps its full effect all through a hand-over to the same effect");
+    }
+    t.Clear();
+    t.Apply(600, 1, 1, 0, 60000);                // effect 1 has no fade of its own
+    t.Apply(600, 2, 2, 0, 60500);                // effect 2 fades in over 1000 ms
+    t.Release(600, 1, 60500);                    // and the source of the first one lets go at that moment
+    {
+        float lowest = 2.0f;
+        for (uint32_t at = 60500; at <= 61600; at += 50)
+        {
+            const uint32_t n = t.Resolve(at, shown, 8);
+            float sum = 0; for (uint32_t i = 0; i < n; ++i) sum += shown[i].fade;
+            if (sum < lowest) lowest = sum;
+        }
+        Check(lowest > 0.999f, "an effect with no fade of its own is not cut before the next one is there");
+        Check(t.Resolve(61600, shown, 8) == 1 && shown[0].fx->id == 2 && shown[0].fade == 1.0f, "and is gone afterwards");
+    }
 
     std::printf("units and limits\n");
     t.Clear();

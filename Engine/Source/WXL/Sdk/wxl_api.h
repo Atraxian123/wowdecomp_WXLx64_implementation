@@ -495,7 +495,8 @@ typedef struct WxlGhostEffect
     uint32_t fadeMs;            /* fade in when it starts, fade out when it ends; 0 = none */
     uint32_t durationMs;        /* for the cast moment of the module: how long it lasts (the core does not use it) */
 } WxlGhostEffect;
-/* One unit that has an effect right now, as ghostStates reports it (fade already folded into alpha). `model` is the root of the unit's model
+/* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
+ * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model
  * tree (a mount, else the unit's own model): a batch belongs to it when its model, followed through its parents, ends at `model`. */
 typedef struct WxlGhostState
 {
@@ -779,8 +780,9 @@ typedef struct WxlApi
     /* Replaces the library of effects (see WxlGhostEffect); count 0 empties it and ends every running effect. */
     void     (*ghostSetEffects)(const WxlGhostEffect* effects, uint32_t count);
     /* Puts an effect on a unit. `token` names the source (a kit state of the module), so the same source applying again replaces its own entry
-     * and ghostRelease ends exactly it. durationMs 0 = until released. Several sources on one unit: the latest started shows, and the one
-     * before it returns when that ends. 1 when the effect id is known. */
+     * and ghostRelease ends exactly it. durationMs 0 = until released. Several sources on one unit: the latest started shows as far as it has
+     * faded in, the one before it shows in what is left, and the one before it returns when that ends (an ended one is kept until the
+     * next has faded in, so a hand-over has no gap). 1 when the effect id is known. */
     int      (*ghostApply)(uint64_t unitGuid, uint32_t token, uint32_t effectId, uint32_t durationMs);
     /* Ends the entry of that source (it fades out over the effect's fadeMs). */
     void     (*ghostRelease)(uint64_t unitGuid, uint32_t token);
