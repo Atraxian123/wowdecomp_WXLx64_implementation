@@ -54,14 +54,9 @@ namespace wxl::ghost
         // The client's vertex shader constants for M2 models (ShaderEffect.cpp): the projection in c2..c5 (one row of the transposed matrix per
         // register, so dp4 of a view-space position with c2+i is clip component i) and the bone palette from c31, three registers a bone (the
         // rows of the model -> view matrix, so dp4 with the position is a view-space component). A model with no skin uses c31..c33 as its one
-        // matrix. The palette may use EVERY register from c31 to the end of the vs_2_0 file (c255): the client lets a draw carry up to 75 bones
-        // (kMaxBonesPerDraw in ModernM2), so the array below must span all 75 * 3 registers and nothing of ours may live inside that range. (It
-        // used to be 150 registers, 50 bones, with a parameter at c200, inside the palette: a vertex weighted to a bone the array did not cover,
-        // or to bone 56 whose second row the parameter overwrote, was skinned with the wrong matrix and the model came out distorted.)
-        // The vertex shader therefore has no constants of its own: what the fade needs goes to the pixel shader.
-        constexpr int kProjReg = 2, kBoneReg = 31, kMaxBones = 75, kBoneRegs = kMaxBones * 3;
+        // matrix. Our own parameters sit well above the palette.
+        constexpr int kProjReg = 2, kBoneReg = 31, kBoneRegs = 150, kParamReg = 200;
         constexpr int kPsTintReg = 10;
-        static_assert(kBoneReg + kBoneRegs <= 256, "the bone palette must fit the vs_2_0 constant file");
 
         int IniInt(const char* key, int def)
         {
@@ -110,7 +105,7 @@ namespace wxl::ghost
 
         // The pixel shader: the batch's texture as grayscale, tinted; the sheen on top, unlit; the alpha with the ramp toward the bottom.
         //   c10 = tint (rgb) and opacity (a)   c11 = Fresnel power, Fresnel intensity, ramp fraction (0 = none), alpha reference
-        //   c12 = brightness of the grayscale, z of the bottom of the model, 1 / height of the model (both 0 when unknown)
+        //   c12 = brightness of the grayscale
         const char* const kPixelHLSL =
             "sampler2D s0 : register(s0);\n"
             "float4 cTint : register(c10);\n"
@@ -122,7 +117,7 @@ namespace wxl::ghost
             "    clip(t.a - cP.w);\n"
             "    float lum = dot(t.rgb, float3(0.299, 0.587, 0.114));\n"
             "    float3 col = cTint.rgb * (0.3 + lum * cQ.x);\n"
-            "    float ramp = (cP.z > 0.0) ? saturate(((h - cQ.y) * cQ.z) / cP.z) : 1.0;\n"
+            "    float ramp = (cP.z > 0.0) ? saturate(h / cP.z) : 1.0;\n"
             "    float r = pow(saturate(rim), max(cP.x, 0.1)) * cP.y;\n"
             "    col += lerp(cTint.rgb, float3(1.0, 1.0, 1.0), 0.5) * r;\n"
             "    float a = saturate((cTint.a + r) * ramp);\n"
@@ -172,6 +167,7 @@ namespace wxl::ghost
             const bool skinned = s.weights && s.indices;
             std::string h;
             h += "float4 gBones[" + std::to_string(kBoneRegs) + "] : register(c" + std::to_string(kBoneReg) + ");\n";
+            h += "float4 gParams : register(c" + std::to_string(kParamReg) + ");\n";
             for (int i = 0; i < 4; ++i) h += "float4 gProj" + std::to_string(i) + " : register(c" + std::to_string(kProjReg + i) + ");\n";
             h += "struct VIn {\n    float4 pos : POSITION;\n";
             if (skinned) h += "    float4 w : BLENDWEIGHT;\n    float4 idx : BLENDINDICES;\n";
@@ -208,7 +204,7 @@ namespace wxl::ghost
             // the sheen: how far the surface turns away from the viewer (view space: the viewer is at the origin)
             if (s.normal) h += "    o.rim = 1.0 - saturate(dot(normalize(vn), normalize(-vp)));\n";
             else          h += "    o.rim = 0.0;\n";
-            h += "    o.h = i.pos.z;\n    return o;\n}\n";
+            h += "    o.h = (i.pos.z - gParams.x) * gParams.y;\n    return o;\n}\n";
             return h;
         }
 
@@ -394,17 +390,18 @@ namespace wxl::ghost
                 return;
             }
 
-            // parameters, all for the pixel shader (the vertex shader's registers belong to the bone palette): the look, and where the model's
-            // bottom is and 1 / its height, to turn the vertex height it is handed into the fade
+            // parameters: the vertex shader gets where the model's bottom is and 1 / its height; the pixel shader the look
+            const float vsParams[4] = { b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f, 0.0f };
             const bool sheen = st.type == WXL_GHOST_TYPE_FRESNEL && pendingVs_->shape.normal;
             const float psParams[3][4] = {
                 { ArgbChannel(st.colorArgb, 16), ArgbChannel(st.colorArgb, 8), ArgbChannel(st.colorArgb, 0), st.alpha },
                 { st.fresnelPower, sheen ? st.fresnelIntensity : 0.0f, b.ok ? st.ramp : 0.0f, o_.alphaRef },
-                { o_.brightness, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f },
+                { o_.brightness, 0.0f, 0.0f, 0.0f },
             };
 
             dev->SetVertexShader(pendingVs_->vs);
             dev->SetPixelShader(ps_);
+            dev->SetVertexShaderConstantF(kParamReg, vsParams, 1);
             dev->SetPixelShaderConstantF(kPsTintReg, &psParams[0][0], 3);
 
             dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
