@@ -16,6 +16,7 @@
 #include "Engine/Source/WXLApi/ModelAccess.h"
 #include "Engine/Source/WXLApi/OutlineHost.h"
 #include "Engine/Source/WXLApi/SpellAreaHost.h"
+#include "Engine/Source/WXLApi/GhostHost.h"
 #include "Engine/Source/WXLApi/SpellVisualHost.h"
 #include "Engine/Source/WXLEquip/VirtualPath.hpp"
 
@@ -61,6 +62,7 @@ namespace wxl::api
             static const struct { const char* name; wxl::events::Event event; } kNamedHere[] = {
                 { "OnEndScene",     wxl::events::Event::OnEndScene },
                 { "OnM2BatchDraw",  wxl::events::Event::OnM2BatchDraw },
+                { "OnM2BatchDrawPre", wxl::events::Event::OnM2BatchDrawPre },
                 { "OnDeviceLost",   wxl::events::Event::OnDeviceLost },
                 { "OnDeviceReset",  wxl::events::Event::OnDeviceReset },
             };
@@ -265,6 +267,16 @@ namespace wxl::api
             &wxl::api::spellvisualhost::SetTicker,
             &wxl::api::spellvisualhost::ClearKitEx,
             &wxl::api::spellvisualhost::SetProjectiles,
+            // ghost effects (GhostHost.cpp)
+            &wxl::api::ghosthost::SetEffects,
+            &wxl::api::ghosthost::Apply,
+            &wxl::api::ghosthost::Release,
+            &wxl::api::ghosthost::States,
+            &wxl::api::ghosthost::AuraHolders,
+            &wxl::api::ghosthost::ParticleColor,
+            &wxl::api::ghosthost::SetRendererActive,
+            &wxl::api::ghosthost::ShadersEnabled,
+            &wxl::api::ghosthost::ModelBoundsZ,
         };
     }
 

@@ -23,6 +23,10 @@ namespace wxl::events
     /// spirits), which the renderer draws in the later passes. Read once; defined in DrawContext.cpp.
     bool BlendedM2BatchesWanted();
 
+    /// The ghost renderer module (wxl_ghost) asks for every batch of the models it draws to be named in every pass, for as long as some
+    /// unit has an effect (the module API's ghostSetRendererActive). Defined in DrawContext.cpp.
+    void SetGhostRendererActive(bool active);
+
     class ScopedM2Model
     {
     public:

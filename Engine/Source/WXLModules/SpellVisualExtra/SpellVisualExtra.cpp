@@ -10,7 +10,14 @@
 //   TargetCastKit         a one-shot kit on every unit the spell hit, when it goes off (SMSG_SPELL_GO)
 //   TargetChannelKit      a looping kit on the target of the channel while the caster channels; removed when it ends
 //   TargetPrecastAreaKit  a looping ground kit on the target area while the caster is precasting; removed when the cast ends
+//
+// And the visual effects (VisualEffectsExtra.csv: a library of ghost looks; the eight Caster/Target Precast/Cast/Channel/State Effect columns
+// of SpellVisualExtra.csv name one for each moment): the module tells the core which unit has which effect when (ghostApply, ghostRelease) and the
+// wxl_ghost module draws them.
+//   Precast   from the cast's start until it ends; Channel  while the channel runs; Cast  at spell go, for the effect's DurationMs;
+//   State     while a visible unit has an aura of the spell (the target one on the unit that has it, the caster one on who cast it).
 #include "SpellVisualExtraCsv.h"
+#include "VisualEffectsExtraCsv.h"
 #include "wxl_module.hpp"
 
 #include <algorithm>
@@ -60,10 +67,15 @@ namespace wxl::spellvisualextra
             int         maxEffects = 64;       // kits drawn at the same time (the looping ones); one-shot kits are not counted
             int         maxTargets = 16;       // units a single spell's cast kit is drawn on
             std::string file       = "SpellVisualExtra.csv";
+            bool        effects    = true;     // Effects: the visual effect columns
+            std::string effectsFile = "VisualEffectsExtra.csv";
         };
 
         // A kit the module has played and must take off again: it belongs to `host`'s object.
         struct Played { uint64_t host; uint32_t spell; uint32_t kit; };
+
+        // A visual effect the module has put on a unit and must end again: the token names it to the core.
+        struct GhostH { uint64_t unit; uint32_t token; };
 
         // One cast being watched: a caster and its spell. A pushback moves the cast's start and end, so neither identifies it;
         // a new cast of the same spell is told by starting after the old one's end.
@@ -71,9 +83,10 @@ namespace wxl::spellvisualextra
         {
             uint64_t caster = 0;
             uint32_t spell = 0, endMs = 0;
-            bool     unitDone = false, areaDone = false;   // each kit is played once per cast, when the cast's targets are known
+            bool     unitDone = false, areaDone = false, fxDone = false;   // each kit and effect is played once per cast, when the cast's targets are known
             uint32_t seen = 0;
             std::vector<Played> played;
+            std::vector<GhostH> ghosts;
         };
 
         struct ChannelState
@@ -84,7 +97,11 @@ namespace wxl::spellvisualextra
             bool     evaluated = false;
             uint32_t seen = 0;
             std::vector<Played> played;
+            std::vector<GhostH> ghosts;
         };
+
+        // An effect that follows an aura (the State columns): who it is on, for which spell, and whether it is the caster's or the target's one.
+        struct StateFx { uint64_t unit; uint32_t spell; int kind; GhostH h; uint32_t seen; };
 
         Config   g_cfg;
         RowTable g_rows;
@@ -96,6 +113,16 @@ namespace wxl::spellvisualextra
         uint64_t g_goSeq = 0;
         bool     g_goPrimed = false, g_started = false, g_loaded = false;
         uint64_t g_iniStamp = 0, g_csvStamp = 0;
+
+        EffectTable g_fx;                           // VisualEffectsExtra.csv
+        uint64_t    g_fxStamp = 0;
+        uint32_t    g_nextToken = 1;
+        std::vector<StateFx> g_stateFx;
+        bool        g_anyState = false;             // some row has a State effect: the auras are looked at
+        uint32_t    g_stateId = 0, g_lastStatePoll = 0;
+        constexpr uint32_t kStatePollMs = 250;
+        constexpr uint32_t kMaxAuraHolders = 1024;
+        constexpr uint32_t kDefaultCastFxMs = 3000;  // a Cast effect with no DurationMs
 
         const WxlApi* Api() { return wxl::module::Api(); }
 
@@ -167,6 +194,9 @@ namespace wxl::spellvisualextra
             c.maxTargets = std::max(1, std::min(static_cast<int>(WXL_SPELLVISUAL_MAX_HITS), IniInt("MaxTargets", c.maxTargets)));
             const std::string file = IniStr("File");
             if (!file.empty()) c.file = file;
+            c.effects = IniInt("Effects", 1) != 0;
+            const std::string effectsFile = IniStr("EffectsFile");
+            if (!effectsFile.empty()) c.effectsFile = effectsFile;
             const bool was = g_cfg.enabled;
             g_cfg = c;
             if (!g_loaded || was != c.enabled)
@@ -225,6 +255,8 @@ namespace wxl::spellvisualextra
             const size_t rows = ParseSidecar(text, g_rows, problems);
             LogProblems(problems);
             wxl::LogCat(kLog, "%s: %zu spell visual(s) with extra kits (%s)", g_cfg.file.c_str(), rows, path);
+            g_anyState = false;
+            for (const auto& kv : g_rows) if (kv.second.fx[kFxCasterState] || kv.second.fx[kFxTargetState]) g_anyState = true;
             PushProjectiles();
         }
 
@@ -267,6 +299,118 @@ namespace wxl::spellvisualextra
             float r = 0.0f;
             for (float v : fx.radius) r = std::max(r, v);
             return std::min(r, 100.0f);
+        }
+
+        // ------------------------------------------------------------------------------------------ visual effects
+        bool GhostApiOk()
+        {
+            const WxlApi* api = Api();
+            return WXL_API_HAS(api, ghostModelBoundsZ) && api->ghostSetEffects && api->ghostApply && api->ghostRelease && api->ghostParticleColor;
+        }
+
+        float IniFloat(const char* section, const char* key, float def)
+        {
+            char out[64] = {};
+            if (!Api()->iniGetString(section, key, out, sizeof(out))) return def;
+            float v = 0;
+            return csv::ParseFloat(out, v) ? v : def;
+        }
+
+        // Hands the core the library: the effects with their colors worked out. Empty when the module or Effects is off.
+        void PushEffects()
+        {
+            if (!GhostApiOk())
+            {
+                if (!g_fx.empty()) wxl::LogCat(kLog, "%s: %zu visual effect(s), but this core has no support for them: ignored", g_cfg.effectsFile.c_str(), g_fx.size());
+                return;
+            }
+            const float defPower = IniFloat("Ghost", "FresnelPower", 3.0f), defIntensity = IniFloat("Ghost", "FresnelIntensity", 1.5f);
+            std::vector<WxlGhostEffect> out;
+            if (g_cfg.enabled && g_cfg.effects)
+                for (const auto& kv : g_fx)
+                {
+                    const EffectRow& r = kv.second;
+                    WxlGhostEffect e = {};
+                    e.id = kv.first;
+                    e.alpha = static_cast<float>(r.transparency) / 100.0f;
+                    e.ramp = static_cast<float>(r.rampUp) / 100.0f;
+                    uint32_t argb = r.color ? Api()->ghostParticleColor(r.color, r.colorSlot, r.colorLevel) : 0xFFFFFFFFu;
+                    if (r.color && !argb)
+                    {
+                        wxl::LogCat(kLog, "%s: effect %u: color %u is not in ParticleColor.dbc: grayscale", g_cfg.effectsFile.c_str(), kv.first, r.color);
+                        argb = 0xFFFFFFFFu;
+                    }
+                    e.colorArgb = argb | 0xFF000000u;
+                    e.type = r.type ? WXL_GHOST_TYPE_FRESNEL : WXL_GHOST_TYPE_PLAIN;
+                    e.fresnelPower = r.fresnelPower >= 0.0f ? r.fresnelPower : defPower;
+                    e.fresnelIntensity = r.fresnelIntensity >= 0.0f ? r.fresnelIntensity : defIntensity;
+                    e.fadeMs = r.fadeMs;
+                    e.durationMs = r.durationMs;
+                    out.push_back(e);
+                }
+            Api()->ghostSetEffects(out.empty() ? nullptr : out.data(), static_cast<uint32_t>(out.size()));
+            Dbg("visual effects: %zu handed to the core", out.size());
+        }
+
+        void LoadEffects()
+        {
+            char path[1024] = {};
+            ResolvePath(g_cfg.effectsFile, path, sizeof(path));
+            g_fxStamp = FileStamp(path);
+            g_fx.clear();
+            if (g_fxStamp)
+            {
+                std::ifstream f(path, std::ios::binary);
+                const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                std::string problems;
+                const size_t n = ParseEffects(text, g_fx, problems);
+                size_t at = 0;
+                while (at < problems.size())
+                {
+                    const size_t eol = problems.find('\n', at);
+                    wxl::LogCat(kLog, "%s %s", g_cfg.effectsFile.c_str(), problems.substr(at, eol - at).c_str());
+                    if (eol == std::string::npos) break;
+                    at = eol + 1;
+                }
+                wxl::LogCat(kLog, "%s: %zu visual effect(s) (%s)", g_cfg.effectsFile.c_str(), n, path);
+            }
+            PushEffects();
+        }
+
+        bool FxUsable(uint32_t id, uint32_t spell)
+        {
+            if (g_fx.count(id)) return true;
+            if (wxl::LogThrottle("svx.fx.unknown", 6, 500))
+                wxl::LogCat(kLog, "%s: spell %u uses visual effect %u, which %s does not have: no effect", g_cfg.file.c_str(), spell, id, g_cfg.effectsFile.c_str());
+            return false;
+        }
+
+        // Puts effect `id` on `unit` until GhostsOff (or for `durationMs`); true when the core took it.
+        bool GhostOnOne(GhostH& h, uint64_t unit, uint32_t id, uint32_t spell, uint32_t durationMs)
+        {
+            if (!id || !unit || !g_cfg.enabled || !g_cfg.effects || !GhostApiOk() || !FxUsable(id, spell)) return false;
+            h.unit = unit;
+            h.token = g_nextToken++;
+            const int ok = Api()->ghostApply(unit, h.token, id, durationMs);
+            Dbg("visual effect %u of spell %u on %llx: %s", id, spell, static_cast<unsigned long long>(unit), ok ? "applied" : "REFUSED by the core");
+            return ok != 0;
+        }
+
+        void GhostOn(std::vector<GhostH>& track, uint64_t unit, uint32_t id, uint32_t spell)
+        {
+            GhostH h = {};
+            if (GhostOnOne(h, unit, id, spell, 0)) track.push_back(h);
+        }
+
+        void GhostOff(const GhostH& h)
+        {
+            if (GhostApiOk()) Api()->ghostRelease(h.unit, h.token);
+        }
+
+        void GhostsOff(std::vector<GhostH>& track)
+        {
+            for (const GhostH& h : track) GhostOff(h);
+            track.clear();
         }
 
         // ------------------------------------------------------------------------------------------ playing
@@ -323,17 +467,28 @@ namespace wxl::spellvisualextra
             track.clear();
         }
 
+        void ClearCast(CastState& c) { ClearPlayed(c.played); GhostsOff(c.ghosts); }
+        void ClearChannel(ChannelState& c) { ClearPlayed(c.played); GhostsOff(c.ghosts); }
+
+        void ClearState()
+        {
+            for (const StateFx& s : g_stateFx) GhostOff(s.h);
+            g_stateFx.clear();
+        }
+
         void ForgetAll()      // the world is being left: the effects are gone with their objects
         {
             g_casts.clear();
             g_channels.clear();
+            g_stateFx.clear();
             g_goPrimed = false;
         }
 
         void ClearAll()
         {
-            for (CastState& c : g_casts) ClearPlayed(c.played);
-            for (ChannelState& c : g_channels) ClearPlayed(c.played);
+            for (CastState& c : g_casts) ClearCast(c);
+            for (ChannelState& c : g_channels) ClearChannel(c);
+            ClearState();
             ForgetAll();
         }
 
@@ -344,7 +499,7 @@ namespace wxl::spellvisualextra
             return nullptr;
         }
 
-        void StartCastKits(const WxlSpellAreaCaster& c, const Row& row, CastState& st, bool wantUnit, bool wantArea)
+        void StartCastKits(const WxlSpellAreaCaster& c, const Row& row, CastState& st, bool wantUnit, bool wantArea, bool wantFx)
         {
             WxlSpellAreaPending p = {};
             if (!Api()->spellAreaPendingCast(c.guid, c.castSpell, &p))
@@ -357,11 +512,19 @@ namespace wxl::spellvisualextra
                 static_cast<unsigned long long>(c.guid), p.targetFlags, static_cast<unsigned long long>(p.objectTarget), dest ? "yes" : "no", p.dest[0], p.dest[1], p.dest[2],
                 row.precast, row.area);
 
+            // the unit the cast is aimed at; a cast with no target at all (a self buff, an area around the caster) is aimed at the caster
+            const uint64_t target = p.objectTarget ? p.objectTarget : (dest ? 0 : c.guid);
+
+            if (wantFx && !st.fxDone)
+            {
+                st.fxDone = true;
+                GhostOn(st.ghosts, c.guid, row.fx[kFxCasterPrecast], c.castSpell);
+                GhostOn(st.ghosts, target, row.fx[kFxTargetPrecast], c.castSpell);
+            }
+
             if (wantUnit && !st.unitDone)
             {
                 st.unitDone = true;
-                // the unit the cast is aimed at; a cast with no target at all (a self buff, an area around the caster) is aimed at the caster
-                const uint64_t target = p.objectTarget ? p.objectTarget : (dest ? 0 : c.guid);
                 if (!target) Dbg("spell %u: a ground cast has no unit target: no precast kit", c.castSpell);
                 else if (KitUsable(row.precast, c.castSpell))
                     PlayTracked(st.played, target, c.castSpell, row.precast, WXL_SPELLVISUAL_KIT_LOOP, nullptr, 0.0f, c.guid);
@@ -394,7 +557,8 @@ namespace wxl::spellvisualextra
             const Row* row = RowFor(c.castSpell);
             const bool wantUnit = g_cfg.precast && row && row->precast;
             const bool wantArea = g_cfg.area && row && row->area;
-            if (!wantUnit && !wantArea) return;
+            const bool wantFx = g_cfg.effects && row && (row->fx[kFxCasterPrecast] || row->fx[kFxTargetPrecast]);
+            if (!wantUnit && !wantArea && !wantFx) return;
 
             // The client leaves a unit's casting spell set until something clears it, so "casting" is "the cast bar has not run out":
             // a cast whose end time has passed is not in its precast any more, and its kits are taken off.
@@ -404,7 +568,7 @@ namespace wxl::spellvisualextra
             if (st && st->endMs && c.castStartMs >= st->endMs)    // the same spell cast again, after the earlier cast ended
             {
                 Dbg("spell %u of %llx: cast again: the earlier cast's kits are taken off first", c.castSpell, static_cast<unsigned long long>(c.guid));
-                ClearPlayed(st->played);
+                ClearCast(*st);
                 g_casts.erase(g_casts.begin() + (st - g_casts.data()));
                 st = nullptr;
             }
@@ -420,20 +584,22 @@ namespace wxl::spellvisualextra
             }
             st->endMs = c.castEndMs;                                // a pushback moves it
 
-            if ((st->unitDone || st->areaDone) && !CastStillPending(c))
+            if ((st->unitDone || st->areaDone || st->fxDone) && !CastStillPending(c))
             {
                 Dbg("spell %u of %llx: the client dropped the cast's targets: the cast is over", c.castSpell, static_cast<unsigned long long>(c.guid));
                 return;                                             // left unseen: cleared below
             }
             st->seen = g_pollId;
-            if ((wantUnit && !st->unitDone) || (wantArea && !st->areaDone)) StartCastKits(c, *row, *st, wantUnit, wantArea);
+            if ((wantUnit && !st->unitDone) || (wantArea && !st->areaDone) || (wantFx && !st->fxDone)) StartCastKits(c, *row, *st, wantUnit, wantArea, wantFx);
         }
 
         // ------------------------------------------------------------------------------------------ channel
         void HandleChannel(const WxlSpellAreaCaster& c, uint32_t nowMs)
         {
             const Row* row = RowFor(c.channelSpell);
-            if (!g_cfg.channel || !row || !row->channel) return;
+            const bool wantKit = g_cfg.channel && row && row->channel;
+            const bool wantFx = g_cfg.effects && row && (row->fx[kFxCasterChannel] || row->fx[kFxTargetChannel]);
+            if (!wantKit && !wantFx) return;
 
             // like a cast, a channel is over once its end time has passed, whatever the unit still says
             if (static_cast<int32_t>(nowMs - c.channelEndMs) >= 0) return;      // left unseen: cleared at the end of the poll
@@ -452,11 +618,16 @@ namespace wxl::spellvisualextra
             // the channel's target can arrive a moment after the channel itself, or change: the kit follows it
             if (!st->evaluated || st->target != c.channelObject)
             {
-                ClearPlayed(st->played);
+                ClearChannel(*st);
                 st->evaluated = true;
                 st->target = c.channelObject;
                 Dbg("spell %u of %llx: channel target %llx, channel kit %u", c.channelSpell, static_cast<unsigned long long>(c.guid), static_cast<unsigned long long>(st->target), row->channel);
-                if (st->target && KitUsable(row->channel, c.channelSpell))
+                if (wantFx)
+                {
+                    GhostOn(st->ghosts, c.guid, row->fx[kFxCasterChannel], c.channelSpell);
+                    GhostOn(st->ghosts, st->target, row->fx[kFxTargetChannel], c.channelSpell);
+                }
+                if (wantKit && st->target && KitUsable(row->channel, c.channelSpell))
                     PlayTracked(st->played, st->target, c.channelSpell, row->channel, WXL_SPELLVISUAL_KIT_LOOP, nullptr, 0.0f);
             }
         }
@@ -476,9 +647,9 @@ namespace wxl::spellvisualextra
 
             // whatever was not seen casting or channeling this time has ended, or its caster is gone: take its kits off
             for (size_t i = g_casts.size(); i-- > 0;)
-                if (g_casts[i].seen != g_pollId) { ClearPlayed(g_casts[i].played); g_casts.erase(g_casts.begin() + static_cast<std::ptrdiff_t>(i)); }
+                if (g_casts[i].seen != g_pollId) { ClearCast(g_casts[i]); g_casts.erase(g_casts.begin() + static_cast<std::ptrdiff_t>(i)); }
             for (size_t i = g_channels.size(); i-- > 0;)
-                if (g_channels[i].seen != g_pollId) { ClearPlayed(g_channels[i].played); g_channels.erase(g_channels.begin() + static_cast<std::ptrdiff_t>(i)); }
+                if (g_channels[i].seen != g_pollId) { ClearChannel(g_channels[i]); g_channels.erase(g_channels.begin() + static_cast<std::ptrdiff_t>(i)); }
         }
 
         // ------------------------------------------------------------------------------------------ cast (spell go)
@@ -487,9 +658,22 @@ namespace wxl::spellvisualextra
             if (e.casterIsPlayer ? !g_cfg.own : !g_cfg.others) return;
             if (static_cast<int32_t>(nowMs - e.atMs) > static_cast<int32_t>(kGoMaxAgeMs)) return;
             const Row* row = RowFor(e.spellId);
-            if (!g_cfg.cast || !row || !row->cast || !KitUsable(row->cast, e.spellId)) return;
+            const bool wantKit = g_cfg.cast && row && row->cast && KitUsable(row->cast, e.spellId);
+            const bool wantFx = g_cfg.effects && row && (row->fx[kFxCasterCast] || row->fx[kFxTargetCast]);
+            if (!wantKit && !wantFx) return;
 
             const uint32_t count = std::min<uint32_t>(std::min<uint32_t>(e.hitCount, WXL_SPELLVISUAL_MAX_HITS), static_cast<uint32_t>(g_cfg.maxTargets));
+
+            if (wantFx)      // each lasts its own DurationMs (the core ends it, with its fade); nothing to remember
+            {
+                auto lastsMs = [&](uint32_t id) { auto it = g_fx.find(id); return it != g_fx.end() && it->second.durationMs ? it->second.durationMs : kDefaultCastFxMs; };
+                GhostH h = {};
+                if (row->fx[kFxCasterCast]) GhostOnOne(h, e.casterGuid, row->fx[kFxCasterCast], e.spellId, lastsMs(row->fx[kFxCasterCast]));
+                if (row->fx[kFxTargetCast])
+                    for (uint32_t i = 0; i < count; ++i) GhostOnOne(h, e.hit[i], row->fx[kFxTargetCast], e.spellId, lastsMs(row->fx[kFxTargetCast]));
+            }
+            if (!wantKit) return;
+
             Dbg("spell %u went off: %u unit(s) hit, the cast kit %u goes on %u of them", e.spellId, e.hitCount, row->cast, count);
             for (uint32_t i = 0; i < count; ++i)
             {
@@ -527,6 +711,38 @@ namespace wxl::spellvisualextra
             }
         }
 
+        // ------------------------------------------------------------------------------------------ state (auras)
+        // The units that carry an aura of a spell with a State effect get it (TargetStateEffect), and so do the units that cast such an aura
+        // (CasterStateEffect). An effect goes when the aura has not been seen on the unit for a poll.
+        void TouchState(uint64_t unit, uint32_t spell, int kind, uint32_t fxId)
+        {
+            if (!unit || !fxId) return;
+            for (StateFx& s : g_stateFx)
+                if (s.unit == unit && s.spell == spell && s.kind == kind) { s.seen = g_stateId; return; }
+            StateFx s = { unit, spell, kind, {}, g_stateId };
+            if (GhostOnOne(s.h, unit, fxId, spell, 0)) g_stateFx.push_back(s);
+        }
+
+        void PollState(uint32_t nowMs)
+        {
+            if (!g_anyState || !g_cfg.effects || !GhostApiOk() || !WXL_API_HAS(Api(), ghostAuraHolders)) return;
+            if (nowMs - g_lastStatePoll < kStatePollMs) return;
+            g_lastStatePoll = nowMs;
+
+            static WxlGhostAuraHolder holders[kMaxAuraHolders];
+            const uint32_t n = Api()->ghostAuraHolders(nullptr, 0, holders, kMaxAuraHolders);
+            ++g_stateId;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                const Row* row = RowFor(holders[i].spellId);
+                if (!row || !row->effects) continue;
+                TouchState(holders[i].unit, holders[i].spellId, 0, row->fx[kFxTargetState]);
+                if (holders[i].caster) TouchState(holders[i].caster, holders[i].spellId, 1, row->fx[kFxCasterState]);
+            }
+            for (size_t i = g_stateFx.size(); i-- > 0;)
+                if (g_stateFx[i].seen != g_stateId) { GhostOff(g_stateFx[i].h); g_stateFx.erase(g_stateFx.begin() + static_cast<std::ptrdiff_t>(i)); }
+        }
+
         // ------------------------------------------------------------------------------------------ the tick
         // Reads the ini and the sidecar again whenever they are saved; looks once a second.
         void CheckFiles()
@@ -538,6 +754,10 @@ namespace wxl::spellvisualextra
             ResolvePath(g_cfg.file, path, sizeof(path));
             if (FileStamp(path) != g_csvStamp) reload = true;
             if (reload) LoadSidecar();
+
+            char fxPath[1024] = {};
+            ResolvePath(g_cfg.effectsFile, fxPath, sizeof(fxPath));
+            if (reload || FileStamp(fxPath) != g_fxStamp) LoadEffects();       // the ini (Effects, the Fresnel defaults) and the library file
         }
 
         void OnTick(void*, uint32_t nowMs, uint32_t reset)
@@ -548,16 +768,18 @@ namespace wxl::spellvisualextra
 
             if (!g_cfg.enabled)
             {
-                if (!g_casts.empty() || !g_channels.empty()) ClearAll();   // switched off while kits were up: take them off
+                if (!g_casts.empty() || !g_channels.empty() || !g_stateFx.empty()) ClearAll();   // switched off while kits were up: take them off
                 return;
             }
+            if (!g_cfg.effects && !g_stateFx.empty()) ClearState();
 
-            if (g_rows.empty() && g_casts.empty() && g_channels.empty()) return;     // no sidecar: nothing to look at
+            if (g_rows.empty() && g_casts.empty() && g_channels.empty() && g_stateFx.empty()) return;     // no sidecar: nothing to look at
             if (nowMs - g_lastPoll < static_cast<uint32_t>(g_cfg.pollMs)) return;
             g_lastPoll = nowMs;
 
             PollCasters(nowMs);
             PollGo(nowMs);
+            PollState(nowMs);
         }
     }
 
@@ -568,6 +790,7 @@ namespace wxl::spellvisualextra
         LoadConfig();
         g_iniStamp = api->iniStamp ? api->iniStamp() : 0;
         LoadSidecar();
+        LoadEffects();
         g_loaded = true;
         g_started = true;
         api->setSpellVisualTicker(&OnTick, nullptr);
@@ -579,6 +802,7 @@ namespace wxl::spellvisualextra
         const WxlApi* api = Api();
         if (api && api->setSpellVisualTicker) api->setSpellVisualTicker(nullptr, nullptr);
         if (api && WXL_API_HAS(api, spellVisualSetProjectiles)) api->spellVisualSetProjectiles(nullptr, 0);   // the spells go off as the client always did
+        if (api && GhostApiOk()) { ClearState(); api->ghostSetEffects(nullptr, 0); }                          // and the units lose their effects
         // no clearing here: at exit the objects the kits live on may already be gone, and a kit that stays is not a harm
         g_casts.clear();
         g_channels.clear();

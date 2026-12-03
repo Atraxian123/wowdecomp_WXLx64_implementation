@@ -69,6 +69,24 @@ namespace wxl::api::model
         }
     }
 
+    bool BoundsZ(void* instance, float* minZ, float* maxZ)
+    {
+        const CM2Model* model = static_cast<const CM2Model*>(instance);
+        if (!model || !minZ || !maxZ) return false;
+        CM2Shared* shared = nullptr;
+        uint32_t sharedFlags = 0;
+        const M2Data* hdr = nullptr;
+        CAaBox box;
+        if (!SafeCopy(&shared, &model->m_shared, sizeof(shared)) || !shared) return false;
+        if (!SafeCopy(&sharedFlags, &shared->m_flags, 4) || !(sharedFlags & 1u)) return false;     // loaded and parsed
+        if (!SafeCopy(&hdr, &shared->m_data, sizeof(hdr)) || !hdr) return false;
+        if (!SafeCopy(&box, &hdr->m_bounds.m_extent, sizeof(box))) return false;
+        if (!(box.t.z > box.b.z)) return false;
+        *minZ = box.b.z;
+        *maxZ = box.t.z;
+        return true;
+    }
+
     int ReadInstance(void* instance, WxlInstanceView* out)
     {
         if (!out || out->structSize < sizeof(WxlInstanceView)) return WXL_READ_NO_MODEL;

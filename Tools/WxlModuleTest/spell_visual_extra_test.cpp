@@ -116,6 +116,24 @@ namespace
     int g_projPushes = 0;
     void ApiSetProjectiles(const WxlSpellVisualProjectile* rows, uint32_t count) { g_projRows.assign(rows, rows + count); ++g_projPushes; }
 
+    // the ghost effects the module asks of the core
+    struct GhostCall { int kind; uint64_t unit; uint32_t token, id, dur; };     // kind 0 = apply, 1 = release
+    std::vector<GhostCall> g_ghost;
+    std::vector<WxlGhostEffect> g_ghostLib;
+    std::vector<WxlGhostAuraHolder> g_holders;
+    int g_ghostLibPushes = 0;
+    void ApiGhostSet(const WxlGhostEffect* e, uint32_t n) { g_ghostLib.clear(); for (uint32_t i = 0; e && i < n; ++i) g_ghostLib.push_back(e[i]); ++g_ghostLibPushes; }
+    int ApiGhostApply(uint64_t unit, uint32_t token, uint32_t id, uint32_t dur) { g_ghost.push_back({ 0, unit, token, id, dur }); return 1; }
+    void ApiGhostRelease(uint64_t unit, uint32_t token)
+    {
+        uint32_t id = 0;
+        for (const auto& c : g_ghost) if (c.kind == 0 && c.unit == unit && c.token == token) id = c.id;
+        g_ghost.push_back({ 1, unit, token, id, 0 });
+    }
+    uint32_t ApiGhostColor(uint32_t id, uint32_t slot, uint32_t level) { return id == 5 && slot == 0 ? 0x80112233u + level : 0u; }
+    uint32_t ApiGhostAuras(const uint32_t*, uint32_t, WxlGhostAuraHolder* out, uint32_t max) { uint32_t n = 0; for (const auto& h : g_holders) if (n < max) out[n++] = h; return n; }
+    int ApiGhostBounds(void*, float*, float*) { return 0; }
+
     WxlApi MakeApi()
     {
         WxlApi a = {};
@@ -126,6 +144,8 @@ namespace
         a.spellAreaCasters = ApiCasters; a.spellAreaPendingCast = ApiPending; a.spellAreaEffects = ApiEffects; a.spellAreaObjectPose = ApiPose;
         a.spellVisualIds = ApiVisualIds; a.spellVisualKitExists = ApiKitExists; a.spellVisualPlayKit = ApiPlay; a.spellVisualClearKit = ApiClear;
         a.spellVisualGoEvents = ApiGoEvents; a.setSpellVisualTicker = ApiSetTicker; a.spellVisualClearKitEx = ApiClearEx; a.spellVisualSetProjectiles = ApiSetProjectiles;
+        a.ghostSetEffects = ApiGhostSet; a.ghostApply = ApiGhostApply; a.ghostRelease = ApiGhostRelease; a.ghostParticleColor = ApiGhostColor;
+        a.ghostAuraHolders = ApiGhostAuras; a.ghostModelBoundsZ = ApiGhostBounds;
         return a;
     }
 
@@ -549,6 +569,95 @@ int main(int argc, char** argv)
     Check(HasPlay(2, 77, WXL_SPELLVISUAL_KIT_LOOP), "the sidecar was saved: the new row is used without a restart");
     g_casters.clear(); Tick();
 
+    // 14b. visual effects: the library, and the eight moments
+    std::printf("visual effects\n");
+    {
+        auto applied = [&](uint64_t unit, uint32_t id) { for (const auto& c : g_ghost) if (c.kind == 0 && c.unit == unit && c.id == id) return true; return false; };
+        auto released = [&](uint64_t unit, uint32_t id) { for (const auto& c : g_ghost) if (c.kind == 1 && c.unit == unit && c.id == id) return true; return false; };
+        auto appliedCount = [&]() { int n = 0; for (const auto& c : g_ghost) if (c.kind == 0) ++n; return n; };
+        auto lib = [&](uint32_t id) -> const WxlGhostEffect* { for (const auto& e : g_ghostLib) if (e.id == id) return &e; return nullptr; };
+
+        mkdir("WXL", 0755);
+        { std::ofstream f("WXL/VisualEffectsExtra.csv", std::ios::binary | std::ios::trunc);
+          f << "ID;StateTransparency;AlphaRampUp;Color;ColorLevel;EffectType;FadeMs;DurationMs\n1;40;60;5;1;1;300;\n2;70;;;;0;;1500\n3;50;;99;;;;\n"; }
+        WriteCsv("ID;CasterPrecastEffect;TargetPrecastEffect;CasterCastEffect;TargetCastEffect;CasterChannelEffect;TargetChannelEffect;CasterStateEffect;TargetStateEffect\n5;1;2;2;1;1;2;1;2\n");
+        Tick(1200);
+
+        Check(g_ghostLib.size() == 3 && lib(1) && lib(2) && lib(3), "the effect library is handed to the core");
+        Check(lib(1) && lib(1)->alpha > 0.399f && lib(1)->alpha < 0.401f && lib(1)->ramp > 0.599f && lib(1)->ramp < 0.601f && lib(1)->type == WXL_GHOST_TYPE_FRESNEL && lib(1)->fadeMs == 300,
+              "effect 1: 40% opaque, the ramp over 60% of the height, Fresnel, 300 ms fade");
+        Check(lib(1) && lib(1)->colorArgb == 0xFF112234u, "its color: ParticleColor 5, level 1 (the middle color), made opaque");
+        Check(lib(1) && lib(1)->fresnelPower == 3.0f && lib(1)->fresnelIntensity == 1.5f, "the Fresnel defaults when the cells are empty");
+        Check(lib(2) && lib(2)->alpha > 0.699f && lib(2)->alpha < 0.701f && lib(2)->type == WXL_GHOST_TYPE_PLAIN && lib(2)->durationMs == 1500 && lib(2)->colorArgb == 0xFFFFFFFFu && lib(2)->ramp == 0.0f,
+              "effect 2: 70% opaque, plain, 1500 ms duration, no color is white");
+        Check(lib(3) && lib(3)->colorArgb == 0xFFFFFFFFu && LogHas("color 99 is not in ParticleColor.dbc"), "a color that the DBC does not have: grayscale, and it is said");
+
+        // precast: the caster's and the target's effect while the cast runs
+        std::printf("  precast\n");
+        g_casters = { Caster(1, 100) };
+        WxlSpellAreaPending fp = {}; fp.objectTarget = 2;
+        g_pending[1] = fp;
+        g_ghost.clear(); Reset(); Tick();
+        Check(appliedCount() == 2 && applied(1, 1) && applied(2, 2), "CasterPrecastEffect 1 on the caster, TargetPrecastEffect 2 on the target");
+        Tick(); Tick();
+        Check(appliedCount() == 2, "applied once per cast, not once per poll");
+        g_casters.clear(); Tick();
+        Check(released(1, 1) && released(2, 2), "the cast ended: both effects released");
+
+        // cast: spell go
+        std::printf("  cast\n");
+        { WxlSpellVisualGoEvent e = {};
+          e.sequence = 100; e.casterGuid = 1; e.spellId = 100; e.atMs = g_now; e.hitCount = 2; e.hit[0] = 7; e.hit[1] = 8;
+          g_go.push_back(e); }
+        g_ghost.clear(); Tick();
+        Check(applied(1, 2) && applied(7, 1) && applied(8, 1), "CasterCastEffect on the caster, TargetCastEffect on every unit hit");
+        bool durOk = true;
+        for (const auto& c : g_ghost) if (c.kind == 0) durOk = durOk && (c.id == 2 ? c.dur == 1500 : c.dur == 3000);
+        Check(durOk, "a cast effect lasts its DurationMs (3000 ms when the library gives none)");
+
+        // channel
+        std::printf("  channel\n");
+        g_casters = { Caster(1, 0, 100, 3) };
+        g_ghost.clear(); Tick();
+        Check(appliedCount() == 2 && applied(1, 1) && applied(3, 2), "CasterChannelEffect on the caster, TargetChannelEffect on the channel's target");
+        g_casters.clear(); Tick();
+        Check(released(1, 1) && released(3, 2), "the channel ended: both released");
+
+        // state: auras
+        std::printf("  state\n");
+        g_holders = { { 9, 1, 100, 0 } };
+        g_ghost.clear(); Tick(300);
+        Check(appliedCount() == 2 && applied(9, 2) && applied(1, 1), "TargetStateEffect on the unit that has the aura, CasterStateEffect on who cast it");
+        Tick(300); Tick(300);
+        Check(appliedCount() == 2, "applied once while the aura stays");
+        g_holders.clear(); Tick(300);
+        Check(released(9, 2) && released(1, 1), "the aura is gone: both released");
+
+        // an effect id the library does not have
+        WriteCsv("ID;TargetPrecastEffect\n5;42\n");
+        Tick(1200);
+        g_casters = { Caster(1, 100) };
+        g_pending[1] = fp;
+        g_ghost.clear(); Reset(); Tick();
+        Check(appliedCount() == 0 && LogHas("visual effect 42"), "an effect id that is not in the library: none, and it is said");
+        g_casters.clear(); Tick();
+
+        // Effects=0
+        WriteCsv("ID;TargetPrecastEffect\n5;2\n");
+        Tick(1200);
+        const int pushes = g_ghostLibPushes;
+        g_ini["Effects"] = 0; ++g_iniStamp; Tick(1200);
+        Check(g_ghostLibPushes > pushes && g_ghostLib.empty(), "Effects=0: the core's library is emptied");
+        g_casters = { Caster(1, 100) };
+        g_pending[1] = fp;
+        g_ghost.clear(); Reset(); Tick();
+        Check(appliedCount() == 0, "and no effect is applied");
+        g_casters.clear(); Tick();
+        g_ini.erase("Effects"); ++g_iniStamp; Tick(1200);
+        Check(g_ghostLib.size() == 3, "Effects=1 again: the library is back");
+        std::remove("WXL/VisualEffectsExtra.csv");
+    }
+
     // 15. a missing sidecar
     std::remove("WXL/SpellVisualExtra.csv");
     g_log.clear();
@@ -560,6 +669,7 @@ int main(int argc, char** argv)
     if (shutdown) shutdown();
     Check(g_tick == nullptr, "shutdown removes the tick");
     Check(g_projRows.empty(), "shutdown empties the second projectile table");
+    Check(g_ghostLib.empty(), "shutdown empties the effect library of the core");
 
     std::printf(g_failed ? "\n%d FAILED\n" : "\nall passed\n", g_failed);
     return g_failed ? 1 : 0;

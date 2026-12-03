@@ -71,6 +71,7 @@ namespace wxl::events
         OnWorldEnter,    // the world/map finished loading, in-world   (WorldEnterArgs)
         OnWorldLeave,    // the world/map is being torn down           (WorldLeaveArgs)
         OnBeforeHostLaunch, // the DLL is about to launch the asset host (HostLaunchArgs)
+        OnM2BatchDrawPre, // one M2 triangle batch is about to draw; a subscriber may stop the native draw (M2BatchDrawPreArgs)
         Count
     };
 
@@ -131,6 +132,11 @@ namespace wxl::events
         uint32_t startIndex;
         uint32_t primCount;
     };
+    /**
+     * @brief Args for OnM2BatchDrawPre, fired just BEFORE the native draw of an M2 batch. Setting *skip stops that draw; OnM2BatchDraw
+     *        still follows with the same parameters and the buffers bound, so the subscriber that skipped it draws the batch itself.
+     */
+    struct M2BatchDrawPreArgs { void* device; void* model; bool* skip; };
     /**
      * @brief Args for OnM2SetupBatchAlpha, fired just after the native setter chose the alpha-test
      *        reference from the blend mode; a subscriber may re-push the reference

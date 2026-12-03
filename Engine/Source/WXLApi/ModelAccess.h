@@ -10,6 +10,9 @@
 
 namespace wxl::api::model
 {
+    /// The lowest and highest z of the model's bounding box (model space), read with the same guards as the rest. False when it is not loaded.
+    bool BoundsZ(void* instance, float* minZ, float* maxZ);
+
     int ReadInstance(void* instance, WxlInstanceView* out);
     int ReadBones(void* instance, uint32_t count, float* palette, int16_t* parents, float* pivots);
     int WritePalette(void* instance, const float* palette, uint32_t count);

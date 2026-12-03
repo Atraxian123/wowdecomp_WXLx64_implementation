@@ -1,6 +1,6 @@
 # Spell visual extra (`wxl_spellvisualextra.dll`)
 
-Draws **extra spell visual kits on the targets of a spell**, from a sidecar file, without touching the DBCs. The client plays a spell's
+Draws **extra spell visual kits on the targets of a spell**, and **ghost effects on the units of a spell**, from sidecar files, without touching the DBCs. The client plays a spell's
 visuals as *kits*: `SpellVisual.dbc` points to `SpellVisualKit.dbc` rows by moment (precast, cast, state ...), and each kit points to
 `SpellVisualEffectName.dbc` rows that name a model and its scale. The client already draws a spell's own kits on its **caster** and
 its impact kit on the targets. This module adds kits on the **targets** at moments the DBC has no column for.
@@ -22,6 +22,14 @@ Put it in `<client folder>\WXL\` (or beside the client executable). It is read a
 | `SecondCastKit` | once | when the spell goes off, when the second projectile is also played | optional: on the **caster**, **instead of** the visual's own `CastKit`; empty = the visual's own cast kit plays |
 | `SecondProjectileMotion` | (no kit) | the motion function the second projectile flies with | optional: a `SpellMissileMotion.dbc` id; empty or 0 = the first projectile's own motion function |
 | `ProjectileFlags` | | | `0` both projectiles every time, `1` take turns, `2` pick at random |
+| `CasterPrecastEffect` | looping | while the caster is precasting | a **visual effect** (see below) on the **caster** |
+| `CasterCastEffect` | for its `DurationMs` | when the spell goes off | a visual effect on the **caster** |
+| `CasterChannelEffect` | looping | while the caster channels | a visual effect on the **caster** |
+| `CasterStateEffect` | looping | while a visible unit carries an aura of the spell | a visual effect on **whoever cast that aura** |
+| `TargetPrecastEffect` | looping | while the caster is precasting | a visual effect on the **target of the cast** |
+| `TargetCastEffect` | for its `DurationMs` | when the spell goes off | a visual effect on **every unit the spell hit** |
+| `TargetChannelEffect` | looping | while the caster channels | a visual effect on the **target of the channel** |
+| `TargetStateEffect` | looping | while the unit carries an aura of the spell | a visual effect on **the unit that has the aura** |
 
 Each kit column holds a `SpellVisualKit.dbc` id; **0 or empty means no kit**. A row whose kit columns are all empty is ignored.
 The file may have a header line (names in any order and any case, `Target_Precast_Kit` works too) or none (then the order is the one
@@ -138,6 +146,41 @@ The last row makes the spell's two projectiles fly together, the second one with
 precast and kit 5301 when the spell goes off, instead of the visual's own precast and cast kits. On the other casts, and for any of the two
 kits left empty, the visual's own kit plays.
 
+## Visual effects: `VisualEffectsExtra.csv`
+
+The eight `...Effect` columns do not name a kit but a **visual effect** from a second sidecar, `<client folder>\WXL\VisualEffectsExtra.csv`
+(`[SpellVisualExtra] EffectsFile` changes the name; read again whenever it is saved). It is a library: one effect is defined once and any
+spell visual can use it at any moment, so a look is tuned in one place. An effect turns the model of the unit it is on into a **ghost**:
+translucent, in one color, with an unlit sheen on its edges, fading toward the bottom. The drawing is done by the `wxl_ghost` module
+(`Engine/Source/WXLModules/Ghost/README.md`); this module only says which unit has which effect, and when.
+
+| Column | Meaning |
+|---|---|
+| `ID` | The id the `...Effect` columns use (a whole number above 0). |
+| `StateTransparency` | The opacity of the model once ramped up, in percent (1 to 100). Empty or 0 = 100. |
+| `AlphaRampUp` | The percent of the model's height, from the bottom, over which the opacity rises from 0 to `StateTransparency`: the lower part of the model is the more transparent. Empty or 0 = no ramp, one opacity all over. |
+| `Color` | A `ParticleColor.dbc` id: the color the grayscale texture is tinted with, and the color of the sheen. Empty or 0 = white (a plain grayscale). |
+| `ColorLevel` | Which color of the row: 0 start, 1 middle, 2 end. Empty = 0. |
+| `ColorSlot` | Optional: which of the row's three color slots (0 to 2). Empty = 0. A `ParticleColor.dbc` row holds three slots, each with a start, middle and end color. |
+| `EffectType` | `0` (or empty): the ghost, with no sheen. `1`: plus the Fresnel sheen, an unlit glow on the polygons that turn away from the camera, at the edges of the model. |
+| `FresnelPower` | How tight the sheen hugs the edges (higher = thinner). Empty = `[Ghost] FresnelPower` (3.0). |
+| `FresnelIntensity` | How bright the sheen is. Empty = `[Ghost] FresnelIntensity` (1.5). |
+| `FadeMs` | The effect fades in over this time when it starts and out when it ends. Empty = no fade. |
+| `DurationMs` | For a **cast** effect (which has no natural end): how long it lasts. Empty = 3000. The other moments last as long as the cast, channel or aura. |
+
+The file reads like `SpellVisualExtra.csv`: a header in any order (or none, then the order above), `;` `,` or a tab, `#` and `//` comments, decimal
+or `0x` numbers; a bad cell is read as empty and named in `WXL.log`; `FresnelPower` and `FresnelIntensity` are plain decimal numbers (`1.5`). Values out
+of range are brought back (and said). A row of `SpellVisualExtra.csv` is kept when any of its kit, projectile **or effect** cells is filled in.
+
+**Who gets it.** `Caster...` is the casting unit; `Target...` is the unit the same-named kit goes on (the cast's target, every unit hit, the channel's
+target). The effect applies to the **whole unit**, its model tree: a mounted player's mount, rider and gear all become the ghost. The two `State` columns
+follow **auras**: every visible unit with an aura of the spell gets `TargetStateEffect`, and whoever cast that aura gets `CasterStateEffect` for as
+long as some visible unit still has it (looked at four times a second; the auras of units that are not visible are not known to the client).
+**Several effects on one unit:** the one that started last shows, and the one before it comes back when that ends; effects do not blend. A unit
+has one ghost state at a time. `Own`, `Others`, `Enabled` and `MaxTargets` apply as for the kits (`Own` and `Others` not to the `State` columns).
+
+An unknown effect id (not in `VisualEffectsExtra.csv`) draws nothing and is logged. `[SpellVisualExtra] Effects=0` turns all the effects off.
+
 ## Settings (`WXL\WXLSetup.ini`)
 
 ```ini
@@ -153,6 +196,8 @@ Area=1               ; TargetPrecastAreaKit
 PollMs=33            ; how often the casting units are looked at
 MaxEffects=64        ; looping kits drawn at the same time; more are skipped (logged)
 MaxTargets=16        ; units one cast's cast kit is drawn on
+Effects=1             ; 0 = no visual effects (the eight ...Effect columns and VisualEffectsExtra.csv)
+EffectsFile=VisualEffectsExtra.csv
 Projectiles=1         ; 0 = no second projectiles (the spells go off as the client always did)
 BirthAnimation=1     ; 1 = a looping kit's models play their birth animation, then hold or stand on a loop; 0 = they just stand
 DecayOnClear=1       ; 1 = a kit's model plays its decay animation when the kit is taken off; 0 = it vanishes at once
@@ -203,6 +248,10 @@ kit `play kit N ...: handed to the client` or `REFUSED` with the reason on the l
 * **`kit ... is not in SpellVisualKit.dbc`**: the id is wrong for this client's DBC.
 
 ## How it fits the client
+
+The visual effects use nine more members (`ghostSetEffects`, `ghostApply`, `ghostRelease`, `ghostParticleColor`, `ghostAuraHolders` and the ones the renderer
+module uses), implemented in `Engine/Source/WXLApi/GhostHost.cpp` over the engine-free `GhostTable.h`. `Tools/WxlModuleTest/run_ghost_tests.sh` tests the
+table and the effect library's parser; the module test covers the eight moments.
 
 The module is a DLL built against `Engine/Source/WXL/Sdk` only. It reads what the spell area module reads (`spellAreaCasters`,
 `spellAreaPendingCast`, `spellAreaEffects`, `spellAreaObjectPose`) and uses six more members of the API table

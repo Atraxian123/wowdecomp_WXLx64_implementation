@@ -9,6 +9,10 @@
 
 namespace wxl::events
 {
+    static std::atomic<bool> s_ghostActive{false};
+
+    void SetGhostRendererActive(bool active) { s_ghostActive.store(active, std::memory_order_relaxed); }
+
     bool BlendedM2BatchesWanted()
     {
         // Looked at again whenever the ini changes (a save, or a console override). The check is an atomic load.
@@ -20,6 +24,6 @@ namespace wxl::events
             wanted.store(wxl::ini::GetInt("Outline", "TransparentUnits", 0) != 0, std::memory_order_relaxed);
             seen.store(gen, std::memory_order_release);
         }
-        return wanted.load(std::memory_order_relaxed);
+        return wanted.load(std::memory_order_relaxed) || s_ghostActive.load(std::memory_order_relaxed);
     }
 }

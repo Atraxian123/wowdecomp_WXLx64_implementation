@@ -3153,7 +3153,16 @@ void CGxDeviceD3d9Ex::Draw(CGxBatch* batch, int32_t count) {
 
     if (count) {
         uint32_t primCount = this->PrimCalcCount(batch->m_primType, batch->m_count);
-        this->m_d3dDevice->DrawIndexedPrimitive(s_primitiveConversion[batch->m_primType], baseVertexIndex, batch->m_minIndex, batch->m_maxIndex - batch->m_minIndex + 1, batch->m_start + (this->m_primIndexBuf->m_index >> 1), primCount);
+        // WXL: an M2 batch is about to draw; a subscriber (the ghost renderer) may take the draw over: it sets the flag, the native draw is not
+        // issued, and OnM2BatchDraw below still follows so it can draw the batch itself with the buffers bound.
+        bool wxlSkipDraw = false;
+        if (void* wxlPreModel = wxl::events::CurrentM2Model()) {
+            wxl::events::EmitIfAny(wxl::events::Event::OnM2BatchDrawPre, wxl::events::M2BatchDrawPreArgs{ this->m_d3dDevice, wxlPreModel, &wxlSkipDraw });
+        }
+
+        if (!wxlSkipDraw) {
+            this->m_d3dDevice->DrawIndexedPrimitive(s_primitiveConversion[batch->m_primType], baseVertexIndex, batch->m_minIndex, batch->m_maxIndex - batch->m_minIndex + 1, batch->m_start + (this->m_primIndexBuf->m_index >> 1), primCount);
+        }
 
         // WXL: an M2 batch just drew with its buffers still bound; subscribers may re-issue it (unit outline).
         if (void* wxlModel = wxl::events::CurrentM2Model()) {

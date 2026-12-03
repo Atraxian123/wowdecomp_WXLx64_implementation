@@ -1,0 +1,60 @@
+// Host test of VisualEffectsExtra.csv's parser and of the effect columns of SpellVisualExtra.csv. No engine.
+// Build and run: Tools/WxlModuleTest/run_ghost_tests.sh
+#include "Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h"
+
+#include <cstdio>
+
+using namespace wxl::spellvisualextra;
+
+static int g_fail = 0;
+static void Check(bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++g_fail; }
+
+int main()
+{
+    EffectTable t;
+    std::string prob;
+
+    std::printf("effect library\n");
+    size_t n = ParseEffects("ID;StateTransparency;AlphaRampUp;Color;ColorLevel;EffectType\n1;40;60;5;1;1\n2;;;;;\n", t, prob);
+    Check(n == 2 && t.count(1) && t.count(2), "two effects");
+    Check(t[1].transparency == 40 && t[1].rampUp == 60 && t[1].color == 5 && t[1].colorLevel == 1 && t[1].type == 1 && t[1].colorSlot == 0, "the cells are read");
+    Check(t[2].transparency == 100 && t[2].rampUp == 0 && t[2].color == 0 && t[2].type == 0 && t[2].fresnelPower < 0 && t[2].fadeMs == 0, "an empty row is the plain defaults");
+
+    n = ParseEffects("ID;EffectType;ColorSlot;FresnelPower;FresnelIntensity;FadeMs;DurationMs;Color\n7;1;2;3.5;0.75;300;2500;9\n", t, prob);
+    Check(n == 1 && t[7].colorSlot == 2 && t[7].fresnelPower == 3.5f && t[7].fresnelIntensity == 0.75f && t[7].fadeMs == 300 && t[7].durationMs == 2500 && t[7].color == 9, "columns by name, in any order, the optional ones too");
+
+    n = ParseEffects("1;50;20;3;2;0\n", t, prob);
+    Check(n == 1 && t[1].transparency == 50 && t[1].rampUp == 20 && t[1].color == 3 && t[1].colorLevel == 2 && t[1].colorSlot == 0, "no header: the columns in the order of the documentation");
+
+    n = ParseEffects("ID;StateTransparency;ColorLevel;EffectType;AlphaRampUp\n1;150;5;9;250\n", t, prob);
+    Check(n == 1 && t[1].transparency == 100 && t[1].colorLevel == 0 && t[1].type == 0 && t[1].rampUp == 100, "out of range values are brought back");
+    Check(prob.find("StateTransparency above 100") != std::string::npos && prob.find("ColorLevel") != std::string::npos && prob.find("EffectType 9") != std::string::npos, "and said so");
+
+    n = ParseEffects("ID;StateTransparency;FresnelPower\n0;50;1\nx;50;1\n3;abc;1.x\n4;30;2\n", t, prob);
+    Check(n == 2 && t.count(3) && t.count(4) && !t.count(0), "ids that are not numbers above 0 skip the row");
+    Check(t[3].transparency == 100 && t[3].fresnelPower < 0 && prob.find("'abc'") != std::string::npos && prob.find("'1.x'") != std::string::npos, "bad cells are read as empty and named");
+
+    n = ParseEffects("# a comment\n\nID,StateTransparency\n1,30\n", t, prob);
+    Check(n == 1 && t[1].transparency == 30, "comments, blank lines and a comma separated file");
+    n = ParseEffects("Name;StateTransparency\n1;30\n", t, prob);
+    Check(n == 0 && prob.find("no ID column") != std::string::npos, "a header with no ID column ignores the file");
+
+    std::printf("SpellVisualExtra.csv effect columns\n");
+    RowTable r;
+    n = ParseSidecar("ID;TargetPrecastKit;ProjectileFlags;CasterPrecastEffect;CasterCastEffect;CasterChannelEffect;CasterStateEffect;TargetPrecastEffect;TargetCastEffect;TargetChannelEffect;TargetStateEffect\n"
+                     "10;0;;1;2;3;4;5;6;7;8\n11;0;;;;;;;;;\n12;22;;;;;;9;;;\n", r, prob);
+    Check(n == 2 && r.count(10) && r.count(12) && !r.count(11), "a row with only effects is kept; one with nothing is not");
+    Check(r[10].effects && r[10].fx[kFxCasterPrecast] == 1 && r[10].fx[kFxCasterCast] == 2 && r[10].fx[kFxCasterChannel] == 3 && r[10].fx[kFxCasterState] == 4 &&
+          r[10].fx[kFxTargetPrecast] == 5 && r[10].fx[kFxTargetCast] == 6 && r[10].fx[kFxTargetChannel] == 7 && r[10].fx[kFxTargetState] == 8, "the eight cells land in their slots");
+    Check(r[12].precast == 22 && r[12].fx[kFxTargetPrecast] == 9 && r[12].effects, "kits and effects together");
+
+    n = ParseSidecar("10;0;0;0;0;0;0;0;0;0;0;1;2;3;4;5;6;7;8\n", r, prob);
+    Check(n == 1 && r[10].fx[0] == 1 && r[10].fx[7] == 8 && r[10].projectiles, "no header: the effect cells follow ProjectileFlags");
+    n = ParseSidecar("ID;TargetStateEffect;ProjectileFlags\n1;5;1\n2;x;\n", r, prob);
+    Check(n == 1 && r[1].fx[kFxTargetState] == 5 && r[1].projectiles && prob.find("TargetStateEffect 'x'") != std::string::npos, "any order; a bad cell is named");
+    n = ParseSidecar("ID;TargetPrecastKit;TargetStateEffect\n1;5;0\n", r, prob);
+    Check(n == 1 && !r[1].effects, "an effect id of 0 is none");
+
+    std::printf("\n%s\n", g_fail ? "FAILED" : "all passed");
+    return g_fail ? 1 : 0;
+}

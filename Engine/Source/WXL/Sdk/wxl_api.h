@@ -81,6 +81,7 @@ typedef void (*WxlEventHandler)(void* user, const void* args);
 #define WXL_EVENT_M2_PER_FRAME       "OnM2PerFrameUpdate"
 #define WXL_EVENT_END_SCENE          "OnEndScene"
 #define WXL_EVENT_M2_BATCH_DRAW      "OnM2BatchDraw"
+#define WXL_EVENT_M2_BATCH_DRAW_PRE  "OnM2BatchDrawPre"
 #define WXL_EVENT_DEVICE_LOST        "OnDeviceLost"
 #define WXL_EVENT_DEVICE_RESET       "OnDeviceReset"
 
@@ -132,6 +133,15 @@ typedef struct WxlM2BatchDrawArgs
     uint32_t startIndex;
     uint32_t primCount;
 } WxlM2BatchDrawArgs;
+/* OnM2BatchDrawPre: fired from the device's indexed draw for each model batch the renderer names (see ghostSetRendererActive), just BEFORE
+ * the engine's own draw. A subscriber that sets *skip to 1 stops that draw; OnM2BatchDraw still follows with the same parameters and the
+ * buffers bound, so the subscriber draws the batch itself there. Only set it when you are going to draw: the batch is otherwise missing. */
+typedef struct WxlM2BatchDrawPreArgs
+{
+    void*    device;
+    void*    model;
+    uint8_t* skip;
+} WxlM2BatchDrawPreArgs;
 /* OnDeviceLost: fired before the client resets the device, while every D3DPOOL_DEFAULT resource must be released.
  * OnDeviceReset: after a successful reset, when a module recreates them. params is the D3DPRESENT_PARAMETERS*. */
 typedef struct WxlDeviceResetArgs { void* device; void* params; } WxlDeviceResetArgs;
@@ -470,6 +480,43 @@ typedef struct WxlSpellVisualPlay
                                    with [Animation] ScalePrecastToCastTime=1 the animations of its effect models are scaled to that cast's time.
                                    Read only when structSize covers it, so an older module is unaffected */
 } WxlSpellVisualPlay;
+/* ---- ghost effects (see the ghost* members of WxlApi) ------------------------------------------------ */
+#define WXL_GHOST_TYPE_PLAIN    0u    /* alpha, height ramp and a monochrome tint */
+#define WXL_GHOST_TYPE_FRESNEL  1u    /* plus an unlit sheen on the polygons that face away from the camera */
+typedef struct WxlGhostEffect
+{
+    uint32_t id;                /* the effect's id (VisualEffectsExtra.csv) */
+    float    alpha;             /* opacity once fully ramped up, 0..1 */
+    float    ramp;              /* fraction (0..1) of the model's height, from the bottom, over which the opacity rises from 0 to alpha; 0 = no ramp */
+    uint32_t colorArgb;         /* the tint, 0xAARRGGBB */
+    uint32_t type;              /* WXL_GHOST_TYPE_* */
+    float    fresnelPower;      /* how tight the sheen hugs the edges (higher = thinner) */
+    float    fresnelIntensity;  /* how bright it is */
+    uint32_t fadeMs;            /* fade in when it starts, fade out when it ends; 0 = none */
+    uint32_t durationMs;        /* for the cast moment of the module: how long it lasts (the core does not use it) */
+} WxlGhostEffect;
+/* One unit that has an effect right now, as ghostStates reports it (fade already folded into alpha). `model` is the root of the unit's model
+ * tree (a mount, else the unit's own model): a batch belongs to it when its model, followed through its parents, ends at `model`. */
+typedef struct WxlGhostState
+{
+    const void* model;
+    float       alpha;
+    float       ramp;
+    uint32_t    colorArgb;
+    uint32_t    type;
+    float       fresnelPower;
+    float       fresnelIntensity;
+    uint32_t    reserved;
+} WxlGhostState;
+/* A visible unit that carries an aura of one of the asked spells. */
+typedef struct WxlGhostAuraHolder
+{
+    uint64_t unit;
+    uint64_t caster;            /* who cast the aura, 0 when the client does not know */
+    uint32_t spellId;
+    uint32_t reserved;
+} WxlGhostAuraHolder;
+
 /* A spell that has just gone off (SMSG_SPELL_GO), with the units it hit. The core keeps the last 64. sequence counts up from 1. */
 typedef struct WxlSpellVisualGoEvent
 {
@@ -728,6 +775,29 @@ typedef struct WxlApi
      * projectile as well (or instead, or by turns, per flags); a spell with no second visual, or whose visual is not in the table, goes
      * off as the client always did. count 0 empties the table. */
     void     (*spellVisualSetProjectiles)(const WxlSpellVisualProjectile* rows, uint32_t count);
+    /* ---- ghost effects: check WXL_API_HAS(api, ghostShadersEnabled) once ---- */
+    /* Replaces the library of effects (see WxlGhostEffect); count 0 empties it and ends every running effect. */
+    void     (*ghostSetEffects)(const WxlGhostEffect* effects, uint32_t count);
+    /* Puts an effect on a unit. `token` names the source (a kit state of the module), so the same source applying again replaces its own entry
+     * and ghostRelease ends exactly it. durationMs 0 = until released. Several sources on one unit: the latest started shows, and the one
+     * before it returns when that ends. 1 when the effect id is known. */
+    int      (*ghostApply)(uint64_t unitGuid, uint32_t token, uint32_t effectId, uint32_t durationMs);
+    /* Ends the entry of that source (it fades out over the effect's fadeMs). */
+    void     (*ghostRelease)(uint64_t unitGuid, uint32_t token);
+    /* The units that have an effect now, up to `max`, returned as the count. The renderer module's call. */
+    uint32_t (*ghostStates)(WxlGhostState* out, uint32_t max);
+    /* The visible units that carry an aura of any of the `spellCount` spells, up to `max`, returned as the count. With spells null and
+     * spellCount 0 it reports every aura of every visible unit. */
+    uint32_t (*ghostAuraHolders)(const uint32_t* spells, uint32_t spellCount, WxlGhostAuraHolder* out, uint32_t max);
+    /* ParticleColor.dbc: color `level` (0 start, 1 middle, 2 end) of slot `slot` (0..2) of the row, as 0xAARRGGBB; 0 when the row is not there. */
+    uint32_t (*ghostParticleColor)(uint32_t id, uint32_t slot, uint32_t level);
+    /* The renderer module says it wants every batch of the models it draws named (OnM2BatchDrawPre / OnM2BatchDraw), in every render pass.
+     * It sets it while some unit has an effect and clears it when none has, so the naming costs nothing the rest of the time. */
+    void     (*ghostSetRendererActive)(int active);
+    /* 1 when the client draws M2 models with its vertex shaders (the path the renderer module works with). */
+    int      (*ghostShadersEnabled)(void);
+    /* The lowest and highest z of a model instance's bounding box in model space (the height its ramp is measured over). 1 when known. */
+    int      (*ghostModelBoundsZ)(void* instance, float* minZ, float* maxZ);
 } WxlApi;
 
 #define WXL_API_HAS(api, member) \

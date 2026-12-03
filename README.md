@@ -13,7 +13,7 @@ Modules ported and credits:
 
 Additional things:
 - Spell AoE indicators (WIP, but serviceable at the moment)
-- Extra spell visuals through a `SpellVisualExtra.csv` sidecar (module `wxl_spellvisualextra.dll`): per SpellVisual.dbc id, SpellVisualKit.dbc kits drawn on the targets while the caster precasts, when the spell goes off, while it channels, and on the target area during the precast, plus an optional second projectile per spell (both at once, by turns, or at random) with its own impact, precast and cast kits. See `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md` and the implementation notes below
+- Extra spell visuals through a `SpellVisualExtra.csv` sidecar (module `wxl_spellvisualextra.dll`): per SpellVisual.dbc id, SpellVisualKit.dbc kits drawn on the targets while the caster precasts, when the spell goes off, while it channels, and on the target area during the precast, plus an optional second projectile per spell (both at once, by turns, or at random) with its own impact, precast and cast kits, and ghost effects (a library of looks in `VisualEffectsExtra.csv`, drawn by `wxl_ghost.dll`: translucent, monochrome, an unlit sheen on the edges, fading toward the bottom) put on the caster, the targets or the units with an aura at each of those moments. See `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md` and the implementation notes below
 - Item model physics through individual .phy2 files (you can extract .phy2 files by using this extractor https://github.com/Atraxian123/WoW_Phys_Extractor_Phy2 on unconverted RETAIL models and placing them in thesame folder as the converted model)
 - Physics override by item or creature display ID
 - configurable items physics through WXLSettings.ini
@@ -80,7 +80,7 @@ missing file, section or key simply gives the default shown in the tables.
 ### Modules and logging
 
 Most features are modules: DLLs in `WXL\Modules\` (`wxl_equip`, `wxl_creature`, `wxl_weapon`, `wxl_physics`, `wxl_outline`,
-`wxl_modernm2`, `wxl_listfile`, `wxl_spellarea`, `wxl_spellvisualextra`, `wxl_water`) that talk to the client only through the C API in
+`wxl_modernm2`, `wxl_listfile`, `wxl_spellarea`, `wxl_spellvisualextra`, `wxl_ghost`, `wxl_water`) that talk to the client only through the C API in
 `Engine/Source/WXL/Sdk/wxl_api.h` (see the README there). They load in file-name order and only in the 64-bit client.
 
 ```ini
@@ -278,7 +278,14 @@ ProjectedTextureBorder=1   ; 1 = outside its rectangle a projected texture is tr
 Kits on the targets while the caster precasts, when the spell goes off, while it channels, a ground kit during the precast and an
 optional second projectile (with its own impact, precast and cast kits), from `WXL\SpellVisualExtra.csv`. Keys `[SpellVisualExtra]`: `Enabled` (1), `File`, `Own`/`Others` (1/1),
 `Precast`/`Cast`/`Channel`/`Area` (1), `Projectiles` (1), `BirthAnimation` (1), `DecayOnClear` (1), `PollMs` (33), `MaxEffects`/`MaxTargets`
-(64/16), `Debug` (0). See the section "Spell visual extras" below and `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`.
+(64/16), `Debug` (0), `Effects` (1) and `EffectsFile` for the ghost effects. See the section "Spell visual extras" below and `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`.
+
+### Ghost effects (`wxl_ghost`)
+
+Draws the units that have a ghost effect (`WXL\VisualEffectsExtra.csv`, put on units by the eight `...Effect` columns of `SpellVisualExtra.csv`) as translucent shells in one color
+with an unlit sheen on their edges, more transparent toward the bottom. Keys `[Ghost]`: `Enabled` (1), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0),
+`FresnelPower` (3.0) and `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and
+it leaves the models to the client when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
 
 ### Modern water (`wxl_water`)
 
@@ -426,6 +433,41 @@ Details: `Engine/Source/WXLModules/ModernM2/README.md` and `Engine/Source/WXLMod
 * **Device-state rule for modules** (developer note, `Engine/Source/WXL/Sdk/wxl_d3d9_guard.hpp`): a module that draws on the client's Direct3D 9 device
   must save the whole state first and change nothing if any read fails, because the device is shared with the client and the client's state
   cache would otherwise keep the leftovers. The outline and water modules follow it.
+
+## Ghost effects: implementation
+
+**The library and the moments** (`wxl_spellvisualextra`, `VisualEffectsExtraCsv.h`, `SpellVisualExtra.cpp`). `VisualEffectsExtra.csv` is parsed by `ParseEffects` into an
+`EffectTable` (an effect per id: opacity, ramp, `ParticleColor` id, level and slot, type, Fresnel power and intensity, fade, duration), and handed to the core by
+`ghostSetEffects` as `WxlGhostEffect`s with the color already read from `ParticleColor.dbc` (`ghostParticleColor`, a `CImVector`: `0xAARRGGBB`) and the ini defaults filled in.
+The eight `...Effect` columns of `SpellVisualExtra.csv` are `Row::fx[8]` (`kFxCasterPrecast` .. `kFxTargetState`), and a row with only effects is kept. The module puts
+an effect on a unit with `ghostApply(unit, token, effect, duration)` and ends it with `ghostRelease(unit, token)`; the token is the module's own id of that moment, so
+it ends exactly what it started. Precast: with the cast's targets, in `StartCastKits` (once per cast, `CastState::fxDone`), released with the cast's kits. Cast:
+`HandleGo`, with the effect's duration and no tracking. Channel: `HandleChannel`, re-evaluated when the channel's target changes. State: `PollState` asks
+`ghostAuraHolders` (every aura of every visible unit, four times a second), looks each spell up like any other (`RowFor`) and keeps one entry per (unit, spell, caster or
+target) that it releases when the aura has not been seen for a poll.
+
+**The state** (`Engine/Source/WXLApi/GhostTable.h`, `GhostHost.cpp`). `GhostTable` is engine-free (tested by `Tools/WxlModuleTest/run_ghost_tests.sh`): the library, and per
+unit a list of entries `{token, effect, start, end, released}`. `Resolve(now)` drops the finished ones (an entry is finished when its end or release is older than its
+effect's fade) and answers, per unit, the entry that started last with its fade (in over `fadeMs` from the start, out over `fadeMs` from the end or release), so the effect
+before it comes back when it ends. `GhostHost.cpp` adds the engine: `States` turns each unit guid into the **root of its model tree** (`CGUnit_C::GetObjectModel`, followed
+through `CM2Model::m_attachParent`: a mounted unit's root is its mount, so mount, rider and gear share it) with the fade folded into the alpha, `AuraHolders` walks
+`ClntObjMgrEnumVisibleObjects`, `ModelBoundsZ` (`ModelAccess.cpp`) reads the model's bounding box with the same guards as the other model reads, and `Reset` (from
+`SpellVisualsReset`, with the spell visuals' own) ends everything when the world is left.
+
+**The draw** (`wxl_ghost`, `Engine/Source/WXLModules/Ghost/Ghost.cpp`). The device's indexed `Draw` (`CGxDeviceD3d`, `CGxDeviceD3d9Ex`) raises the new **`OnM2BatchDrawPre`**
+(`M2BatchDrawPreArgs {device, model, skip}`) just before its `DrawIndexedPrimitive`, for the batches the renderer names; a subscriber that sets `*skip` stops the native draw, and
+`OnM2BatchDraw` still follows with the same parameters, so the module draws the batch itself with the buffers bound. The renderer names every batch of every pass
+(`BlendedM2BatchesWanted`) only while `ghostSetRendererActive(1)` is in force, which the module sets while some unit has an effect. For each batch of a ghost's model (found by
+following `modelInfo` parents to the root `ghostStates` names) the module draws: a vertex shader built from the **bound vertex declaration** that repeats the client's M2 vertex
+shader (bone palette from `c31`, three registers a bone; projection in `c2..c5`: both from `ShaderEffect.cpp`) and also outputs the view-space normal's facing (the sheen,
+`1 - saturate(dot(N, V))`, the viewer being the origin of view space) and the vertex's height in its model (`(z - zMin) / height` from the bounding box, for the ramp); a pixel
+shader that takes the batch's texture as luminance, tints it, adds the sheen unlit, and ramps the alpha; a depth-only pass first when `DepthPrepass=1`. The device state is saved and
+put back with `d3d9guard::ScopedDeviceState`. Whatever fails (no shaders, a shader that does not compile, no state block) leaves the batch to the client: the draw is only
+skipped after everything for it exists. `[Ghost] Debug=1` logs the vertex format, the projection and bone constants of the first ghost batch, and the model height it found.
+
+Limits: the batches of a model draw in the client's order, so one drawn before the one in front of it blends under it (the depth pass only keeps one layer **within** a batch);
+a batch with several texture layers is drawn once per layer; textures with a soft alpha are cut at `AlphaRef` instead of blended; the model's own shadow and the unit
+outline are not changed. The vertex shader assumes the constant layout above, read from the source: `Debug=1` is how to confirm it on a given client.
 
 ## Spell visual extras (`SpellVisualExtra.csv`): implementation
 

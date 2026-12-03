@@ -28,7 +28,14 @@ namespace wxl::spellvisualextra
         uint32_t secondMotion     = 0;   // SecondProjectileMotion: the SpellMissileMotion.dbc id (motion function) the second projectile flies with; 0 = the first projectile's
         uint32_t projFlags        = 0;   // ProjectileFlags:    0 both projectiles every time, 1 alternate, 2 random
         bool     projectiles      = false;
+
+        // Visual effects (VisualEffectsExtra.csv ids, 0 = none), to the right of ProjectileFlags: kFxCasterPrecast .. kFxTargetState. The caster
+        // ones act on the casting unit, the target ones on the unit(s) the matching target kit goes on (see SpellVisualExtra.md).
+        uint32_t fx[8]            = {};
+        bool     effects          = false;
     };
+
+    enum FxSlot : int { kFxCasterPrecast = 0, kFxCasterCast, kFxCasterChannel, kFxCasterState, kFxTargetPrecast, kFxTargetCast, kFxTargetChannel, kFxTargetState, kFxCount };
 
     using RowTable = std::unordered_map<uint32_t, Row>;
 
@@ -112,8 +119,10 @@ namespace wxl::spellvisualextra
         size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
                       static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
 
-        int col[11] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };    // id, precast, cast, channel, area, second projectile, second impact, second precast, second cast, second motion, flags: the cell each is in, -1 = no column
-        static const char* const kNames[11] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit", "SecondProjectile", "SecondImpactKit", "SecondPrecastKit", "SecondCastKit", "SecondProjectileMotion", "ProjectileFlags" };
+        // id, precast, cast, channel, area, second projectile, second impact, second precast, second cast, second motion, flags, then the eight effect cells: the cell each is in, -1 = no column
+        int col[19] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 };
+        static const char* const kNames[19] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit", "SecondProjectile", "SecondImpactKit", "SecondPrecastKit", "SecondCastKit", "SecondProjectileMotion", "ProjectileFlags",
+                                                "CasterPrecastEffect", "CasterCastEffect", "CasterChannelEffect", "CasterStateEffect", "TargetPrecastEffect", "TargetCastEffect", "TargetChannelEffect", "TargetStateEffect" };
         char delim = 0;
         bool first = true;
         int lineNo = 0;
@@ -154,14 +163,19 @@ namespace wxl::spellvisualextra
                         else if (k == "secondcastkit")        col[8] = static_cast<int>(i);
                         else if (k == "secondprojectilemotion") col[9] = static_cast<int>(i);
                         else if (k == "projectileflags")      col[10] = static_cast<int>(i);
+                        else
+                            for (int f = 0; f < kFxCount; ++f)
+                                if (k == csv::Key(kNames[11 + f])) col[11 + f] = static_cast<int>(i);
                     }
                     if (col[0] < 0)
                     {
                         problem(lineNo, "the header has no ID column: the file is ignored");
                         return 0;
                     }
-                    if (col[1] < 0 && col[2] < 0 && col[3] < 0 && col[4] < 0 && col[5] < 0 && col[6] < 0 && col[7] < 0 && col[8] < 0 && col[9] < 0 && col[10] < 0)
-                        problem(lineNo, "the header names none of the kit or projectile columns (TargetPrecastKit, TargetCastKit, TargetChannelKit, TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, SecondProjectileMotion, ProjectileFlags)");
+                    bool anyColumn = false;
+                    for (int c = 1; c < 19; ++c) anyColumn = anyColumn || col[c] >= 0;
+                    if (!anyColumn)
+                        problem(lineNo, "the header names none of the kit, projectile or effect columns (TargetPrecastKit, TargetCastKit, TargetChannelKit, TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, SecondProjectileMotion, ProjectileFlags, Caster/Target Precast/Cast/Channel/State Effect)");
                     continue;
                 }
             }
@@ -198,7 +212,17 @@ namespace wxl::spellvisualextra
             }
             if (row.secondProjectile || row.secondImpact || row.secondPrecast || row.secondCast || row.secondMotion) row.projectiles = true;
 
-            if (!row.precast && !row.cast && !row.channel && !row.area && !row.projectiles) continue;      // nothing to draw: not worth a row
+            // the eight effect cells: ids of VisualEffectsExtra.csv
+            for (int k = 0; k < kFxCount; ++k)
+            {
+                const std::string c = cell(col[11 + k]);
+                if (c.empty()) continue;
+                uint32_t v = 0;
+                if (csv::ParseUInt(c, v)) { row.fx[k] = v; if (v) row.effects = true; }
+                else problem(lineNo, std::string(kNames[11 + k]) + " '" + c + "' is not a whole number: read as no effect");
+            }
+
+            if (!row.precast && !row.cast && !row.channel && !row.area && !row.projectiles && !row.effects) continue;      // nothing to draw: not worth a row
             if (out.count(id)) problem(lineNo, "ID " + std::to_string(id) + " is listed again: this row replaces the earlier one");
             out[id] = row;
         }

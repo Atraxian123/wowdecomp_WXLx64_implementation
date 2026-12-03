@@ -1,0 +1,151 @@
+// The effect library's parser: VisualEffectsExtra.csv -> a table keyed by effect id. No engine, no module API: a plain function over
+// text, tested on its own (Tools/WxlModuleTest/visual_effects_csv_test.cpp). Reads like SpellVisualExtra.csv (header in any order,
+// ';' ',' or tab, '#' comments).
+// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
+#pragma once
+
+#include "SpellVisualExtraCsv.h"
+
+#include <cstdlib>
+#include <string>
+#include <unordered_map>
+
+namespace wxl::spellvisualextra
+{
+    /// One effect of the library. Empty cells keep these defaults.
+    struct EffectRow
+    {
+        uint32_t transparency = 100;     // StateTransparency: opacity in percent once ramped up (1..100); empty or 0 = 100, no transparency
+        uint32_t rampUp       = 0;       // AlphaRampUp: percent of the model height, from the bottom, over which the opacity rises from 0; 0 = no ramp
+        uint32_t color        = 0;       // Color: a ParticleColor.dbc id; 0 = no color (grayscale)
+        uint32_t colorLevel   = 0;       // ColorLevel: 0 start, 1 middle, 2 end color of the row
+        uint32_t colorSlot    = 0;       // ColorSlot: 0..2, which of the row's three color slots (optional column)
+        uint32_t type         = 0;       // EffectType: 0 ghost (alpha, ramp, tint), 1 plus the Fresnel sheen
+        float    fresnelPower = -1.0f;   // FresnelPower: < 0 = the [Ghost] ini default
+        float    fresnelIntensity = -1.0f;   // FresnelIntensity: < 0 = the [Ghost] ini default
+        uint32_t fadeMs       = 0;       // FadeMs: fade in and out
+        uint32_t durationMs   = 0;       // DurationMs: for a cast effect, how long it lasts; 0 = the module's default
+    };
+
+    using EffectTable = std::unordered_map<uint32_t, EffectRow>;
+
+    namespace csv
+    {
+        /// A decimal number cell ("2", "1.5"): no sign, no trailing text.
+        inline bool ParseFloat(const std::string& s, float& out)
+        {
+            const std::string t = Trim(s);
+            if (t.empty() || t[0] == '-' || t[0] == '+') return false;
+            char* end = nullptr;
+            const double v = std::strtod(t.c_str(), &end);
+            if (!end || *end != 0) return false;
+            out = static_cast<float>(v);
+            return true;
+        }
+    }
+
+    /// Parses the file. Returns the number of effects; `problems` gets one line per cell or row that was left out or read as empty.
+    inline size_t ParseEffects(const std::string& text, EffectTable& out, std::string& problems)
+    {
+        out.clear();
+        problems.clear();
+        size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+                      static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
+
+        static const char* const kNames[11] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "EffectType",
+                                                "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs" };
+        int col[11] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };      // the cell each is in, -1 = no column
+        char delim = 0;
+        bool first = true;
+        int lineNo = 0;
+
+        auto problem = [&](int line, const std::string& what) { problems += "line " + std::to_string(line) + ": " + what + "\n"; };
+
+        while (pos <= text.size())
+        {
+            const size_t eol = text.find('\n', pos);
+            const std::string raw = text.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+            pos = eol == std::string::npos ? text.size() + 1 : eol + 1;
+            ++lineNo;
+
+            const std::string line = csv::Trim(raw);
+            if (line.empty() || line[0] == '#' || line.compare(0, 2, "//") == 0) continue;
+
+            if (!delim) delim = csv::DetectDelimiter(line);
+            const std::vector<std::string> cells = csv::Split(line, delim);
+
+            uint32_t probe = 0;
+            if (first)
+            {
+                first = false;
+                if (!csv::ParseUInt(cells[0], probe))      // not a number: the header
+                {
+                    for (int& c : col) c = -1;
+                    for (size_t i = 0; i < cells.size(); ++i)
+                    {
+                        const std::string k = csv::Key(cells[i]);
+                        if (k == "effectid") { col[0] = static_cast<int>(i); continue; }
+                        for (int f = 0; f < 11; ++f)
+                            if (k == csv::Key(kNames[f])) col[f] = static_cast<int>(i);
+                    }
+                    if (col[0] < 0)
+                    {
+                        problem(lineNo, "the header has no ID column: the file is ignored");
+                        return 0;
+                    }
+                    continue;
+                }
+            }
+
+            auto cell = [&](int index) -> std::string { return index >= 0 && static_cast<size_t>(index) < cells.size() ? cells[static_cast<size_t>(index)] : std::string(); };
+
+            uint32_t id = 0;
+            if (!csv::ParseUInt(cell(col[0]), id) || id == 0)
+            {
+                problem(lineNo, "the ID '" + cell(col[0]) + "' is not an effect id (a whole number above 0): row skipped");
+                continue;
+            }
+
+            EffectRow row;
+            uint32_t* const whole[6] = { &row.transparency, &row.rampUp, &row.color, &row.colorLevel, &row.colorSlot, &row.type };
+            for (int k = 0; k < 6; ++k)
+            {
+                const std::string c = cell(col[k + 1]);
+                if (c.empty()) continue;
+                uint32_t v = 0;
+                if (csv::ParseUInt(c, v)) *whole[k] = v;
+                else problem(lineNo, std::string(kNames[k + 1]) + " '" + c + "' is not a whole number: read as empty");
+            }
+            float* const real[2] = { &row.fresnelPower, &row.fresnelIntensity };
+            for (int k = 0; k < 2; ++k)
+            {
+                const std::string c = cell(col[k + 7]);
+                if (c.empty()) continue;
+                float v = 0;
+                if (csv::ParseFloat(c, v)) *real[k] = v;
+                else problem(lineNo, std::string(kNames[k + 7]) + " '" + c + "' is not a number: read as empty");
+            }
+            uint32_t* const times[2] = { &row.fadeMs, &row.durationMs };
+            for (int k = 0; k < 2; ++k)
+            {
+                const std::string c = cell(col[k + 9]);
+                if (c.empty()) continue;
+                uint32_t v = 0;
+                if (csv::ParseUInt(c, v)) *times[k] = v;
+                else problem(lineNo, std::string(kNames[k + 9]) + " '" + c + "' is not a whole number: read as empty");
+            }
+
+            // keep the values to what the renderer takes
+            if (row.transparency == 0) row.transparency = 100;
+            if (row.transparency > 100) { problem(lineNo, "StateTransparency above 100: read as 100"); row.transparency = 100; }
+            if (row.rampUp > 100) { problem(lineNo, "AlphaRampUp above 100: read as 100"); row.rampUp = 100; }
+            if (row.colorLevel > 2) { problem(lineNo, "ColorLevel is 0, 1 or 2: read as 0"); row.colorLevel = 0; }
+            if (row.colorSlot > 2) { problem(lineNo, "ColorSlot is 0, 1 or 2: read as 0"); row.colorSlot = 0; }
+            if (row.type > 1) { problem(lineNo, "EffectType " + std::to_string(row.type) + " is not known (0 or 1): read as 0"); row.type = 0; }
+
+            if (out.count(id)) problem(lineNo, "ID " + std::to_string(id) + " is listed again: this row replaces the earlier one");
+            out[id] = row;
+        }
+        return out.size();
+    }
+}

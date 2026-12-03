@@ -22,6 +22,12 @@
 # ProjectileFlags       0 = both projectiles and both impact kits every time, 1 = take turns (first shot the first projectile, the next shot
 #                       the second ...), 2 = pick at random. A spell visual gets a second projectile only when one of the six is filled in.
 #
+# Visual effects (the ids of VisualEffectsExtra.csv, a library of ghost looks; empty or 0 = none):
+# CasterPrecastEffect / CasterCastEffect / CasterChannelEffect / CasterStateEffect      on the casting unit, while it precasts / when the spell goes
+#                       off (for the effect's DurationMs) / while it channels / while some unit carries an aura of the spell that it cast
+# TargetPrecastEffect / TargetCastEffect / TargetChannelEffect / TargetStateEffect      on the target of the cast / every unit hit / the target of the
+#                       channel / every unit that carries an aura of the spell
+#
 # Examples (these ids are placeholders, replace them):
 #   100001;5001;5002;0;0        a kit on the target while the caster casts and another when the spell lands
 #   100002;0;0;5003;0           a kit on the target of a channel
@@ -31,4 +37,6 @@
 #   100006;0;0;0;0;;;5200;5201;;2 one projectile at random; when the second is the one picked, kit 5200 plays on the caster during the precast
 #                                and kit 5201 when the spell goes off, instead of the visual's own precast and cast kits
 #   100007;0;0;0;0;;;;;4400;0   both projectiles at once, the second one flying with motion function 4400
-ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;SecondProjectileMotion;ProjectileFlags
+#   100008;;;;;;;;;;;;;;;1;;;   an effect on the target while the spell is cast (TargetPrecastEffect)
+#   100009;;;;;;;;;;;;3;;;;1;;   effect 3 on the caster and effect 1 on every unit hit, when the spell goes off
+ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;SecondProjectileMotion;ProjectileFlags;CasterPrecastEffect;CasterCastEffect;CasterChannelEffect;CasterStateEffect;TargetPrecastEffect;TargetCastEffect;TargetChannelEffect;TargetStateEffect

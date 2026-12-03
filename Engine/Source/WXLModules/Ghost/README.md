@@ -1,0 +1,50 @@
+# Ghost effects (`wxl_ghost.dll`)
+
+Draws the units that have a **ghost effect** as translucent shells: the texture as a grayscale tinted in one color, an unlit sheen on the polygons at the
+edges of the model, and an opacity that rises from the bottom of the model upward. The effects are defined in `WXL\VisualEffectsExtra.csv` and put on
+units by the eight `...Effect` columns of `WXL\SpellVisualExtra.csv`: see `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`. This module
+draws; it does not decide who has what.
+
+It does nothing, and costs nothing, while no unit has an effect. When one does, the units' models (a mount, its rider and their gear count as one unit) are drawn by
+the module instead of by the client, batch by batch.
+
+## Settings (`WXL\WXLSetup.ini`)
+
+```ini
+[Ghost]
+Enabled=1            ; 0 = the module does not load (needs a restart)
+DepthPrepass=1       ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself
+AlphaRef=0.35        ; texture alpha below this is cut out (fur, wings and hair cards)
+Brightness=1.0       ; how bright the grayscale texture is before the tint
+FresnelPower=3.0     ; the defaults of an effect of VisualEffectsExtra.csv that leaves its own empty
+FresnelIntensity=1.5
+Debug=0              ; 1 = log the vertex format, the projection and bone constants of the first ghost batch, and the model height found
+```
+
+The ini is read again when it is saved. Everything is logged under `GHOST` (WXL.log is itself opt-in: `[Log] Enabled=1`).
+
+## What it needs, and when it steps aside
+
+* The client must be drawing M2 models with its **vertex shaders** (the shader path of the 3.3.5 client, the default). With the fixed pipeline the module leaves
+  every model to the client.
+* `d3dcompiler_47.dll` (or `_43`) on the machine: the shaders are compiled when first needed. Without it nothing is drawn by the module.
+* A batch is only taken over when its shaders exist; a batch whose vertex format the module cannot build a shader for is drawn by the client as usual.
+
+## Known limits
+
+* The batches of one model are drawn in the client's order: one that is drawn before the one in front of it blends under it. The depth pass keeps one layer
+  inside each batch only.
+* A batch with several texture layers is drawn once per layer, so it is a little more opaque than the rest.
+* Textures with a soft alpha channel are cut out at `AlphaRef` rather than blended.
+* The model's own shadow and the unit outline (`wxl_outline`) are not changed by it.
+* The sheen needs normals in the vertex format, and the fade needs the model's bounding box; without them the batch is drawn without the sheen or without the fade.
+* The vertex shader repeats what the client's does for M2 models, from the client's source: the bone palette from register `c31` (three registers a bone), the
+  projection in `c2` to `c5`. If a model comes out wrong (distorted, or in the wrong place), set `Debug=1` and send the `GHOST` lines of `WXL.log`: they
+  show the vertex format and the constants the shader read.
+
+## How it fits the client
+
+`Engine/Source/WXL/Sdk` only. Events: `OnM2BatchDrawPre` (the client's device raises it just before it draws a model batch the renderer names; setting `skip` stops that
+draw), `OnM2BatchDraw` (the same draw's parameters, with the buffers still bound), `OnEndScene` (who has an effect, for the next frame), `OnDeviceLost`. API members: `ghostStates`,
+`ghostSetRendererActive`, `ghostShadersEnabled`, `ghostModelBoundsZ`, and the equip section's `modelInfo` (the parent walk). The state it reads is kept by
+`Engine/Source/WXLApi/GhostHost.cpp`. `wxl_d3d9_guard.hpp` saves and restores the device state around each draw.

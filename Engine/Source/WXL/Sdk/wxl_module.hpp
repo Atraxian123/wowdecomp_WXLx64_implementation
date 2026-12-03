@@ -92,7 +92,7 @@ namespace wxl::events
     {
         OnModelLoadPre, OnModelLoad, OnBuildBonePalette, OnUpdate, OnWorldEnter, OnWorldLeave,
         OnItemSlotChange, OnItemSlotClear, OnHandItemAttached, OnM2SkinFinalize, OnM2PerFrameUpdate,
-        OnEndScene, OnM2BatchDraw, OnDeviceLost, OnDeviceReset, OnCreatureModelBuilt
+        OnEndScene, OnM2BatchDraw, OnDeviceLost, OnDeviceReset, OnCreatureModelBuilt, OnM2BatchDrawPre
     };
 
     inline const char* EventName(Event e)
@@ -115,6 +115,7 @@ namespace wxl::events
             case Event::OnDeviceLost:      return WXL_EVENT_DEVICE_LOST;
             case Event::OnDeviceReset:     return WXL_EVENT_DEVICE_RESET;
             case Event::OnCreatureModelBuilt: return WXL_EVENT_CREATURE_MODEL_BUILT;
+            case Event::OnM2BatchDrawPre:  return WXL_EVENT_M2_BATCH_DRAW_PRE;
         }
         return "";
     }
@@ -133,6 +134,7 @@ namespace wxl::events
     struct EndSceneArgs          { void* device; };
     struct M2BatchDrawArgs       { void* device; void* model; int32_t primType; int32_t baseVertex; uint32_t minIndex; uint32_t numVerts; uint32_t startIndex; uint32_t primCount; };
     struct DeviceResetArgs       { void* device; void* params; };
+    struct M2BatchDrawPreArgs    { void* device; void* model; uint8_t* skip; };
     static_assert(sizeof(ModelLoadArgs) == sizeof(WxlModelLoadArgs) && sizeof(BuildBonePaletteArgs) == sizeof(WxlBuildBonePaletteArgs) &&
                   sizeof(UpdateArgs) == sizeof(WxlUpdateArgs) && sizeof(WorldArgs) == sizeof(WxlWorldArgs), "args mirror the C structs");
     static_assert(sizeof(ItemSlotChangeArgs) == sizeof(WxlItemSlotChangeArgs) && sizeof(ItemSlotClearArgs) == sizeof(WxlItemSlotClearArgs) &&
@@ -140,7 +142,7 @@ namespace wxl::events
                   sizeof(M2PerFrameUpdateArgs) == sizeof(WxlM2PerFrameUpdateArgs) &&
                   sizeof(CreatureModelBuiltArgs) == sizeof(WxlCreatureModelBuiltArgs), "the character-model args mirror the C structs");
     static_assert(sizeof(EndSceneArgs) == sizeof(WxlEndSceneArgs) && sizeof(M2BatchDrawArgs) == sizeof(WxlM2BatchDrawArgs) &&
-                  sizeof(DeviceResetArgs) == sizeof(WxlDeviceResetArgs), "the render args mirror the C structs");
+                  sizeof(DeviceResetArgs) == sizeof(WxlDeviceResetArgs) && sizeof(M2BatchDrawPreArgs) == sizeof(WxlM2BatchDrawPreArgs), "the render args mirror the C structs");
 
     namespace detail
     {

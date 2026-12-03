@@ -1,0 +1,473 @@
+// wxl-ghost: draws the units the ghost effects are on (VisualEffectsExtra.csv, SpellVisualExtra.csv) as translucent, monochrome shells with an
+// unlit sheen on the edges, fading out toward the bottom of each model.
+// A render script: it owns its shaders and logic and draws with the client's own device; it never touches an offset or installs a hook.
+// Copyright (C) 2026 WarcraftXL
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// How it draws. The core says which units have an effect (ghostStates: the root model of each, with the look). For every model batch of
+// such a unit the core's device raises OnM2BatchDrawPre before its own draw: this module stops that draw and, in the OnM2BatchDraw that
+// follows with the same parameters and the buffers still bound, draws the batch itself:
+//   * its own vertex shader, which repeats what the client's does for M2 models (the bone palette from c31, the projection from c2..c5, see
+//     ShaderEffect.cpp) and also gives the pixel shader the view-space normal (for the sheen) and the height of the vertex in its model (for
+//     the fade toward the bottom). It is built from the vertex declaration that is bound, so it takes the vertex format as the client set it.
+//   * its own pixel shader: the batch's texture as grayscale, tinted, the sheen added unlit on what faces away from the camera, alpha ramped.
+//   * a depth-only pass first, so a batch shows one layer even where the model folds over itself (the batches of a model are still drawn in the
+//     order the client draws them: one that is drawn before the one in front of it blends under it).
+// Everything the draw changes is put back from a state block. If the client is not drawing M2 models with its vertex shaders, or anything
+// the module needs cannot be made, it does nothing and the models draw as they always did.
+
+#include "wxl_d3d9_guard.hpp"
+#include "wxl_module.hpp"
+
+#include <windows.h>
+#include <d3d9.h>
+#include <d3dcompiler.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace wxl::ghost
+{
+    namespace ev = wxl::events;
+
+    namespace
+    {
+        const char* const kSection = "Ghost";
+        const char* const kLog     = "GHOST";
+
+        // The client's vertex shader constants for M2 models (ShaderEffect.cpp): the projection in c2..c5 (one row of the transposed matrix per
+        // register, so dp4 of a view-space position with c2+i is clip component i) and the bone palette from c31, three registers a bone (the
+        // rows of the model -> view matrix, so dp4 with the position is a view-space component). A model with no skin uses c31..c33 as its one
+        // matrix. Our own parameters sit well above the palette.
+        constexpr int kProjReg = 2, kBoneReg = 31, kBoneRegs = 150, kParamReg = 200;
+        constexpr int kPsTintReg = 10;
+
+        int IniInt(const char* key, int def)
+        {
+            const WxlApi* api = wxl::module::Api();
+            return api && api->iniGetInt ? api->iniGetInt(kSection, key, def) : def;
+        }
+
+        float IniFloat(const char* key, float def)
+        {
+            const WxlApi* api = wxl::module::Api();
+            char out[64] = {};
+            if (!api || !api->iniGetString || !api->iniGetString(kSection, key, out, sizeof(out)) || !out[0]) return def;
+            char* end = nullptr;
+            const double v = std::strtod(out, &end);
+            return end == out ? def : static_cast<float>(v);
+        }
+
+        template <class T> void SafeRelease(T*& p)
+        {
+            if (p) { p->Release(); p = nullptr; }
+        }
+
+        // d3dcompiler is loaded on demand so the client has no import on it: a machine without it just gets no ghosts.
+        ID3DBlob* Compile(const std::string& hlsl, const char* profile, const char* name)
+        {
+            using CompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+            static CompileFn compile = [] {
+                HMODULE m = LoadLibraryA("d3dcompiler_47.dll");
+                if (!m) m = LoadLibraryA("d3dcompiler_43.dll");
+                return m ? reinterpret_cast<CompileFn>(GetProcAddress(m, "D3DCompile")) : nullptr;
+            }();
+            if (!compile) return nullptr;
+
+            ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
+            const HRESULT hr = compile(hlsl.data(), hlsl.size(), name, nullptr, nullptr, "main", profile, 0, 0, &code, &err);
+            if (FAILED(hr) || !code)
+            {
+                wxl::LogCat(kLog, "shader '%s' did not compile: %s", name, err ? static_cast<const char*>(err->GetBufferPointer()) : "no message");
+                SafeRelease(err);
+                SafeRelease(code);
+                return nullptr;
+            }
+            SafeRelease(err);
+            return code;
+        }
+
+        // The pixel shader: the batch's texture as grayscale, tinted; the sheen on top, unlit; the alpha with the ramp toward the bottom.
+        //   c10 = tint (rgb) and opacity (a)   c11 = Fresnel power, Fresnel intensity, ramp fraction (0 = none), alpha reference
+        //   c12 = brightness of the grayscale
+        const char* const kPixelHLSL =
+            "sampler2D s0 : register(s0);\n"
+            "float4 cTint : register(c10);\n"
+            "float4 cP    : register(c11);\n"
+            "float4 cQ    : register(c12);\n"
+            "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2) : COLOR0\n"
+            "{\n"
+            "    float4 t = tex2D(s0, uv);\n"
+            "    clip(t.a - cP.w);\n"
+            "    float lum = dot(t.rgb, float3(0.299, 0.587, 0.114));\n"
+            "    float3 col = cTint.rgb * (0.3 + lum * cQ.x);\n"
+            "    float ramp = (cP.z > 0.0) ? saturate(h / cP.z) : 1.0;\n"
+            "    float r = pow(saturate(rim), max(cP.x, 0.1)) * cP.y;\n"
+            "    col += lerp(cTint.rgb, float3(1.0, 1.0, 1.0), 0.5) * r;\n"
+            "    float a = saturate((cTint.a + r) * ramp);\n"
+            "    return float4(col, a);\n"
+            "}\n";
+
+        // What the bound vertex declaration carries, as far as the shader cares.
+        struct VertexShape
+        {
+            bool pos = false, weights = false, indices = false, normal = false, uv = false;
+            DWORD weightsType = 0, indicesType = 0;
+            std::string key;
+        };
+
+        bool ReadShape(IDirect3DDevice9* dev, VertexShape& s)
+        {
+            IDirect3DVertexDeclaration9* decl = nullptr;
+            if (FAILED(dev->GetVertexDeclaration(&decl)) || !decl) return false;
+            D3DVERTEXELEMENT9 el[MAXD3DDECLLENGTH + 1] = {};
+            UINT n = 0;
+            const bool ok = SUCCEEDED(decl->GetDeclaration(el, &n));
+            decl->Release();
+            if (!ok) return false;
+
+            for (UINT i = 0; i < n && el[i].Stream != 0xFF; ++i)
+            {
+                char part[48];
+                std::snprintf(part, sizeof(part), "%u:%u:%u;", static_cast<unsigned>(el[i].Usage), static_cast<unsigned>(el[i].UsageIndex), static_cast<unsigned>(el[i].Type));
+                s.key += part;
+                if (el[i].UsageIndex != 0) continue;
+                switch (el[i].Usage)
+                {
+                    case D3DDECLUSAGE_POSITION:     s.pos = true; break;
+                    case D3DDECLUSAGE_BLENDWEIGHT:  s.weights = true; s.weightsType = el[i].Type; break;
+                    case D3DDECLUSAGE_BLENDINDICES: s.indices = true; s.indicesType = el[i].Type; break;
+                    case D3DDECLUSAGE_NORMAL:       s.normal = true; break;
+                    case D3DDECLUSAGE_TEXCOORD:     s.uv = true; break;
+                    default: break;
+                }
+            }
+            return s.pos;
+        }
+
+        // The vertex shader for that vertex shape. All inputs are read as float4: the device expands what the declaration says.
+        std::string VertexHLSL(const VertexShape& s)
+        {
+            const bool skinned = s.weights && s.indices;
+            std::string h;
+            h += "float4 gBones[" + std::to_string(kBoneRegs) + "] : register(c" + std::to_string(kBoneReg) + ");\n";
+            h += "float4 gParams : register(c" + std::to_string(kParamReg) + ");\n";
+            for (int i = 0; i < 4; ++i) h += "float4 gProj" + std::to_string(i) + " : register(c" + std::to_string(kProjReg + i) + ");\n";
+            h += "struct VIn {\n    float4 pos : POSITION;\n";
+            if (skinned) h += "    float4 w : BLENDWEIGHT;\n    float4 idx : BLENDINDICES;\n";
+            if (s.normal) h += "    float4 n : NORMAL;\n";
+            if (s.uv) h += "    float4 uv : TEXCOORD0;\n";
+            h += "};\n";
+            h += "struct VOut {\n    float4 pos : POSITION;\n    float2 uv : TEXCOORD0;\n    float rim : TEXCOORD1;\n    float h : TEXCOORD2;\n};\n";
+            h += "VOut main(VIn i)\n{\n    VOut o;\n    float4 p = float4(i.pos.xyz, 1.0);\n    float3 vp = float3(0.0, 0.0, 0.0);\n    float3 vn = float3(0.0, 0.0, 0.0);\n";
+            if (skinned)
+            {
+                // the weights and the bone numbers as the declaration stores them (a D3DCOLOR comes swizzled and normalized)
+                h += s.weightsType == D3DDECLTYPE_D3DCOLOR ? "    float4 w = i.w.zyxw;\n" : (s.weightsType == D3DDECLTYPE_UBYTE4 ? "    float4 w = i.w / 255.0;\n" : "    float4 w = i.w;\n");
+                h += s.indicesType == D3DDECLTYPE_D3DCOLOR ? "    float4 ix = floor(i.idx.zyxw * 255.0 + 0.5);\n" : "    float4 ix = floor(i.idx + 0.5);\n";
+                static const char* const kc = "xyzw";
+                for (int k = 0; k < 4; ++k)
+                {
+                    const std::string c(1, kc[k]);
+                    h += "    {\n        int b = (int)(ix." + c + ") * 3;\n";
+                    h += "        float4 r0 = gBones[b]; float4 r1 = gBones[b + 1]; float4 r2 = gBones[b + 2];\n";
+                    h += "        vp += w." + c + " * float3(dot(p, r0), dot(p, r1), dot(p, r2));\n";
+                    if (s.normal) h += "        vn += w." + c + " * float3(dot(i.n.xyz, r0.xyz), dot(i.n.xyz, r1.xyz), dot(i.n.xyz, r2.xyz));\n";
+                    h += "    }\n";
+                }
+            }
+            else
+            {
+                h += "    float4 r0 = gBones[0]; float4 r1 = gBones[1]; float4 r2 = gBones[2];\n";
+                h += "    vp = float3(dot(p, r0), dot(p, r1), dot(p, r2));\n";
+                if (s.normal) h += "    vn = float3(dot(i.n.xyz, r0.xyz), dot(i.n.xyz, r1.xyz), dot(i.n.xyz, r2.xyz));\n";
+            }
+            h += "    float4 v = float4(vp, 1.0);\n";
+            h += "    o.pos = float4(dot(v, gProj0), dot(v, gProj1), dot(v, gProj2), dot(v, gProj3));\n";
+            h += s.uv ? "    o.uv = i.uv.xy;\n" : "    o.uv = float2(0.0, 0.0);\n";
+            // the sheen: how far the surface turns away from the viewer (view space: the viewer is at the origin)
+            if (s.normal) h += "    o.rim = 1.0 - saturate(dot(normalize(vn), normalize(-vp)));\n";
+            else          h += "    o.rim = 0.0;\n";
+            h += "    o.h = (i.pos.z - gParams.x) * gParams.y;\n    return o;\n}\n";
+            return h;
+        }
+
+        float ArgbChannel(uint32_t argb, int shift) { return static_cast<float>((argb >> shift) & 0xFFu) / 255.0f; }
+    }
+
+    class Ghost final : public ev::EventScript
+    {
+    public:
+        struct Options
+        {
+            bool  prepass = true;       // [Ghost] DepthPrepass
+            bool  debug = false;        // [Ghost] Debug
+            float alphaRef = 0.35f;     // [Ghost] AlphaRef: texture alpha below this is cut out (fur, wings, hair cards)
+            float brightness = 1.0f;    // [Ghost] Brightness: how bright the grayscale is before the tint
+        };
+
+        Ghost()
+        {
+            Reconfigure();
+            on<&Ghost::OnPre>(ev::Event::OnM2BatchDrawPre);
+            on<&Ghost::OnBatch>(ev::Event::OnM2BatchDraw);
+            on<&Ghost::OnEndScene>(ev::Event::OnEndScene);
+            on<&Ghost::OnDeviceLost>(ev::Event::OnDeviceLost);
+        }
+
+    private:
+        struct VsEntry { IDirect3DVertexShader9* vs = nullptr; bool failed = false; VertexShape shape; };
+        struct Bounds { bool ok = false; float zMin = 0, zMax = 0; };
+
+        void Reconfigure()
+        {
+            o_.prepass    = IniInt("DepthPrepass", 1) != 0;
+            o_.debug      = IniInt("Debug", 0) != 0;
+            o_.alphaRef   = IniFloat("AlphaRef", 0.35f);
+            o_.brightness = IniFloat("Brightness", 1.0f);
+        }
+
+        void OnEndScene(const ev::EndSceneArgs&)
+        {
+            // the ini is looked at again whenever it changes
+            const uint64_t stamp = wxl::module::Api()->iniStamp ? wxl::module::Api()->iniStamp() : 0;
+            if (stamp != iniStamp_) { iniStamp_ = stamp; Reconfigure(); }
+
+            // who has an effect for the next frame; the cached answers of this frame are dropped
+            const WxlApi* api = wxl::module::Api();
+            const uint32_t n = api->ghostStates(states_, kMaxStates);
+            count_ = n;
+            match_.clear();
+            bounds_.clear();
+            const bool active = n > 0;
+            if (active != active_) { active_ = active; api->ghostSetRendererActive(active ? 1 : 0); }
+            pendingModel_ = nullptr;
+            frameDraws_ = 0;
+        }
+
+        void OnDeviceLost(const ev::DeviceResetArgs&)
+        {
+            SafeRelease(ps_);
+            for (auto& kv : vs_) SafeRelease(kv.second.vs);
+            vs_.clear();
+            psFailed_ = false;
+            pendingModel_ = nullptr;
+        }
+
+        // The root of a model's tree, followed through the parents (a rider's root is its mount): that is what ghostStates names.
+        const void* RootOf(void* model)
+        {
+            const WxlApi* api = wxl::module::Api();
+            void* cur = model;
+            for (int hop = 0; hop < 8 && cur; ++hop)
+            {
+                WxlModelInfo mi = {};
+                mi.structSize = sizeof(mi);
+                if (api->modelInfo(cur, &mi) != 0 || !mi.parent) break;
+                cur = mi.parent;
+            }
+            return cur;
+        }
+
+        int FindState(void* model)
+        {
+            auto it = match_.find(model);
+            if (it != match_.end()) return it->second;
+            int found = -1;
+            const void* root = RootOf(model);
+            for (uint32_t i = 0; i < count_; ++i)
+                if (states_[i].model == root) { found = static_cast<int>(i); break; }
+            match_[model] = found;
+            return found;
+        }
+
+        bool EnsurePixelShader(IDirect3DDevice9* dev)
+        {
+            if (ps_) return true;
+            if (psFailed_) return false;
+            ID3DBlob* code = Compile(kPixelHLSL, "ps_2_0", "ghost.ps");
+            if (code)
+            {
+                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &ps_);
+                code->Release();
+            }
+            if (!ps_)
+            {
+                psFailed_ = true;
+                wxl::LogCat(kLog, "the pixel shader could not be made: no ghost effects are drawn");
+                return false;
+            }
+            return true;
+        }
+
+        // The vertex shader for the bound vertex declaration, made once per shape. null: this batch is left to the client.
+        VsEntry* VertexShaderFor(IDirect3DDevice9* dev)
+        {
+            VertexShape shape;
+            if (!ReadShape(dev, shape)) return nullptr;
+            auto it = vs_.find(shape.key);
+            if (it == vs_.end())
+            {
+                VsEntry e;
+                e.shape = shape;
+                const std::string hlsl = VertexHLSL(shape);
+                if (ID3DBlob* code = Compile(hlsl, "vs_2_0", "ghost.vs"))
+                {
+                    dev->CreateVertexShader(static_cast<const DWORD*>(code->GetBufferPointer()), &e.vs);
+                    code->Release();
+                }
+                e.failed = e.vs == nullptr;
+                if (e.failed) wxl::LogCat(kLog, "the vertex shader for the vertex format %s could not be made: those batches are left to the client", shape.key.c_str());
+                else if (o_.debug)
+                    wxl::LogCat(kLog, "vertex format %s: %s, %s, %s", shape.key.c_str(), shape.weights && shape.indices ? "skinned" : "not skinned",
+                                shape.normal ? "normals" : "NO normals (no sheen)", shape.uv ? "texture coordinates" : "NO texture coordinates");
+                it = vs_.emplace(shape.key, e).first;
+            }
+            return it->second.failed ? nullptr : &it->second;
+        }
+
+        Bounds BoundsOf(void* model)
+        {
+            auto it = bounds_.find(model);
+            if (it != bounds_.end()) return it->second;
+            Bounds b;
+            float lo = 0, hi = 0;
+            if (wxl::module::Api()->ghostModelBoundsZ(model, &lo, &hi) && hi > lo) { b.ok = true; b.zMin = lo; b.zMax = hi; }
+            bounds_[model] = b;
+            return b;
+        }
+
+        // Before the client's own draw: take the batch over, when it is a ghost's and everything for it is ready.
+        void OnPre(const ev::M2BatchDrawPreArgs& a)
+        {
+            pendingModel_ = nullptr;
+            if (!count_ || !a.device || !a.model || !a.skip) return;
+            const int idx = FindState(a.model);
+            if (idx < 0) return;
+            if (!wxl::module::Api()->ghostShadersEnabled()) return;       // the client is on its fixed pipeline: nothing to build on
+
+            IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(a.device);
+            if (!EnsurePixelShader(dev)) return;
+            VsEntry* vs = VertexShaderFor(dev);
+            if (!vs) return;
+
+            *a.skip = 1;                  // OnM2BatchDraw follows and draws it
+            pendingModel_ = a.model;
+            pendingState_ = idx;
+            pendingVs_ = vs;
+        }
+
+        // After the (skipped) native draw: the same draw, as a ghost.
+        void OnBatch(const ev::M2BatchDrawArgs& a)
+        {
+            if (!pendingModel_ || a.model != pendingModel_) { pendingModel_ = nullptr; return; }
+            pendingModel_ = nullptr;
+            IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(a.device);
+            if (!dev || !ps_ || !pendingVs_ || !pendingVs_->vs) return;
+            const WxlGhostState& st = states_[pendingState_];
+            const Bounds b = BoundsOf(a.model);
+
+            d3d9guard::ScopedDeviceState saved(dev);
+            if (!saved.Valid())
+            {
+                if (wxl::LogThrottle("ghost.state", 3, 300)) wxl::LogCat(kLog, "the device state could not be saved: a ghost batch was not drawn");
+                return;
+            }
+
+            // parameters: the vertex shader gets where the model's bottom is and 1 / its height; the pixel shader the look
+            const float vsParams[4] = { b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f, 0.0f };
+            const bool sheen = st.type == WXL_GHOST_TYPE_FRESNEL && pendingVs_->shape.normal;
+            const float psParams[3][4] = {
+                { ArgbChannel(st.colorArgb, 16), ArgbChannel(st.colorArgb, 8), ArgbChannel(st.colorArgb, 0), st.alpha },
+                { st.fresnelPower, sheen ? st.fresnelIntensity : 0.0f, b.ok ? st.ramp : 0.0f, o_.alphaRef },
+                { o_.brightness, 0.0f, 0.0f, 0.0f },
+            };
+
+            dev->SetVertexShader(pendingVs_->vs);
+            dev->SetPixelShader(ps_);
+            dev->SetVertexShaderConstantF(kParamReg, vsParams, 1);
+            dev->SetPixelShaderConstantF(kPsTintReg, &psParams[0][0], 3);
+
+            dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+            dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+
+            const D3DPRIMITIVETYPE prim = static_cast<D3DPRIMITIVETYPE>(a.primType);
+            if (o_.prepass)
+            {
+                // depth only: the nearest layer of the batch is what the color pass then keeps
+                dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+                dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+                dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+                dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
+                dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+                dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+            }
+            dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+            ++frameDraws_;
+
+            if (o_.debug && !diagnosed_)
+            {
+                // once: what the vertex shader read, for the first ghost batch (the client's constants as they stand now)
+                diagnosed_ = true;
+                float c[4][4] = {}, bones[3][4] = {};
+                dev->GetVertexShaderConstantF(kProjReg, &c[0][0], 4);
+                dev->GetVertexShaderConstantF(kBoneReg, &bones[0][0], 3);
+                wxl::LogCat(kLog, "first ghost batch: projection c2..c5 = [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f]",
+                            c[0][0], c[0][1], c[0][2], c[0][3], c[1][0], c[1][1], c[1][2], c[1][3], c[2][0], c[2][1], c[2][2], c[2][3], c[3][0], c[3][1], c[3][2], c[3][3]);
+                wxl::LogCat(kLog, "first ghost batch: bone 0 c31..c33 = [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f] [%.3f %.3f %.3f %.3f], model height z %.3f..%.3f (%s), %u verts, %u prims",
+                            bones[0][0], bones[0][1], bones[0][2], bones[0][3], bones[1][0], bones[1][1], bones[1][2], bones[1][3], bones[2][0], bones[2][1], bones[2][2], bones[2][3],
+                            b.zMin, b.zMax, b.ok ? "known" : "UNKNOWN: no ramp", a.numVerts, a.primCount);
+            }
+            // `saved` puts the whole device state back as this scope ends
+        }
+
+        static constexpr uint32_t kMaxStates = 64;
+        WxlGhostState states_[kMaxStates] = {};
+        uint32_t count_ = 0;
+        bool     active_ = false;
+        std::unordered_map<void*, int>    match_;
+        std::unordered_map<void*, Bounds> bounds_;
+        IDirect3DPixelShader9* ps_ = nullptr;
+        bool psFailed_ = false;
+        std::unordered_map<std::string, VsEntry> vs_;
+        void*    pendingModel_ = nullptr;
+        int      pendingState_ = 0;
+        VsEntry* pendingVs_ = nullptr;
+        uint32_t frameDraws_ = 0;
+        bool     diagnosed_ = false;
+        uint64_t iniStamp_ = 0;
+        Options  o_;
+    };
+
+    bool Start()
+    {
+        if (IniInt("Enabled", 1) == 0)
+        {
+            wxl::LogCat(kLog, "ghost effects off ([Ghost] Enabled=0): the effects of VisualEffectsExtra.csv are not drawn");
+            return false;
+        }
+        static Ghost s_ghost;
+        wxl::LogCat(kLog, "ghost effects ready: they draw once a unit has an effect (VisualEffectsExtra.csv + SpellVisualExtra.csv)");
+        return true;
+    }
+}

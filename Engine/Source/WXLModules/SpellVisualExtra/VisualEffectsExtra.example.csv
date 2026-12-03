@@ -1,0 +1,23 @@
+# VisualEffectsExtra.csv: put it in the WXL folder beside the client executable (WXL\VisualEffectsExtra.csv; the name can be changed
+# with [SpellVisualExtra] EffectsFile). Read again whenever it is saved. See SpellVisualExtra.md.
+#
+# A library of ghost looks. One line per effect; the eight ...Effect columns of SpellVisualExtra.csv name them by ID. An effect turns the model of
+# the unit it is on (a mount and its rider together) translucent, in one color, with an unlit sheen on the edges, fading toward the bottom.
+#
+# ID                 the effect's id (a whole number above 0)
+# StateTransparency  opacity once ramped up, in percent (1..100); empty = 100
+# AlphaRampUp        percent of the model's height, from the bottom, over which the opacity rises from 0 to StateTransparency; empty or 0 = no ramp
+# Color              a ParticleColor.dbc id (the tint of the grayscale model and the color of the sheen); empty or 0 = white
+# ColorLevel         0 = the row's start color, 1 = middle, 2 = end
+# ColorSlot          optional: which of the row's three color slots (0..2); empty = 0
+# EffectType         0 = the ghost only, 1 = plus the Fresnel sheen on the edges
+# FresnelPower       how tight the sheen hugs the edges (higher = thinner), e.g. 3; empty = [Ghost] FresnelPower
+# FresnelIntensity   how bright it is, e.g. 1.5; empty = [Ghost] FresnelIntensity
+# FadeMs             fade in when it starts and out when it ends, in ms; empty = none
+# DurationMs         for a Cast effect: how long it lasts; empty = 3000
+#
+# Examples (the color ids are placeholders, replace them):
+#   1;45;60;9001;1;1;3;1.5;400;     a spirit: 45% opaque above, fading out over the lower 60% of the model, the middle color of ParticleColor 9001, with the sheen
+#   2;30;0;9002;0;0;;;250;          a plain translucent tint, no ramp, no sheen
+#   3;60;80;9003;2;1;2;2;300;1500   a flash of 1.5 seconds (as a Cast effect)
+ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs
