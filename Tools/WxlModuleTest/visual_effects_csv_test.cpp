@@ -20,6 +20,9 @@ int main()
     Check(t[1].transparency == 40 && t[1].rampUp == 60 && t[1].color == 5 && t[1].colorLevel == 1 && t[1].type == 1 && t[1].colorSlot == 0, "the cells are read");
     Check(t[2].transparency == 100 && t[2].rampUp == 0 && t[2].color == 0 && t[2].type == 0 && t[2].fresnelPower < 0 && t[2].fadeMs == 0, "an empty row is the plain defaults");
 
+    n = ParseEffects("ID;KeepModel\n1;0\n2;1\n3;\n4;5\n5;x\n6;3\n7;2\n", t, prob);
+    Check(n == 7 && t[1].keepModel == 0 && t[2].keepModel == 1 && t[3].keepModel < 0 && t[4].keepModel < 0 && t[5].keepModel < 0 && t[6].keepModel == 3 && t[7].keepModel < 0 && !prob.empty(), "KeepModel: 0 replaces, 1 keeps, 3 keeps and fades the model, empty or bad (also 2) = the ini default");
+
     n = ParseEffects("ID;EffectType;ColorSlot;FresnelPower;FresnelIntensity;FadeMs;DurationMs;Color\n7;1;2;3.5;0.75;300;2500;9\n", t, prob);
     Check(n == 1 && t[7].colorSlot == 2 && t[7].fresnelPower == 3.5f && t[7].fresnelIntensity == 0.75f && t[7].fadeMs == 300 && t[7].durationMs == 2500 && t[7].color == 9, "columns by name, in any order, the optional ones too");
 

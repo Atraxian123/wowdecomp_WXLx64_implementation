@@ -325,6 +325,8 @@ namespace wxl::spellvisualextra
                 return;
             }
             const float defPower = IniFloat("Ghost", "FresnelPower", 3.0f), defIntensity = IniFloat("Ghost", "FresnelIntensity", 1.5f);
+            const int iniKeep = Api()->iniGetInt("Ghost", "KeepModel", 1);
+            const uint32_t defKeep = iniKeep == 0 ? WXL_GHOST_KEEP_REPLACE : (iniKeep == 3 ? WXL_GHOST_KEEP_FADE : WXL_GHOST_KEEP_OVERLAY);     // the default of an effect that leaves KeepModel empty
             std::vector<WxlGhostEffect> out;
             if (g_cfg.enabled && g_cfg.effects)
                 for (const auto& kv : g_fx)
@@ -346,6 +348,7 @@ namespace wxl::spellvisualextra
                     e.fresnelIntensity = r.fresnelIntensity >= 0.0f ? r.fresnelIntensity : defIntensity;
                     e.fadeMs = r.fadeMs;
                     e.durationMs = r.durationMs;
+                    e.keepModel = r.keepModel < 0 ? defKeep : static_cast<uint32_t>(r.keepModel);
                     out.push_back(e);
                 }
             Api()->ghostSetEffects(out.empty() ? nullptr : out.data(), static_cast<uint32_t>(out.size()));

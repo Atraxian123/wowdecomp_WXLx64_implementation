@@ -105,7 +105,7 @@ namespace wxl::api::ghosthost
             const void* root = RootModel(Unit(shown[i].unit));
             if (!root) continue;                                   // not visible (or no model yet): nothing to draw this frame
             const WxlGhostEffect& fx = *shown[i].fx;
-            out[count++] = { root, fx.alpha * shown[i].fade, fx.ramp, fx.colorArgb, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, 0 };
+            out[count++] = { root, fx.alpha * shown[i].fade, fx.ramp, fx.colorArgb, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade };
         }
         return count;
     }

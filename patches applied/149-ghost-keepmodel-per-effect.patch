@@ -1,0 +1,360 @@
+diff --git a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+index a06a231..c5b60f3 100644
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -494,6 +494,7 @@ typedef struct WxlGhostEffect
+     float    fresnelIntensity;  /* how bright it is */
+     uint32_t fadeMs;            /* fade in when it starts, fade out when it ends; 0 = none */
+     uint32_t durationMs;        /* for the cast moment of the module: how long it lasts (the core does not use it) */
++    uint32_t keepModel;         /* 1 = the unit's normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is see-through) */
+ } WxlGhostEffect;
+ /* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
+  * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model
+@@ -507,7 +508,7 @@ typedef struct WxlGhostState
+     uint32_t    type;
+     float       fresnelPower;
+     float       fresnelIntensity;
+-    uint32_t    reserved;
++    uint32_t    keepModel;      /* the effect's keepModel: 1 = blended over the normal model, 0 = replaces it */
+ } WxlGhostState;
+ /* A visible unit that carries an aura of one of the asked spells. */
+ typedef struct WxlGhostAuraHolder
+diff --git a/Engine/Source/WXLApi/GhostHost.cpp b/Engine/Source/WXLApi/GhostHost.cpp
+index df3b8b6..061c631 100644
+--- a/Engine/Source/WXLApi/GhostHost.cpp
++++ b/Engine/Source/WXLApi/GhostHost.cpp
+@@ -105,7 +105,7 @@ namespace wxl::api::ghosthost
+             const void* root = RootModel(Unit(shown[i].unit));
+             if (!root) continue;                                   // not visible (or no model yet): nothing to draw this frame
+             const WxlGhostEffect& fx = *shown[i].fx;
+-            out[count++] = { root, fx.alpha * shown[i].fade, fx.ramp, fx.colorArgb, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, 0 };
++            out[count++] = { root, fx.alpha * shown[i].fade, fx.ramp, fx.colorArgb, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel ? 1u : 0u };
+         }
+         return count;
+     }
+diff --git a/Engine/Source/WXLModules/Ghost/Ghost.cpp b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+index 65d98b0..92ccc38 100644
+--- a/Engine/Source/WXLModules/Ghost/Ghost.cpp
++++ b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+@@ -19,9 +19,11 @@
+ // How it draws. The core says which units have an effect (ghostStates: the root model of each, with the look; a unit that is handing over from
+ // one effect to another has two entries, each with the share it has of the unit). For every model batch of such a unit the core's device raises
+ // OnM2BatchDrawPre before its own draw, and OnM2BatchDraw after it with the same parameters and the buffers still bound; there the module draws
+-// the batch as a ghost layer. By default ([Ghost] KeepModel=1) the client's own draw is left alone and the layer is blended OVER it: where an
+-// effect is faded (the ramp from the bottom, the fade in and out, a hand-over to another effect) the unit's normal look shows through, and the
+-// effect grows out of it. With KeepModel=0 the module stops the client's draw and the layer replaces it, so what is faded is see-through.
++// the batch as a ghost layer. Each effect says which way (KeepModel column of VisualEffectsExtra.csv, WxlGhostState::keepModel). With 1 the client's
++// own draw is left alone and the layer is blended OVER it: where the effect is faded (the ramp from the bottom, the fade in and out, a hand-over
++// to another effect) the unit's normal look shows through, and the effect grows out of it. With 0 the module stops the client's draw and the
++// layer replaces it, so what is faded is see-through. A unit whose layers disagree (a hand-over between the two kinds) has the client's draw
++// stopped while any of its layers replaces it.
+ // The layer is drawn:
+ //   * its own vertex shader, which repeats what the client's does for M2 models (the bone palette from c31, the projection from c2..c5, see
+ //     ShaderEffect.cpp) and also gives the pixel shader the view-space normal (for the sheen) and the height of the vertex in its model (for
+@@ -228,7 +230,6 @@ namespace wxl::ghost
+             bool  debug = false;        // [Ghost] Debug
+             float alphaRef = 0.35f;     // [Ghost] AlphaRef: texture alpha below this is cut out (fur, wings, hair cards)
+             float brightness = 1.0f;    // [Ghost] Brightness: how bright the grayscale is before the tint
+-            bool  keepModel = true;     // [Ghost] KeepModel: the client's own draw stays and the effect is blended over it (0: the effect replaces it)
+         };
+ 
+         Ghost()
+@@ -250,7 +251,6 @@ namespace wxl::ghost
+             o_.debug      = IniInt("Debug", 0) != 0;
+             o_.alphaRef   = IniFloat("AlphaRef", 0.35f);
+             o_.brightness = IniFloat("Brightness", 1.0f);
+-            o_.keepModel  = IniInt("KeepModel", 1) != 0;
+         }
+ 
+         void OnEndScene(const ev::EndSceneArgs&)
+@@ -363,7 +363,7 @@ namespace wxl::ghost
+             return b;
+         }
+ 
+-        // Before the client's own draw: note the batch (and take it over with KeepModel=0), when it is a ghost's and everything for it is ready.
++        // Before the client's own draw: note the batch (and take it over when one of its effects replaces the model), when it is a ghost's and everything for it is ready.
+         void OnPre(const ev::M2BatchDrawPreArgs& a)
+         {
+             pendingModel_ = nullptr;
+@@ -377,13 +377,15 @@ namespace wxl::ghost
+             VsEntry* vs = VertexShaderFor(dev);
+             if (!vs) return;
+ 
+-            if (!o_.keepModel) *a.skip = 1;   // the effect replaces the client's draw: OnM2BatchDraw follows and draws it (else the client's draw stays under it)
++            bool replaces = false;
++            for (int i : layers) if (!states_[i].keepModel) replaces = true;
++            if (replaces) *a.skip = 1;   // an effect replaces the client's draw: OnM2BatchDraw follows and draws it (else the client's draw stays under it)
+             pendingModel_ = a.model;
+             pendingLayers_ = &layers;
+             pendingVs_ = vs;
+         }
+ 
+-        // After the native draw (skipped, with KeepModel=0): the same draw, as a ghost layer per effect the unit has.
++        // After the native draw (skipped when an effect replaces the model): the same draw, as a ghost layer per effect the unit has.
+         void OnBatch(const ev::M2BatchDrawArgs& a)
+         {
+             if (!pendingModel_ || a.model != pendingModel_) { pendingModel_ = nullptr; return; }
+@@ -412,24 +414,24 @@ namespace wxl::ghost
+             dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+             dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+ 
+-            const D3DPRIMITIVETYPE prim = static_cast<D3DPRIMITIVETYPE>(a.primType);
+-            if (o_.keepModel)
+-            {
+-                // over the client's own draw of this batch: the same triangles, so they sit at the same depth; no depth write (the layers of a
+-                // unit must all pass, and so must what is drawn after), and a small bias toward the viewer so the two draws, which do not round
+-                // their positions identically, do not fight (the sign follows the depth function the client uses, as the outline's does)
+-                DWORD zFunc = D3DCMP_LESSEQUAL;
+-                const bool reversed = SUCCEEDED(dev->GetRenderState(D3DRS_ZFUNC, &zFunc)) && (zFunc == D3DCMP_GREATER || zFunc == D3DCMP_GREATEREQUAL);
+-                const float sign = reversed ? 1.0f : -1.0f;
+-                const float bias = sign * 1.0e-5f, slope = sign * 1.0f;
+-                DWORD biasBits = 0, slopeBits = 0;
+-                std::memcpy(&biasBits, &bias, sizeof(biasBits));
+-                std::memcpy(&slopeBits, &slope, sizeof(slopeBits));
+-                dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+-                dev->SetRenderState(D3DRS_DEPTHBIAS, biasBits);
+-                dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slopeBits);
+-            }
+-
++            const D3DPRIMITIVETYPE prim = static_cast<D3DPRIMITIVETYPE>(a.primType);
++            // what the client had, for a layer that replaces the model after a layer that kept it (which changes these)
++            DWORD zWrite0 = TRUE, bias0 = 0, slope0 = 0;
++            dev->GetRenderState(D3DRS_ZWRITEENABLE, &zWrite0);
++            dev->GetRenderState(D3DRS_DEPTHBIAS, &bias0);
++            dev->GetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, &slope0);
++            bool firstReplace = true;
++            // a layer that keeps the model sits over the client's own draw of this batch: the same triangles, so they sit at the same depth; no depth
++            // write (the layers of a unit must all pass, and so must what is drawn after), and a small bias toward the viewer so the two draws, which do
++            // not round their positions identically, do not fight (the sign follows the depth function the client uses, as the outline's does)
++            DWORD zFunc = D3DCMP_LESSEQUAL;
++            const bool reversed = SUCCEEDED(dev->GetRenderState(D3DRS_ZFUNC, &zFunc)) && (zFunc == D3DCMP_GREATER || zFunc == D3DCMP_GREATEREQUAL);
++            const float sign = reversed ? 1.0f : -1.0f;
++            const float keepBias = sign * 1.0e-5f, keepSlope = sign * 1.0f;
++            DWORD keepBiasBits = 0, keepSlopeBits = 0;
++            std::memcpy(&keepBiasBits, &keepBias, sizeof(keepBiasBits));
++            std::memcpy(&keepSlopeBits, &keepSlope, sizeof(keepSlopeBits));
++
+             for (size_t layer = 0; layer < layers.size(); ++layer)
+             {
+                 const WxlGhostState& st = states_[layers[layer]];
+@@ -441,7 +443,21 @@ namespace wxl::ghost
+                 };
+                 dev->SetPixelShaderConstantF(kPsTintReg, &psParams[0][0], 3);
+ 
+-                if (!o_.keepModel && o_.prepass && layer == 0)
++                if (st.keepModel)
++                {
++                    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
++                    dev->SetRenderState(D3DRS_DEPTHBIAS, keepBiasBits);
++                    dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, keepSlopeBits);
++                }
++                else
++                {
++                    // replaces the model: the client's state (an earlier layer that kept it changed these)
++                    dev->SetRenderState(D3DRS_ZWRITEENABLE, zWrite0);
++                    dev->SetRenderState(D3DRS_DEPTHBIAS, bias0);
++                    dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slope0);
++                }
++
++                if (!st.keepModel && o_.prepass && firstReplace)
+                 {
+                     // depth only: the nearest layer of the batch is what the color pass then keeps
+                     dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+@@ -452,6 +468,7 @@ namespace wxl::ghost
+                     dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+                 }
+                 dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
++                if (!st.keepModel) firstReplace = false;
+                 ++frameDraws_;
+             }
+ 
+diff --git a/Engine/Source/WXLModules/Ghost/README.md b/Engine/Source/WXLModules/Ghost/README.md
+index 45ae377..adac856 100644
+--- a/Engine/Source/WXLModules/Ghost/README.md
++++ b/Engine/Source/WXLModules/Ghost/README.md
+@@ -16,8 +16,8 @@ the module instead of by the client, batch by batch.
+ ```ini
+ [Ghost]
+ Enabled=1            ; 0 = the module does not load (needs a restart)
+-KeepModel=1          ; 1 = the normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is see-through)
+-DepthPrepass=1       ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (KeepModel=0 only)
++KeepModel=1          ; the default of an effect that leaves the KeepModel column of VisualEffectsExtra.csv empty: 1 = the normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is see-through)
++DepthPrepass=1       ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (only for the effects that replace the model)
+ AlphaRef=0.35        ; texture alpha below this is cut out (fur, wings and hair cards)
+ Brightness=1.0       ; how bright the grayscale texture is before the tint
+ FresnelPower=3.0     ; the defaults of an effect of VisualEffectsExtra.csv that leaves its own empty
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+index e0db268..e9645e8 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -325,6 +325,7 @@ namespace wxl::spellvisualextra
+                 return;
+             }
+             const float defPower = IniFloat("Ghost", "FresnelPower", 3.0f), defIntensity = IniFloat("Ghost", "FresnelIntensity", 1.5f);
++            const bool defKeep = Api()->iniGetInt("Ghost", "KeepModel", 1) != 0;     // the default of an effect that leaves KeepModel empty
+             std::vector<WxlGhostEffect> out;
+             if (g_cfg.enabled && g_cfg.effects)
+                 for (const auto& kv : g_fx)
+@@ -346,6 +347,7 @@ namespace wxl::spellvisualextra
+                     e.fresnelIntensity = r.fresnelIntensity >= 0.0f ? r.fresnelIntensity : defIntensity;
+                     e.fadeMs = r.fadeMs;
+                     e.durationMs = r.durationMs;
++                    e.keepModel = r.keepModel < 0 ? (defKeep ? 1u : 0u) : static_cast<uint32_t>(r.keepModel);
+                     out.push_back(e);
+                 }
+             Api()->ghostSetEffects(out.empty() ? nullptr : out.data(), static_cast<uint32_t>(out.size()));
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+index 18a62b1..c2b8f0a 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -167,6 +167,7 @@ translucent, in one color, with an unlit sheen on its edges, fading toward the b
+ | `FresnelIntensity` | How bright the sheen is. Empty = `[Ghost] FresnelIntensity` (1.5). |
+ | `FadeMs` | The effect fades in over this time when it starts and out when it ends. Empty = no fade. |
+ | `DurationMs` | For a **cast** effect (which has no natural end): how long it lasts. Empty = 3000. The other moments last as long as the cast, channel or aura. |
++| `KeepModel` | `0`: the effect **replaces** the unit's model, so what is faded (the ramp from the bottom, the fade in and out) is see-through. `1`: the normal model **stays** and the effect is blended over it, so what is faded shows the normal look. Empty = `[Ghost] KeepModel` (1). While a unit hands over from one effect to another and the two disagree, the normal model is hidden for as long as one of them replaces it. |
+ 
+ The file reads like `SpellVisualExtra.csv`: a header in any order (or none, then the order above), `;` `,` or a tab, `#` and `//` comments, decimal
+ or `0x` numbers; a bad cell is read as empty and named in `WXL.log`; `FresnelPower` and `FresnelIntensity` are plain decimal numbers (`1.5`). Values out
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
+index 0e78700..02b6fae 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
+@@ -15,9 +15,11 @@
+ # FresnelIntensity   how bright it is, e.g. 1.5; empty = [Ghost] FresnelIntensity
+ # FadeMs             fade in when it starts and out when it ends, in ms; empty = none
+ # DurationMs         for a Cast effect: how long it lasts; empty = 3000
++# KeepModel          0 = the effect replaces the unit's model (what is faded is see-through), 1 = the normal model stays and the effect is blended
++#                    over it (what is faded shows the normal look); empty = [Ghost] KeepModel (1)
+ #
+ # Examples (the color ids are placeholders, replace them):
+ #   1;45;60;9001;1;1;3;1.5;400;     a spirit: 45% opaque above, fading out over the lower 60% of the model, the middle color of ParticleColor 9001, with the sheen
+ #   2;30;0;9002;0;0;;;250;          a plain translucent tint, no ramp, no sheen
+ #   3;60;80;9003;2;1;2;2;300;1500   a flash of 1.5 seconds (as a Cast effect)
+-ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs
++ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
+index 654e986..10f7592 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
+@@ -25,6 +25,7 @@ namespace wxl::spellvisualextra
+         float    fresnelIntensity = -1.0f;   // FresnelIntensity: < 0 = the [Ghost] ini default
+         uint32_t fadeMs       = 0;       // FadeMs: fade in and out
+         uint32_t durationMs   = 0;       // DurationMs: for a cast effect, how long it lasts; 0 = the module's default
++        int32_t  keepModel    = -1;      // KeepModel: 0 = the effect replaces the model, 1 = the model stays and the effect is blended over it; < 0 = the [Ghost] ini default
+     };
+ 
+     using EffectTable = std::unordered_map<uint32_t, EffectRow>;
+@@ -52,9 +53,9 @@ namespace wxl::spellvisualextra
+         size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+                       static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
+ 
+-        static const char* const kNames[11] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "EffectType",
+-                                                "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs" };
+-        int col[11] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };      // the cell each is in, -1 = no column
++        static const char* const kNames[12] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "EffectType",
++                                                "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel" };
++        int col[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };      // the cell each is in, -1 = no column
+         char delim = 0;
+         bool first = true;
+         int lineNo = 0;
+@@ -85,7 +86,7 @@ namespace wxl::spellvisualextra
+                     {
+                         const std::string k = csv::Key(cells[i]);
+                         if (k == "effectid") { col[0] = static_cast<int>(i); continue; }
+-                        for (int f = 0; f < 11; ++f)
++                        for (int f = 0; f < 12; ++f)
+                             if (k == csv::Key(kNames[f])) col[f] = static_cast<int>(i);
+                     }
+                     if (col[0] < 0)
+@@ -135,6 +136,17 @@ namespace wxl::spellvisualextra
+                 else problem(lineNo, std::string(kNames[k + 9]) + " '" + c + "' is not a whole number: read as empty");
+             }
+ 
++            {
++                const std::string c = cell(col[11]);
++                if (!c.empty())
++                {
++                    uint32_t v = 0;
++                    if (!csv::ParseUInt(c, v)) problem(lineNo, "KeepModel '" + c + "' is not a whole number: read as empty");
++                    else if (v > 1) problem(lineNo, "KeepModel " + std::to_string(v) + " is not known (0 replace the model, 1 keep it): read as empty");
++                    else row.keepModel = static_cast<int32_t>(v);
++                }
++            }
++
+             // keep the values to what the renderer takes
+             if (row.transparency == 0) row.transparency = 100;
+             if (row.transparency > 100) { problem(lineNo, "StateTransparency above 100: read as 100"); row.transparency = 100; }
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+index fcd69df..2cd0978 100644
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -157,10 +157,11 @@ Enabled=1
+ Enabled=1
+ ; 0 = the ghost effect renderer does not load (needs a restart). It draws the units that have an effect of VisualEffectsExtra.csv
+ KeepModel=1
++; The default of an effect that leaves the KeepModel column of VisualEffectsExtra.csv empty (the column decides per effect).
+ ; 1 = the unit's normal look stays and the effect is blended over it: where the effect is faded (the ramp from the bottom, the fade in and out,
+ ; the hand-over to another effect) the normal model shows, and the effect grows out of it. 0 = the effect replaces the model, so what is faded is see-through
+ DepthPrepass=1
+-; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (only with KeepModel=0)
++; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (only for effects with KeepModel 0)
+ AlphaRef=0.35
+ ; texture alpha below this is cut out (fur, wings, hair cards)
+ Brightness=1.0
+diff --git a/README.md b/README.md
+index cf485f4..6336b33 100644
+--- a/README.md
++++ b/README.md
+@@ -283,7 +283,7 @@ optional second projectile (with its own impact, precast and cast kits), from `W
+ ### Ghost effects (`wxl_ghost`)
+ 
+ Draws the units that have a ghost effect (`WXL\VisualEffectsExtra.csv`, put on units by the eight `...Effect` columns of `SpellVisualExtra.csv`) as translucent shells in one color
+-with an unlit sheen on their edges, more transparent toward the bottom. Keys `[Ghost]`: `Enabled` (1), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0),
++with an unlit sheen on their edges, more transparent toward the bottom. Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the `KeepModel` column of `VisualEffectsExtra.csv` empty; 0 = the effect replaces the model, 1 = the model stays under it), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0),
+ `FresnelPower` (3.0) and `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and
+ it leaves the models to the client when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
+ 
+@@ -437,7 +437,7 @@ Details: `Engine/Source/WXLModules/ModernM2/README.md` and `Engine/Source/WXLMod
+ ## Ghost effects: implementation
+ 
+ **The library and the moments** (`wxl_spellvisualextra`, `VisualEffectsExtraCsv.h`, `SpellVisualExtra.cpp`). `VisualEffectsExtra.csv` is parsed by `ParseEffects` into an
+-`EffectTable` (an effect per id: opacity, ramp, `ParticleColor` id, level and slot, type, Fresnel power and intensity, fade, duration), and handed to the core by
++`EffectTable` (an effect per id: opacity, ramp, `ParticleColor` id, level and slot, type, Fresnel power and intensity, fade, duration, keep-model), and handed to the core by
+ `ghostSetEffects` as `WxlGhostEffect`s with the color already read from `ParticleColor.dbc` (`ghostParticleColor`, a `CImVector`: `0xAARRGGBB`) and the ini defaults filled in.
+ The eight `...Effect` columns of `SpellVisualExtra.csv` are `Row::fx[8]` (`kFxCasterPrecast` .. `kFxTargetState`), and a row with only effects is kept. The module puts
+ an effect on a unit with `ghostApply(unit, token, effect, duration)` and ends it with `ghostRelease(unit, token)`; the token is the module's own id of that moment, so
+diff --git a/Tools/WxlModuleTest/spell_visual_extra_test.cpp b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+index 248cf5f..41faa1b 100644
+--- a/Tools/WxlModuleTest/spell_visual_extra_test.cpp
++++ b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+@@ -579,7 +579,7 @@ int main(int argc, char** argv)
+ 
+         mkdir("WXL", 0755);
+         { std::ofstream f("WXL/VisualEffectsExtra.csv", std::ios::binary | std::ios::trunc);
+-          f << "ID;StateTransparency;AlphaRampUp;Color;ColorLevel;EffectType;FadeMs;DurationMs\n1;40;60;5;1;1;300;\n2;70;;;;0;;1500\n3;50;;99;;;;\n"; }
++          f << "ID;StateTransparency;AlphaRampUp;Color;ColorLevel;EffectType;FadeMs;DurationMs;KeepModel\n1;40;60;5;1;1;300;;0\n2;70;;;;0;;1500;1\n3;50;;99;;;;;\n"; }
+         WriteCsv("ID;CasterPrecastEffect;TargetPrecastEffect;CasterCastEffect;TargetCastEffect;CasterChannelEffect;TargetChannelEffect;CasterStateEffect;TargetStateEffect\n5;1;2;2;1;1;2;1;2\n");
+         Tick(1200);
+ 
+@@ -590,6 +590,7 @@ int main(int argc, char** argv)
+         Check(lib(1) && lib(1)->fresnelPower == 3.0f && lib(1)->fresnelIntensity == 1.5f, "the Fresnel defaults when the cells are empty");
+         Check(lib(2) && lib(2)->alpha > 0.699f && lib(2)->alpha < 0.701f && lib(2)->type == WXL_GHOST_TYPE_PLAIN && lib(2)->durationMs == 1500 && lib(2)->colorArgb == 0xFFFFFFFFu && lib(2)->ramp == 0.0f,
+               "effect 2: 70% opaque, plain, 1500 ms duration, no color is white");
++        Check(lib(1) && lib(1)->keepModel == 0 && lib(2) && lib(2)->keepModel == 1 && lib(3) && lib(3)->keepModel == 1, "KeepModel per effect: 0 replaces, 1 keeps, empty = the [Ghost] ini default (1)");
+         Check(lib(3) && lib(3)->colorArgb == 0xFFFFFFFFu && LogHas("color 99 is not in ParticleColor.dbc"), "a color that the DBC does not have: grayscale, and it is said");
+ 
+         // precast: the caster's and the target's effect while the cast runs
+diff --git a/Tools/WxlModuleTest/visual_effects_csv_test.cpp b/Tools/WxlModuleTest/visual_effects_csv_test.cpp
+index 42b88fa..3caa23f 100644
+--- a/Tools/WxlModuleTest/visual_effects_csv_test.cpp
++++ b/Tools/WxlModuleTest/visual_effects_csv_test.cpp
+@@ -20,6 +20,9 @@ int main()
+     Check(t[1].transparency == 40 && t[1].rampUp == 60 && t[1].color == 5 && t[1].colorLevel == 1 && t[1].type == 1 && t[1].colorSlot == 0, "the cells are read");
+     Check(t[2].transparency == 100 && t[2].rampUp == 0 && t[2].color == 0 && t[2].type == 0 && t[2].fresnelPower < 0 && t[2].fadeMs == 0, "an empty row is the plain defaults");
+ 
++    n = ParseEffects("ID;KeepModel\n1;0\n2;1\n3;\n4;5\n5;x\n", t, prob);
++    Check(n == 5 && t[1].keepModel == 0 && t[2].keepModel == 1 && t[3].keepModel < 0 && t[4].keepModel < 0 && t[5].keepModel < 0 && !prob.empty(), "KeepModel: 0 replaces, 1 keeps, empty or bad = the ini default");
++
+     n = ParseEffects("ID;EffectType;ColorSlot;FresnelPower;FresnelIntensity;FadeMs;DurationMs;Color\n7;1;2;3.5;0.75;300;2500;9\n", t, prob);
+     Check(n == 1 && t[7].colorSlot == 2 && t[7].fresnelPower == 3.5f && t[7].fresnelIntensity == 0.75f && t[7].fadeMs == 300 && t[7].durationMs == 2500 && t[7].color == 9, "columns by name, in any order, the optional ones too");
+ 

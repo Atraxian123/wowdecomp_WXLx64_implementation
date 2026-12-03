@@ -16,8 +16,8 @@ the module instead of by the client, batch by batch.
 ```ini
 [Ghost]
 Enabled=1            ; 0 = the module does not load (needs a restart)
-KeepModel=1          ; 1 = the normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is see-through)
-DepthPrepass=1       ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (KeepModel=0 only)
+KeepModel=1          ; the default of an effect that leaves the KeepModel column of VisualEffectsExtra.csv empty: 1 = the normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is see-through); 3 = as 1, and the model underneath takes the same alpha and ramp, eased in and out with the effect
+DepthPrepass=1       ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (only for the effects that replace the model)
 AlphaRef=0.35        ; texture alpha below this is cut out (fur, wings and hair cards)
 Brightness=1.0       ; how bright the grayscale texture is before the tint
 FresnelPower=3.0     ; the defaults of an effect of VisualEffectsExtra.csv that leaves its own empty

@@ -25,6 +25,7 @@ namespace wxl::spellvisualextra
         float    fresnelIntensity = -1.0f;   // FresnelIntensity: < 0 = the [Ghost] ini default
         uint32_t fadeMs       = 0;       // FadeMs: fade in and out
         uint32_t durationMs   = 0;       // DurationMs: for a cast effect, how long it lasts; 0 = the module's default
+        int32_t  keepModel    = -1;      // KeepModel: 0 = the effect replaces the model, 1 = the model stays and the effect is blended over it, 3 = as 1 and the model underneath follows the effect's alpha; < 0 = the [Ghost] ini default
     };
 
     using EffectTable = std::unordered_map<uint32_t, EffectRow>;
@@ -52,9 +53,9 @@ namespace wxl::spellvisualextra
         size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
                       static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
 
-        static const char* const kNames[11] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "EffectType",
-                                                "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs" };
-        int col[11] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };      // the cell each is in, -1 = no column
+        static const char* const kNames[12] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "EffectType",
+                                                "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel" };
+        int col[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };      // the cell each is in, -1 = no column
         char delim = 0;
         bool first = true;
         int lineNo = 0;
@@ -85,7 +86,7 @@ namespace wxl::spellvisualextra
                     {
                         const std::string k = csv::Key(cells[i]);
                         if (k == "effectid") { col[0] = static_cast<int>(i); continue; }
-                        for (int f = 0; f < 11; ++f)
+                        for (int f = 0; f < 12; ++f)
                             if (k == csv::Key(kNames[f])) col[f] = static_cast<int>(i);
                     }
                     if (col[0] < 0)
@@ -133,6 +134,17 @@ namespace wxl::spellvisualextra
                 uint32_t v = 0;
                 if (csv::ParseUInt(c, v)) *times[k] = v;
                 else problem(lineNo, std::string(kNames[k + 9]) + " '" + c + "' is not a whole number: read as empty");
+            }
+
+            {
+                const std::string c = cell(col[11]);
+                if (!c.empty())
+                {
+                    uint32_t v = 0;
+                    if (!csv::ParseUInt(c, v)) problem(lineNo, "KeepModel '" + c + "' is not a whole number: read as empty");
+                    else if (v != 0 && v != 1 && v != 3) problem(lineNo, "KeepModel " + std::to_string(v) + " is not known (0 replaces the model, 1 keeps it, 3 keeps it and fades it with the effect): read as empty");
+                    else row.keepModel = static_cast<int32_t>(v);
+                }
             }
 
             // keep the values to what the renderer takes

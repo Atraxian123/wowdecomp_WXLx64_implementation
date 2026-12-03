@@ -283,7 +283,7 @@ optional second projectile (with its own impact, precast and cast kits), from `W
 ### Ghost effects (`wxl_ghost`)
 
 Draws the units that have a ghost effect (`WXL\VisualEffectsExtra.csv`, put on units by the eight `...Effect` columns of `SpellVisualExtra.csv`) as translucent shells in one color
-with an unlit sheen on their edges, more transparent toward the bottom. Keys `[Ghost]`: `Enabled` (1), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0),
+with an unlit sheen on their edges, more transparent toward the bottom. Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the `KeepModel` column of `VisualEffectsExtra.csv` empty; 0 = the effect replaces the model, 1 = the model stays under it, 3 = it stays and takes the effect's alpha too), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0),
 `FresnelPower` (3.0) and `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and
 it leaves the models to the client when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
 
@@ -437,7 +437,7 @@ Details: `Engine/Source/WXLModules/ModernM2/README.md` and `Engine/Source/WXLMod
 ## Ghost effects: implementation
 
 **The library and the moments** (`wxl_spellvisualextra`, `VisualEffectsExtraCsv.h`, `SpellVisualExtra.cpp`). `VisualEffectsExtra.csv` is parsed by `ParseEffects` into an
-`EffectTable` (an effect per id: opacity, ramp, `ParticleColor` id, level and slot, type, Fresnel power and intensity, fade, duration), and handed to the core by
+`EffectTable` (an effect per id: opacity, ramp, `ParticleColor` id, level and slot, type, Fresnel power and intensity, fade, duration, keep-model), and handed to the core by
 `ghostSetEffects` as `WxlGhostEffect`s with the color already read from `ParticleColor.dbc` (`ghostParticleColor`, a `CImVector`: `0xAARRGGBB`) and the ini defaults filled in.
 The eight `...Effect` columns of `SpellVisualExtra.csv` are `Row::fx[8]` (`kFxCasterPrecast` .. `kFxTargetState`), and a row with only effects is kept. The module puts
 an effect on a unit with `ghostApply(unit, token, effect, duration)` and ends it with `ghostRelease(unit, token)`; the token is the module's own id of that moment, so

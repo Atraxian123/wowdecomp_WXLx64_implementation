@@ -19,9 +19,14 @@
 // How it draws. The core says which units have an effect (ghostStates: the root model of each, with the look; a unit that is handing over from
 // one effect to another has two entries, each with the share it has of the unit). For every model batch of such a unit the core's device raises
 // OnM2BatchDrawPre before its own draw, and OnM2BatchDraw after it with the same parameters and the buffers still bound; there the module draws
-// the batch as a ghost layer. By default ([Ghost] KeepModel=1) the client's own draw is left alone and the layer is blended OVER it: where an
-// effect is faded (the ramp from the bottom, the fade in and out, a hand-over to another effect) the unit's normal look shows through, and the
-// effect grows out of it. With KeepModel=0 the module stops the client's draw and the layer replaces it, so what is faded is see-through.
+// the batch as a ghost layer. Each effect says which way (KeepModel column of VisualEffectsExtra.csv, WxlGhostState::keepModel). With 1 the client's
+// own draw is left alone and the layer is blended OVER it: where the effect is faded (the ramp from the bottom, the fade in and out, a hand-over
+// to another effect) the unit's normal look shows through, and the effect grows out of it. With 0 the module stops the client's draw and the
+// layer replaces it, so what is faded is see-through. A unit whose layers disagree (a hand-over between the two kinds) has the client's draw
+// stopped while any of its layers replaces it.
+// KeepModel 3 is 1 plus the model underneath following the effect: the module also stops the client's draw and draws the batch itself, unlit, with
+// the same opacity and ramp the effect has, as far as the effect has faded in (opacity = 1 - sum of weight * (1 - alpha * ramp)), so it eases in
+// when the effect starts and back to the normal look when it ends. The effect is then blended over it as with 1.
 // The layer is drawn:
 //   * its own vertex shader, which repeats what the client's does for M2 models (the bone palette from c31, the projection from c2..c5, see
 //     ShaderEffect.cpp) and also gives the pixel shader the view-space normal (for the sheen) and the height of the vertex in its model (for
@@ -133,6 +138,28 @@ namespace wxl::ghost
             "    return float4(col, a);\n"
             "}\n";
 
+        // The pixel shader of the model underneath an effect with KeepModel 3: the batch's texture as it is, with the opacity the effects of the unit give it.
+        //   c11.w = alpha reference   c12.yz = z of the bottom of the model, 1 / height of the model (0 when unknown)
+        //   c13..c16 = up to four layers: weight (how far it has faded in), alpha, ramp fraction (0 = none); the opacity is 1 - sum weight * (1 - alpha * ramp)
+        const char* const kUnderHLSL =
+            "sampler2D s0 : register(s0);\n"
+            "float4 cP    : register(c11);\n"
+            "float4 cQ    : register(c12);\n"
+            "float4 cL[4] : register(c13);\n"
+            "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2) : COLOR0\n"
+            "{\n"
+            "    float4 t = tex2D(s0, uv);\n"
+            "    clip(t.a - cP.w);\n"
+            "    float hn = (h - cQ.y) * cQ.z;\n"
+            "    float o = 1.0;\n"
+            "    for (int i = 0; i < 4; ++i)\n"
+            "    {\n"
+            "        float r = (cL[i].z > 0.0) ? saturate(hn / cL[i].z) : 1.0;\n"
+            "        o -= cL[i].x * (1.0 - cL[i].y * r);\n"
+            "    }\n"
+            "    return float4(t.rgb, saturate(o));\n"
+            "}\n";
+
         // What the bound vertex declaration carries, as far as the shader cares.
         struct VertexShape
         {
@@ -228,7 +255,6 @@ namespace wxl::ghost
             bool  debug = false;        // [Ghost] Debug
             float alphaRef = 0.35f;     // [Ghost] AlphaRef: texture alpha below this is cut out (fur, wings, hair cards)
             float brightness = 1.0f;    // [Ghost] Brightness: how bright the grayscale is before the tint
-            bool  keepModel = true;     // [Ghost] KeepModel: the client's own draw stays and the effect is blended over it (0: the effect replaces it)
         };
 
         Ghost()
@@ -250,7 +276,6 @@ namespace wxl::ghost
             o_.debug      = IniInt("Debug", 0) != 0;
             o_.alphaRef   = IniFloat("AlphaRef", 0.35f);
             o_.brightness = IniFloat("Brightness", 1.0f);
-            o_.keepModel  = IniInt("KeepModel", 1) != 0;
         }
 
         void OnEndScene(const ev::EndSceneArgs&)
@@ -274,6 +299,8 @@ namespace wxl::ghost
         void OnDeviceLost(const ev::DeviceResetArgs&)
         {
             SafeRelease(ps_);
+            SafeRelease(psUnder_);
+            psUnderFailed_ = false;
             for (auto& kv : vs_) SafeRelease(kv.second.vs);
             vs_.clear();
             psFailed_ = false;
@@ -326,6 +353,25 @@ namespace wxl::ghost
             return true;
         }
 
+        bool EnsureUnderShader(IDirect3DDevice9* dev)
+        {
+            if (psUnder_) return true;
+            if (psUnderFailed_) return false;
+            ID3DBlob* code = Compile(kUnderHLSL, "ps_2_0", "ghost.under.ps");
+            if (code)
+            {
+                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &psUnder_);
+                code->Release();
+            }
+            if (!psUnder_)
+            {
+                psUnderFailed_ = true;
+                wxl::LogCat(kLog, "the pixel shader of the model underneath (KeepModel 3) could not be made: those effects leave the model to the client");
+                return false;
+            }
+            return true;
+        }
+
         // The vertex shader for the bound vertex declaration, made once per shape. null: this batch is left to the client.
         VsEntry* VertexShaderFor(IDirect3DDevice9* dev)
         {
@@ -363,7 +409,7 @@ namespace wxl::ghost
             return b;
         }
 
-        // Before the client's own draw: note the batch (and take it over with KeepModel=0), when it is a ghost's and everything for it is ready.
+        // Before the client's own draw: note the batch (and take it over when one of its effects replaces the model), when it is a ghost's and everything for it is ready.
         void OnPre(const ev::M2BatchDrawPreArgs& a)
         {
             pendingModel_ = nullptr;
@@ -377,13 +423,25 @@ namespace wxl::ghost
             VsEntry* vs = VertexShaderFor(dev);
             if (!vs) return;
 
-            if (!o_.keepModel) *a.skip = 1;   // the effect replaces the client's draw: OnM2BatchDraw follows and draws it (else the client's draw stays under it)
+            bool replaces = false, fades = false;
+            for (int i : layers)
+            {
+                const uint32_t k = states_[i].keepModel;
+                if (k == WXL_GHOST_KEEP_REPLACE) replaces = true;
+                if (k == WXL_GHOST_KEEP_FADE) fades = true;
+            }
+            if (fades)
+            {
+                if (!EnsureUnderShader(dev)) return;      // no way to draw the model underneath: all of it is left to the client
+                replaces = true;                          // the module draws the model itself, with the alpha
+            }
+            if (replaces) *a.skip = 1;   // an effect replaces the client's draw: OnM2BatchDraw follows and draws it (else the client's draw stays under it)
             pendingModel_ = a.model;
             pendingLayers_ = &layers;
             pendingVs_ = vs;
         }
 
-        // After the native draw (skipped, with KeepModel=0): the same draw, as a ghost layer per effect the unit has.
+        // After the native draw (skipped when an effect replaces the model): the same draw, as a ghost layer per effect the unit has.
         void OnBatch(const ev::M2BatchDrawArgs& a)
         {
             if (!pendingModel_ || a.model != pendingModel_) { pendingModel_ = nullptr; return; }
@@ -413,21 +471,61 @@ namespace wxl::ghost
             dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
 
             const D3DPRIMITIVETYPE prim = static_cast<D3DPRIMITIVETYPE>(a.primType);
-            if (o_.keepModel)
+            // what the client had, for a layer that replaces the model after a layer that kept it (which changes these)
+            DWORD zWrite0 = TRUE, bias0 = 0, slope0 = 0;
+            dev->GetRenderState(D3DRS_ZWRITEENABLE, &zWrite0);
+            dev->GetRenderState(D3DRS_DEPTHBIAS, &bias0);
+            dev->GetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, &slope0);
+            bool firstReplace = true;
+            // a layer that keeps the model sits over the client's own draw of this batch: the same triangles, so they sit at the same depth; no depth
+            // write (the layers of a unit must all pass, and so must what is drawn after), and a small bias toward the viewer so the two draws, which do
+            // not round their positions identically, do not fight (the sign follows the depth function the client uses, as the outline's does)
+            DWORD zFunc = D3DCMP_LESSEQUAL;
+            const bool reversed = SUCCEEDED(dev->GetRenderState(D3DRS_ZFUNC, &zFunc)) && (zFunc == D3DCMP_GREATER || zFunc == D3DCMP_GREATEREQUAL);
+            const float sign = reversed ? 1.0f : -1.0f;
+            const float keepBias = sign * 1.0e-5f, keepSlope = sign * 1.0f;
+            DWORD keepBiasBits = 0, keepSlopeBits = 0;
+            std::memcpy(&keepBiasBits, &keepBias, sizeof(keepBiasBits));
+            std::memcpy(&keepSlopeBits, &keepSlope, sizeof(keepSlopeBits));
+
+            // KeepModel 3: the model underneath, drawn here (the client's draw was stopped) with the opacity of the effects that ask for it
             {
-                // over the client's own draw of this batch: the same triangles, so they sit at the same depth; no depth write (the layers of a
-                // unit must all pass, and so must what is drawn after), and a small bias toward the viewer so the two draws, which do not round
-                // their positions identically, do not fight (the sign follows the depth function the client uses, as the outline's does)
-                DWORD zFunc = D3DCMP_LESSEQUAL;
-                const bool reversed = SUCCEEDED(dev->GetRenderState(D3DRS_ZFUNC, &zFunc)) && (zFunc == D3DCMP_GREATER || zFunc == D3DCMP_GREATEREQUAL);
-                const float sign = reversed ? 1.0f : -1.0f;
-                const float bias = sign * 1.0e-5f, slope = sign * 1.0f;
-                DWORD biasBits = 0, slopeBits = 0;
-                std::memcpy(&biasBits, &bias, sizeof(biasBits));
-                std::memcpy(&slopeBits, &slope, sizeof(slopeBits));
-                dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-                dev->SetRenderState(D3DRS_DEPTHBIAS, biasBits);
-                dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slopeBits);
+                float lay[4][4] = {};
+                int nFade = 0;
+                for (size_t layer = 0; layer < layers.size() && nFade < 4; ++layer)
+                {
+                    const WxlGhostState& st = states_[layers[layer]];
+                    if (st.keepModel != WXL_GHOST_KEEP_FADE || st.fade <= 0.0f) continue;
+                    lay[nFade][0] = st.fade;
+                    lay[nFade][1] = st.alpha / st.fade;               // the effect's own alpha (alpha is it times the fade)
+                    lay[nFade][2] = b.ok ? st.ramp : 0.0f;
+                    ++nFade;
+                }
+                bool wantsUnder = false;
+                for (int i : layers) if (states_[i].keepModel == WXL_GHOST_KEEP_FADE) wantsUnder = true;
+                if (wantsUnder)
+                {
+                    const float ub[2][4] = { { 0.0f, 0.0f, 0.0f, o_.alphaRef }, { 0.0f, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f } };
+                    dev->SetPixelShader(psUnder_);
+                    dev->SetPixelShaderConstantF(11, &ub[0][0], 2);
+                    dev->SetPixelShaderConstantF(13, &lay[0][0], 4);
+                    dev->SetRenderState(D3DRS_DEPTHBIAS, bias0);
+                    dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slope0);
+                    if (o_.prepass)
+                    {
+                        // depth only first: one layer of the model per pixel, as with the effects that replace it
+                        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+                        dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+                        dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+                        dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
+                        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+                    }
+                    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+                    dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+                    ++frameDraws_;
+                    dev->SetPixelShader(ps_);
+                    firstReplace = false;      // the depth of this batch is already written
+                }
             }
 
             for (size_t layer = 0; layer < layers.size(); ++layer)
@@ -441,7 +539,21 @@ namespace wxl::ghost
                 };
                 dev->SetPixelShaderConstantF(kPsTintReg, &psParams[0][0], 3);
 
-                if (!o_.keepModel && o_.prepass && layer == 0)
+                if (st.keepModel)
+                {
+                    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+                    dev->SetRenderState(D3DRS_DEPTHBIAS, keepBiasBits);
+                    dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, keepSlopeBits);
+                }
+                else
+                {
+                    // replaces the model: the client's state (an earlier layer that kept it changed these)
+                    dev->SetRenderState(D3DRS_ZWRITEENABLE, zWrite0);
+                    dev->SetRenderState(D3DRS_DEPTHBIAS, bias0);
+                    dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slope0);
+                }
+
+                if (!st.keepModel && o_.prepass && firstReplace)
                 {
                     // depth only: the nearest layer of the batch is what the color pass then keeps
                     dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
@@ -452,6 +564,7 @@ namespace wxl::ghost
                     dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
                 }
                 dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+                if (!st.keepModel) firstReplace = false;
                 ++frameDraws_;
             }
 
@@ -478,6 +591,8 @@ namespace wxl::ghost
         std::unordered_map<void*, std::vector<int>> match_;
         std::unordered_map<void*, Bounds> bounds_;
         IDirect3DPixelShader9* ps_ = nullptr;
+        IDirect3DPixelShader9* psUnder_ = nullptr;   // KeepModel 3: the model underneath
+        bool psUnderFailed_ = false;
         bool psFailed_ = false;
         std::unordered_map<std::string, VsEntry> vs_;
         void*    pendingModel_ = nullptr;
