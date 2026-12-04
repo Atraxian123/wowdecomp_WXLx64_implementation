@@ -12,7 +12,8 @@ loading screen** (see `ReloadOnLoad` below).
 
 | Column | Kit drawn | When | Where |
 |---|---|---|---|
-| `ID` | | | a `SpellVisual.dbc` id (the `SpellVisualID` of the spell in `Spell.dbc`) |
+| `ID` | | | a `SpellVisual.dbc` id (the `SpellVisualID` of the spell in `Spell.dbc`); every spell that uses that visual gets the row |
+| `SpellID` | | | optional, the **last column**: a `Spell.dbc` id. The row is then about **that spell only** (leave `ID` empty); see below |
 | `TargetPrecastKit` | looping | while the caster is precasting (the cast bar is filling); removed when the cast ends | on the target of the cast |
 | `TargetCastKit` | once | when the spell goes off (`SMSG_SPELL_GO`) | on **every unit the spell hit** |
 | `TargetChannelKit` | looping | while the caster channels; removed when the channel ends | on the target of the channel |
@@ -38,8 +39,12 @@ above). The separator is `;`, `,` or a tab, taken from the first line. Lines sta
 Numbers are decimal or `0x` hex. A bad cell is read as "no kit" and a bad row is skipped; each one is named in `WXL.log` with its line
 number. A kit id that `SpellVisualKit.dbc` does not have is logged once and draws nothing.
 
-The row of a spell is found through its SpellVisual ids: `Spell.dbc` keeps two (`SpellVisualID[0]`, `[1]`) and the first one that has
-a row in the sidecar is used.
+The row of a spell is found in this order: the row with the spell's own id in `SpellID`, if there is one; else its SpellVisual ids: `Spell.dbc` keeps two
+(`SpellVisualID[0]`, `[1]`) and the first one that has a row in the sidecar is used. A spell with a row of its own uses **only that row**: it is not mixed with the row of
+its visual, so the columns you leave empty in it stay empty for that spell. That is how one spell out of many that share a visual (the ranks of a spell, copies) gets a
+look of its own, while the others keep the row of the visual. A `SpellID` row has the kits and the effects; the **second projectile columns are not used in it** (the client
+launches projectiles by SpellVisual id, so they stay in `ID` rows) and are named in `WXL.log` when they are filled in. A `SpellID` row with nothing in it is ignored, like any
+other row (it does not switch the visual's row off for that spell), and a spell listed twice takes the later row.
 
 ```csv
 ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit

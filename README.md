@@ -542,7 +542,9 @@ for. User-level documentation (columns, behaviour, settings, troubleshooting) is
 ### What it does
 
 `WXL\SpellVisualExtra.csv` has one row per `SpellVisual.dbc` id (the `SpellVisualID` of the spell in `Spell.dbc`; a spell finds its row
-through either of its two ids). Every kit column is a `SpellVisualKit.dbc` id, 0 or empty for none. The file is read again whenever it is saved.
+through either of its two ids), or, with the last column `SpellID` filled in, one row for that spell alone: `ParseSidecar` puts those in a second table (`g_spellRows`), and `RowFor(spell)`
+looks there first and takes that row whole, else goes through the spell's visual ids as before (the second-projectile cells stay in ID rows: the core launches projectiles by visual id).
+Every kit column is a `SpellVisualKit.dbc` id, 0 or empty for none. The file is read again whenever it is saved.
 
 | Column | Effect |
 |---|---|

@@ -22,6 +22,10 @@
 # ProjectileFlags       0 = both projectiles and both impact kits every time, 1 = take turns (first shot the first projectile, the next shot
 #                       the second ...), 2 = pick at random. A spell visual gets a second projectile only when one of the six is filled in.
 #
+# SpellID               the last column, optional: the row is about ONE spell (a Spell.dbc id) instead of every spell that uses a SpellVisual id. Leave ID empty
+#                       then. A spell with a row of its own uses only that row (it is not mixed with the row of its SpellVisual id); every other spell that shares
+#                       the visual keeps the visual's row. Kits and effects only: the second-projectile columns are for ID rows (the client launches those by visual).
+#
 # Visual effects (the ids of VisualEffectsExtra.csv, a library of ghost looks; empty or 0 = none):
 # CasterPrecastEffect / CasterCastEffect / CasterChannelEffect / CasterStateEffect      on the casting unit, while it precasts / when the spell goes
 #                       off (for the effect's DurationMs) / while it channels / while some unit carries an aura of the spell that it cast
@@ -39,4 +43,6 @@
 #   100007;0;0;0;0;;;;;4400;0   both projectiles at once, the second one flying with motion function 4400
 #   100008;;;;;;;;;;;;;;;1;;;   an effect on the target while the spell is cast (TargetPrecastEffect)
 #   100009;;;;;;;;;;;;3;;;;1;;   effect 3 on the caster and effect 1 on every unit hit, when the spell goes off
-ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;SecondProjectileMotion;ProjectileFlags;CasterPrecastEffect;CasterCastEffect;CasterChannelEffect;CasterStateEffect;TargetPrecastEffect;TargetCastEffect;TargetChannelEffect;TargetStateEffect
+#   ;;5002;;;;;;;;;;;;;;1;;;48782   spell 48782 only (not the other spells of its visual): kit 5002 and effect 1 on every unit hit (an ID row, empty ID, a SpellID)
+#   ;5001;;;;;;;;;;;;;;;;;;48783   spell 48783 only: kit 5001 on the target while the caster casts
+ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;SecondProjectileMotion;ProjectileFlags;CasterPrecastEffect;CasterCastEffect;CasterChannelEffect;CasterStateEffect;TargetPrecastEffect;TargetCastEffect;TargetChannelEffect;TargetStateEffect;SpellID

@@ -217,6 +217,20 @@ namespace
         n = ParseSidecar("ID;TargetCastKit\n0x1F;0x20\n", t, prob);
         Check(n == 1 && t.count(31) && t[31].cast == 32, "hex numbers");
 
+        {
+            RowTable sp;
+            n = ParseSidecar("ID;TargetCastKit;SpellID;SecondProjectile\n5;50;;\n;60;1234;\n9;70;77;300\n;;88;\nx;5;0;\n", t, sp, prob);
+            Check(n == 1 && t.count(5) && sp.size() == 2 && sp.count(1234) && sp.count(77) && sp[1234].cast == 60 && sp[77].cast == 70, "SpellID rows go to their own table, keyed by the spell id, with no ID needed");
+            Check(prob.find("SpellID 77: the second projectile cells only work in a row keyed by ID") != std::string::npos && !sp[77].projectiles && sp[77].secondProjectile == 0, "the projectile cells of a SpellID row are ignored, and said");
+            Check(!sp.count(88) && prob.find("line 6") != std::string::npos, "a SpellID row with nothing to draw is dropped; SpellID 0 is not a spell id; the row is skipped");
+            n = ParseSidecar("SpellID;TargetCastKit\n55;9\n", t, sp, prob);
+            Check(n == 0 && sp.size() == 1 && sp[55].cast == 9 && prob.empty(), "a file with only a SpellID column is a file");
+            n = ParseSidecar("ID;TargetCastKit;SpellID\n5;1;\n5;2;\n;3;7\n;4;7\n", t, sp, prob);
+            Check(sp.size() == 1 && sp[7].cast == 4 && prob.find("SpellID 7 is listed again") != std::string::npos, "a repeated SpellID: the later row wins, and it is said");
+            n = ParseSidecar("ID;TargetCastKit\n5;1\n", t, sp, prob);
+            Check(n == 1 && sp.empty(), "a file with no SpellID column has no spell rows");
+        }
+
         n = ParseSidecar("", t, prob);
         Check(n == 0 && t.empty() && prob.empty(), "an empty file is empty, not an error");
 
@@ -278,7 +292,9 @@ int main(int argc, char** argv)
     g_visuals[600] = { 9, 0 };          // precast 61 and area 62
     g_radius[200] = 8.0f; g_radius[600] = 5.0f;
     g_missingKits = { 55 };
-    WriteCsv("ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit\n5;11;12;0;0\n6;0;0;0;22\n7;0;0;33;0\n8;55;0;0;0\n9;61;0;0;62\n");
+    g_visuals[110] = { 5, 0 };          // the same visual as spell 100, but a row of its own (SpellID): precast 71
+    g_visuals[120] = { 5, 0 };          // the same visual again, and a SpellID row with no kit at all (ignored): the visual's row stands
+    WriteCsv("ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SpellID\n5;11;12;0;0;\n6;0;0;0;22;\n7;0;0;33;0;\n8;55;0;0;0;\n9;61;0;0;62;\n;71;0;0;0;110\n0;0;0;0;0;120\n");
 
     WxlApi api = MakeApi();
     WxlModuleInfo info = {}; info.structSize = sizeof(info);
@@ -340,6 +356,23 @@ int main(int argc, char** argv)
     Check(g_plays.empty(), "no pending cast yet: nothing is guessed");
     p = {}; p.objectTarget = 3; g_pending[1] = p; Tick();
     Check(HasPlay(3, 11, WXL_SPELLVISUAL_KIT_LOOP), "the targets arrive: the kit is played then");
+    g_casters.clear(); Tick();
+
+    // 6b. a row of the spell's own id (SpellID) is ahead of the row of its SpellVisual id
+    std::printf("SpellID rows\n");
+    Check(LogHas("5 spell visual(s) and 1 spell(s)"), "the log counts the SpellID rows apart");
+    p = {}; p.objectTarget = 2; g_pending[1] = p;
+    g_casters = { Caster(1, 110) };
+    Reset(); Tick();
+    Check(g_plays.size() == 1 && HasPlay(2, 71, WXL_SPELLVISUAL_KIT_LOOP) && !HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "a spell with its own row gets that row's kit, not the one of its shared SpellVisual");
+    g_casters.clear(); Reset(); Tick();
+    g_casters = { Caster(1, 100) };
+    Reset(); Tick();
+    Check(g_plays.size() == 1 && HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "another spell with the same SpellVisual keeps the visual's row");
+    g_casters.clear(); Reset(); Tick();
+    g_casters = { Caster(1, 120) };
+    Reset(); Tick();
+    Check(g_plays.size() == 1 && HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "a SpellID row with nothing to draw is not a row: the visual's stands");
     g_casters.clear(); Tick();
 
     // 7. the second SpellVisual id of a spell

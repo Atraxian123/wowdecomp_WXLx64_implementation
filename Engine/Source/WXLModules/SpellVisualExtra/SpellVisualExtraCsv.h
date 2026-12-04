@@ -37,7 +37,7 @@ namespace wxl::spellvisualextra
 
     enum FxSlot : int { kFxCasterPrecast = 0, kFxCasterCast, kFxCasterChannel, kFxCasterState, kFxTargetPrecast, kFxTargetCast, kFxTargetChannel, kFxTargetState, kFxCount };
 
-    using RowTable = std::unordered_map<uint32_t, Row>;
+    using RowTable = std::unordered_map<uint32_t, Row>;      // keyed by SpellVisual.dbc id (the ID column) or by spell id (the SpellID column)
 
     namespace csv
     {
@@ -112,15 +112,28 @@ namespace wxl::spellvisualextra
     /// Columns (named in a header line, in any order, any case): ID, TargetPrecastKit, TargetCastKit, TargetChannelKit,
     /// TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, SecondProjectileMotion, ProjectileFlags. Without a header line the order is the one above. The separator is ';', ',' or a tab. Lines
     /// starting with '#' or '//' and empty lines are skipped. An empty cell or 0 means no kit.
+    ///
+    /// The last column, SpellID, makes a row about one spell instead of every spell that shares a SpellVisual id: such a row goes to `spellOut`, keyed by the spell id, and its
+    /// ID cell is not needed. It has the kits and the effects; the second-projectile cells are for rows keyed by ID only (the client launches those by visual) and are ignored
+    /// in it, and said. `out` gets the ID rows, as before; the returned count is of the ID rows (use `spellOut.size()` for the others).
+    inline size_t ParseSidecar(const std::string& text, RowTable& out, RowTable& spellOut, std::string& problems);
+
     inline size_t ParseSidecar(const std::string& text, RowTable& out, std::string& problems)
     {
+        RowTable spells;
+        return ParseSidecar(text, out, spells, problems);
+    }
+
+    inline size_t ParseSidecar(const std::string& text, RowTable& out, RowTable& spellOut, std::string& problems)
+    {
         out.clear();
+        spellOut.clear();
         problems.clear();
         size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
                       static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
 
         // id, precast, cast, channel, area, second projectile, second impact, second precast, second cast, second motion, flags, then the eight effect cells: the cell each is in, -1 = no column
-        int col[19] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 };
+        int col[20] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };      // [19]: SpellID
         static const char* const kNames[19] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit", "SecondProjectile", "SecondImpactKit", "SecondPrecastKit", "SecondCastKit", "SecondProjectileMotion", "ProjectileFlags",
                                                 "CasterPrecastEffect", "CasterCastEffect", "CasterChannelEffect", "CasterStateEffect", "TargetPrecastEffect", "TargetCastEffect", "TargetChannelEffect", "TargetStateEffect" };
         char delim = 0;
@@ -149,6 +162,7 @@ namespace wxl::spellvisualextra
                 if (!csv::ParseUInt(cells[0], probe))     // the first cell is not a number: it is the header
                 {
                     for (int& c : col) c = -1;
+                    for (size_t i = 0; i < cells.size(); ++i) if (csv::Key(cells[i]) == "spellid") col[19] = static_cast<int>(i);
                     for (size_t i = 0; i < cells.size(); ++i)
                     {
                         const std::string k = csv::Key(cells[i]);
@@ -167,9 +181,9 @@ namespace wxl::spellvisualextra
                             for (int f = 0; f < kFxCount; ++f)
                                 if (k == csv::Key(kNames[11 + f])) col[11 + f] = static_cast<int>(i);
                     }
-                    if (col[0] < 0)
+                    if (col[0] < 0 && col[19] < 0)
                     {
-                        problem(lineNo, "the header has no ID column: the file is ignored");
+                        problem(lineNo, "the header has no ID column (and no SpellID column): the file is ignored");
                         return 0;
                     }
                     bool anyColumn = false;
@@ -182,8 +196,22 @@ namespace wxl::spellvisualextra
 
             auto cell = [&](int index) -> std::string { return index >= 0 && static_cast<size_t>(index) < cells.size() ? cells[static_cast<size_t>(index)] : std::string(); };
 
-            uint32_t id = 0;
-            if (!csv::ParseUInt(cell(col[0]), id) || id == 0)
+            // a row about one spell (SpellID filled in) or about a SpellVisual id (ID)
+            uint32_t id = 0, spellId = 0;
+            bool bySpell = false;
+            {
+                const std::string sc = cell(col[19]);
+                if (!sc.empty())
+                {
+                    if (!csv::ParseUInt(sc, spellId) || spellId == 0)
+                    {
+                        problem(lineNo, "the SpellID '" + sc + "' is not a spell id (a whole number above 0): row skipped");
+                        continue;
+                    }
+                    bySpell = true;
+                }
+            }
+            if (!bySpell && (!csv::ParseUInt(cell(col[0]), id) || id == 0))
             {
                 problem(lineNo, "the ID '" + cell(col[0]) + "' is not a SpellVisual.dbc id (a whole number above 0): row skipped");
                 continue;
@@ -222,9 +250,17 @@ namespace wxl::spellvisualextra
                 else problem(lineNo, std::string(kNames[11 + k]) + " '" + c + "' is not a whole number: read as no effect");
             }
 
+            if (bySpell && (row.projectiles || row.secondProjectile || row.secondImpact || row.secondPrecast || row.secondCast || row.secondMotion || row.projFlags))
+            {
+                problem(lineNo, "SpellID " + std::to_string(spellId) + ": the second projectile cells only work in a row keyed by ID (the client launches projectiles by SpellVisual id): ignored");
+                row.secondProjectile = row.secondImpact = row.secondPrecast = row.secondCast = row.secondMotion = row.projFlags = 0;
+                row.projectiles = false;
+            }
             if (!row.precast && !row.cast && !row.channel && !row.area && !row.projectiles && !row.effects) continue;      // nothing to draw: not worth a row
-            if (out.count(id)) problem(lineNo, "ID " + std::to_string(id) + " is listed again: this row replaces the earlier one");
-            out[id] = row;
+            RowTable& dstTable = bySpell ? spellOut : out;
+            const uint32_t key = bySpell ? spellId : id;
+            if (dstTable.count(key)) problem(lineNo, std::string(bySpell ? "SpellID " : "ID ") + std::to_string(key) + " is listed again: this row replaces the earlier one");
+            dstTable[key] = row;
         }
         return out.size();
     }

@@ -1,0 +1,298 @@
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+index 3ba8270..7c7c3c2 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -105,7 +105,8 @@ namespace wxl::spellvisualextra
+         struct StateFx { uint64_t unit; uint32_t spell; int kind; GhostH h; uint32_t seen; };
+ 
+         Config   g_cfg;
+-        RowTable g_rows;
++        RowTable g_rows;                                         // keyed by SpellVisual.dbc id
++        RowTable g_spellRows;                                    // keyed by spell id (the SpellID column): ahead of g_rows for that spell
+         std::unordered_map<uint32_t, const Row*> g_rowCache;     // spell id -> its row or nullptr; dropped whenever g_rows changes
+         std::unordered_map<uint32_t, bool>       g_kitOk;        // kit id -> exists in SpellVisualKit.dbc (asked once)
+         std::vector<CastState>    g_casts;
+@@ -248,6 +249,7 @@ namespace wxl::spellvisualextra
+             if (!g_csvStamp)
+             {
+                 g_rows.clear();
++                g_spellRows.clear();
+                 wxl::LogCat(kLog, "%s: not found (looked in the WXL folder and the client folder: %s). Nothing is drawn until it exists.", g_cfg.file.c_str(), path);
+                 PushProjectiles();
+                 return;
+@@ -255,23 +257,27 @@ namespace wxl::spellvisualextra
+             std::ifstream f(path, std::ios::binary);
+             const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+             std::string problems;
+-            const size_t rows = ParseSidecar(text, g_rows, problems);
++            const size_t rows = ParseSidecar(text, g_rows, g_spellRows, problems);
+             LogProblems(problems);
+-            wxl::LogCat(kLog, "%s: %zu spell visual(s) with extra kits (%s)", g_cfg.file.c_str(), rows, path);
++            wxl::LogCat(kLog, "%s: %zu spell visual(s) and %zu spell(s) with extra kits (%s)", g_cfg.file.c_str(), rows, g_spellRows.size(), path);
+             g_anyState = false;
+             for (const auto& kv : g_rows) if (kv.second.fx[kFxCasterState] || kv.second.fx[kFxTargetState]) g_anyState = true;
++            for (const auto& kv : g_spellRows) if (kv.second.fx[kFxCasterState] || kv.second.fx[kFxTargetState]) g_anyState = true;
+             PushProjectiles();
+         }
+ 
+         // ------------------------------------------------------------------------------------------ what a spell has
+-        // The sidecar row of a spell: its first SpellVisual.dbc id that has one (Spell.dbc keeps two).
++        // The sidecar row of a spell: the row of its own spell id (the SpellID column) if there is one, else the row of its first SpellVisual.dbc id that
++        // has one (Spell.dbc keeps two). The spell's own row stands for the whole spell: it is not merged with the visual's.
+         const Row* RowFor(uint32_t spell)
+         {
+             auto it = g_rowCache.find(spell);
+             if (it != g_rowCache.end()) return it->second;
+             const Row* row = nullptr;
++            auto own = g_spellRows.find(spell);
++            if (own != g_spellRows.end()) row = &own->second;
+             uint32_t ids[2] = {};
+-            Api()->spellVisualIds(spell, ids);
++            if (!row) Api()->spellVisualIds(spell, ids);
+             for (uint32_t id : ids)
+             {
+                 if (!id) continue;
+@@ -826,7 +832,7 @@ namespace wxl::spellvisualextra
+             }
+             if (!g_cfg.effects && !g_stateFx.empty()) ClearState();
+ 
+-            if (g_rows.empty() && g_casts.empty() && g_channels.empty() && g_stateFx.empty()) return;     // no sidecar: nothing to look at
++            if (g_rows.empty() && g_spellRows.empty() && g_casts.empty() && g_channels.empty() && g_stateFx.empty()) return;     // no sidecar: nothing to look at
+             if (nowMs - g_lastPoll < static_cast<uint32_t>(g_cfg.pollMs)) return;
+             g_lastPoll = nowMs;
+ 
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.example.csv b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.example.csv
+index 3fc824f..a70f17a 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.example.csv
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.example.csv
+@@ -22,6 +22,10 @@
+ # ProjectileFlags       0 = both projectiles and both impact kits every time, 1 = take turns (first shot the first projectile, the next shot
+ #                       the second ...), 2 = pick at random. A spell visual gets a second projectile only when one of the six is filled in.
+ #
++# SpellID               the last column, optional: the row is about ONE spell (a Spell.dbc id) instead of every spell that uses a SpellVisual id. Leave ID empty
++#                       then. A spell with a row of its own uses only that row (it is not mixed with the row of its SpellVisual id); every other spell that shares
++#                       the visual keeps the visual's row. Kits and effects only: the second-projectile columns are for ID rows (the client launches those by visual).
++#
+ # Visual effects (the ids of VisualEffectsExtra.csv, a library of ghost looks; empty or 0 = none):
+ # CasterPrecastEffect / CasterCastEffect / CasterChannelEffect / CasterStateEffect      on the casting unit, while it precasts / when the spell goes
+ #                       off (for the effect's DurationMs) / while it channels / while some unit carries an aura of the spell that it cast
+@@ -39,4 +43,6 @@
+ #   100007;0;0;0;0;;;;;4400;0   both projectiles at once, the second one flying with motion function 4400
+ #   100008;;;;;;;;;;;;;;;1;;;   an effect on the target while the spell is cast (TargetPrecastEffect)
+ #   100009;;;;;;;;;;;;3;;;;1;;   effect 3 on the caster and effect 1 on every unit hit, when the spell goes off
+-ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;SecondProjectileMotion;ProjectileFlags;CasterPrecastEffect;CasterCastEffect;CasterChannelEffect;CasterStateEffect;TargetPrecastEffect;TargetCastEffect;TargetChannelEffect;TargetStateEffect
++#   ;;5002;;;;;;;;;;;;;;1;;;48782   spell 48782 only (not the other spells of its visual): kit 5002 and effect 1 on every unit hit (an ID row, empty ID, a SpellID)
++#   ;5001;;;;;;;;;;;;;;;;;;48783   spell 48783 only: kit 5001 on the target while the caster casts
++ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SecondProjectile;SecondImpactKit;SecondPrecastKit;SecondCastKit;SecondProjectileMotion;ProjectileFlags;CasterPrecastEffect;CasterCastEffect;CasterChannelEffect;CasterStateEffect;TargetPrecastEffect;TargetCastEffect;TargetChannelEffect;TargetStateEffect;SpellID
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+index fad684f..28f13d6 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -12,7 +12,8 @@ loading screen** (see `ReloadOnLoad` below).
+ 
+ | Column | Kit drawn | When | Where |
+ |---|---|---|---|
+-| `ID` | | | a `SpellVisual.dbc` id (the `SpellVisualID` of the spell in `Spell.dbc`) |
++| `ID` | | | a `SpellVisual.dbc` id (the `SpellVisualID` of the spell in `Spell.dbc`); every spell that uses that visual gets the row |
++| `SpellID` | | | optional, the **last column**: a `Spell.dbc` id. The row is then about **that spell only** (leave `ID` empty); see below |
+ | `TargetPrecastKit` | looping | while the caster is precasting (the cast bar is filling); removed when the cast ends | on the target of the cast |
+ | `TargetCastKit` | once | when the spell goes off (`SMSG_SPELL_GO`) | on **every unit the spell hit** |
+ | `TargetChannelKit` | looping | while the caster channels; removed when the channel ends | on the target of the channel |
+@@ -38,8 +39,12 @@ above). The separator is `;`, `,` or a tab, taken from the first line. Lines sta
+ Numbers are decimal or `0x` hex. A bad cell is read as "no kit" and a bad row is skipped; each one is named in `WXL.log` with its line
+ number. A kit id that `SpellVisualKit.dbc` does not have is logged once and draws nothing.
+ 
+-The row of a spell is found through its SpellVisual ids: `Spell.dbc` keeps two (`SpellVisualID[0]`, `[1]`) and the first one that has
+-a row in the sidecar is used.
++The row of a spell is found in this order: the row with the spell's own id in `SpellID`, if there is one; else its SpellVisual ids: `Spell.dbc` keeps two
++(`SpellVisualID[0]`, `[1]`) and the first one that has a row in the sidecar is used. A spell with a row of its own uses **only that row**: it is not mixed with the row of
++its visual, so the columns you leave empty in it stay empty for that spell. That is how one spell out of many that share a visual (the ranks of a spell, copies) gets a
++look of its own, while the others keep the row of the visual. A `SpellID` row has the kits and the effects; the **second projectile columns are not used in it** (the client
++launches projectiles by SpellVisual id, so they stay in `ID` rows) and are named in `WXL.log` when they are filled in. A `SpellID` row with nothing in it is ignored, like any
++other row (it does not switch the visual's row off for that spell), and a spell listed twice takes the later row.
+ 
+ ```csv
+ ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h
+index 6cb8cbd..bc8caa8 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h
+@@ -37,7 +37,7 @@ namespace wxl::spellvisualextra
+ 
+     enum FxSlot : int { kFxCasterPrecast = 0, kFxCasterCast, kFxCasterChannel, kFxCasterState, kFxTargetPrecast, kFxTargetCast, kFxTargetChannel, kFxTargetState, kFxCount };
+ 
+-    using RowTable = std::unordered_map<uint32_t, Row>;
++    using RowTable = std::unordered_map<uint32_t, Row>;      // keyed by SpellVisual.dbc id (the ID column) or by spell id (the SpellID column)
+ 
+     namespace csv
+     {
+@@ -112,15 +112,28 @@ namespace wxl::spellvisualextra
+     /// Columns (named in a header line, in any order, any case): ID, TargetPrecastKit, TargetCastKit, TargetChannelKit,
+     /// TargetPrecastAreaKit, SecondProjectile, SecondImpactKit, SecondPrecastKit, SecondCastKit, SecondProjectileMotion, ProjectileFlags. Without a header line the order is the one above. The separator is ';', ',' or a tab. Lines
+     /// starting with '#' or '//' and empty lines are skipped. An empty cell or 0 means no kit.
++    ///
++    /// The last column, SpellID, makes a row about one spell instead of every spell that shares a SpellVisual id: such a row goes to `spellOut`, keyed by the spell id, and its
++    /// ID cell is not needed. It has the kits and the effects; the second-projectile cells are for rows keyed by ID only (the client launches those by visual) and are ignored
++    /// in it, and said. `out` gets the ID rows, as before; the returned count is of the ID rows (use `spellOut.size()` for the others).
++    inline size_t ParseSidecar(const std::string& text, RowTable& out, RowTable& spellOut, std::string& problems);
++
+     inline size_t ParseSidecar(const std::string& text, RowTable& out, std::string& problems)
++    {
++        RowTable spells;
++        return ParseSidecar(text, out, spells, problems);
++    }
++
++    inline size_t ParseSidecar(const std::string& text, RowTable& out, RowTable& spellOut, std::string& problems)
+     {
+         out.clear();
++        spellOut.clear();
+         problems.clear();
+         size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+                       static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
+ 
+         // id, precast, cast, channel, area, second projectile, second impact, second precast, second cast, second motion, flags, then the eight effect cells: the cell each is in, -1 = no column
+-        int col[19] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 };
++        int col[20] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };      // [19]: SpellID
+         static const char* const kNames[19] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit", "SecondProjectile", "SecondImpactKit", "SecondPrecastKit", "SecondCastKit", "SecondProjectileMotion", "ProjectileFlags",
+                                                 "CasterPrecastEffect", "CasterCastEffect", "CasterChannelEffect", "CasterStateEffect", "TargetPrecastEffect", "TargetCastEffect", "TargetChannelEffect", "TargetStateEffect" };
+         char delim = 0;
+@@ -149,6 +162,7 @@ namespace wxl::spellvisualextra
+                 if (!csv::ParseUInt(cells[0], probe))     // the first cell is not a number: it is the header
+                 {
+                     for (int& c : col) c = -1;
++                    for (size_t i = 0; i < cells.size(); ++i) if (csv::Key(cells[i]) == "spellid") col[19] = static_cast<int>(i);
+                     for (size_t i = 0; i < cells.size(); ++i)
+                     {
+                         const std::string k = csv::Key(cells[i]);
+@@ -167,9 +181,9 @@ namespace wxl::spellvisualextra
+                             for (int f = 0; f < kFxCount; ++f)
+                                 if (k == csv::Key(kNames[11 + f])) col[11 + f] = static_cast<int>(i);
+                     }
+-                    if (col[0] < 0)
++                    if (col[0] < 0 && col[19] < 0)
+                     {
+-                        problem(lineNo, "the header has no ID column: the file is ignored");
++                        problem(lineNo, "the header has no ID column (and no SpellID column): the file is ignored");
+                         return 0;
+                     }
+                     bool anyColumn = false;
+@@ -182,8 +196,22 @@ namespace wxl::spellvisualextra
+ 
+             auto cell = [&](int index) -> std::string { return index >= 0 && static_cast<size_t>(index) < cells.size() ? cells[static_cast<size_t>(index)] : std::string(); };
+ 
+-            uint32_t id = 0;
+-            if (!csv::ParseUInt(cell(col[0]), id) || id == 0)
++            // a row about one spell (SpellID filled in) or about a SpellVisual id (ID)
++            uint32_t id = 0, spellId = 0;
++            bool bySpell = false;
++            {
++                const std::string sc = cell(col[19]);
++                if (!sc.empty())
++                {
++                    if (!csv::ParseUInt(sc, spellId) || spellId == 0)
++                    {
++                        problem(lineNo, "the SpellID '" + sc + "' is not a spell id (a whole number above 0): row skipped");
++                        continue;
++                    }
++                    bySpell = true;
++                }
++            }
++            if (!bySpell && (!csv::ParseUInt(cell(col[0]), id) || id == 0))
+             {
+                 problem(lineNo, "the ID '" + cell(col[0]) + "' is not a SpellVisual.dbc id (a whole number above 0): row skipped");
+                 continue;
+@@ -222,9 +250,17 @@ namespace wxl::spellvisualextra
+                 else problem(lineNo, std::string(kNames[11 + k]) + " '" + c + "' is not a whole number: read as no effect");
+             }
+ 
++            if (bySpell && (row.projectiles || row.secondProjectile || row.secondImpact || row.secondPrecast || row.secondCast || row.secondMotion || row.projFlags))
++            {
++                problem(lineNo, "SpellID " + std::to_string(spellId) + ": the second projectile cells only work in a row keyed by ID (the client launches projectiles by SpellVisual id): ignored");
++                row.secondProjectile = row.secondImpact = row.secondPrecast = row.secondCast = row.secondMotion = row.projFlags = 0;
++                row.projectiles = false;
++            }
+             if (!row.precast && !row.cast && !row.channel && !row.area && !row.projectiles && !row.effects) continue;      // nothing to draw: not worth a row
+-            if (out.count(id)) problem(lineNo, "ID " + std::to_string(id) + " is listed again: this row replaces the earlier one");
+-            out[id] = row;
++            RowTable& dstTable = bySpell ? spellOut : out;
++            const uint32_t key = bySpell ? spellId : id;
++            if (dstTable.count(key)) problem(lineNo, std::string(bySpell ? "SpellID " : "ID ") + std::to_string(key) + " is listed again: this row replaces the earlier one");
++            dstTable[key] = row;
+         }
+         return out.size();
+     }
+diff --git a/README.md b/README.md
+index dd05c92..e3d3f1c 100644
+--- a/README.md
++++ b/README.md
+@@ -542,7 +542,9 @@ for. User-level documentation (columns, behaviour, settings, troubleshooting) is
+ ### What it does
+ 
+ `WXL\SpellVisualExtra.csv` has one row per `SpellVisual.dbc` id (the `SpellVisualID` of the spell in `Spell.dbc`; a spell finds its row
+-through either of its two ids). Every kit column is a `SpellVisualKit.dbc` id, 0 or empty for none. The file is read again whenever it is saved.
++through either of its two ids), or, with the last column `SpellID` filled in, one row for that spell alone: `ParseSidecar` puts those in a second table (`g_spellRows`), and `RowFor(spell)`
++looks there first and takes that row whole, else goes through the spell's visual ids as before (the second-projectile cells stay in ID rows: the core launches projectiles by visual id).
++Every kit column is a `SpellVisualKit.dbc` id, 0 or empty for none. The file is read again whenever it is saved.
+ 
+ | Column | Effect |
+ |---|---|
+diff --git a/Tools/WxlModuleTest/spell_visual_extra_test.cpp b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+index 86553df..f85df3d 100644
+--- a/Tools/WxlModuleTest/spell_visual_extra_test.cpp
++++ b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+@@ -217,6 +217,20 @@ namespace
+         n = ParseSidecar("ID;TargetCastKit\n0x1F;0x20\n", t, prob);
+         Check(n == 1 && t.count(31) && t[31].cast == 32, "hex numbers");
+ 
++        {
++            RowTable sp;
++            n = ParseSidecar("ID;TargetCastKit;SpellID;SecondProjectile\n5;50;;\n;60;1234;\n9;70;77;300\n;;88;\nx;5;0;\n", t, sp, prob);
++            Check(n == 1 && t.count(5) && sp.size() == 2 && sp.count(1234) && sp.count(77) && sp[1234].cast == 60 && sp[77].cast == 70, "SpellID rows go to their own table, keyed by the spell id, with no ID needed");
++            Check(prob.find("SpellID 77: the second projectile cells only work in a row keyed by ID") != std::string::npos && !sp[77].projectiles && sp[77].secondProjectile == 0, "the projectile cells of a SpellID row are ignored, and said");
++            Check(!sp.count(88) && prob.find("line 6") != std::string::npos, "a SpellID row with nothing to draw is dropped; SpellID 0 is not a spell id; the row is skipped");
++            n = ParseSidecar("SpellID;TargetCastKit\n55;9\n", t, sp, prob);
++            Check(n == 0 && sp.size() == 1 && sp[55].cast == 9 && prob.empty(), "a file with only a SpellID column is a file");
++            n = ParseSidecar("ID;TargetCastKit;SpellID\n5;1;\n5;2;\n;3;7\n;4;7\n", t, sp, prob);
++            Check(sp.size() == 1 && sp[7].cast == 4 && prob.find("SpellID 7 is listed again") != std::string::npos, "a repeated SpellID: the later row wins, and it is said");
++            n = ParseSidecar("ID;TargetCastKit\n5;1\n", t, sp, prob);
++            Check(n == 1 && sp.empty(), "a file with no SpellID column has no spell rows");
++        }
++
+         n = ParseSidecar("", t, prob);
+         Check(n == 0 && t.empty() && prob.empty(), "an empty file is empty, not an error");
+ 
+@@ -278,7 +292,9 @@ int main(int argc, char** argv)
+     g_visuals[600] = { 9, 0 };          // precast 61 and area 62
+     g_radius[200] = 8.0f; g_radius[600] = 5.0f;
+     g_missingKits = { 55 };
+-    WriteCsv("ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit\n5;11;12;0;0\n6;0;0;0;22\n7;0;0;33;0\n8;55;0;0;0\n9;61;0;0;62\n");
++    g_visuals[110] = { 5, 0 };          // the same visual as spell 100, but a row of its own (SpellID): precast 71
++    g_visuals[120] = { 5, 0 };          // the same visual again, and a SpellID row with no kit at all (ignored): the visual's row stands
++    WriteCsv("ID;TargetPrecastKit;TargetCastKit;TargetChannelKit;TargetPrecastAreaKit;SpellID\n5;11;12;0;0;\n6;0;0;0;22;\n7;0;0;33;0;\n8;55;0;0;0;\n9;61;0;0;62;\n;71;0;0;0;110\n0;0;0;0;0;120\n");
+ 
+     WxlApi api = MakeApi();
+     WxlModuleInfo info = {}; info.structSize = sizeof(info);
+@@ -342,6 +358,23 @@ int main(int argc, char** argv)
+     Check(HasPlay(3, 11, WXL_SPELLVISUAL_KIT_LOOP), "the targets arrive: the kit is played then");
+     g_casters.clear(); Tick();
+ 
++    // 6b. a row of the spell's own id (SpellID) is ahead of the row of its SpellVisual id
++    std::printf("SpellID rows\n");
++    Check(LogHas("5 spell visual(s) and 1 spell(s)"), "the log counts the SpellID rows apart");
++    p = {}; p.objectTarget = 2; g_pending[1] = p;
++    g_casters = { Caster(1, 110) };
++    Reset(); Tick();
++    Check(g_plays.size() == 1 && HasPlay(2, 71, WXL_SPELLVISUAL_KIT_LOOP) && !HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "a spell with its own row gets that row's kit, not the one of its shared SpellVisual");
++    g_casters.clear(); Reset(); Tick();
++    g_casters = { Caster(1, 100) };
++    Reset(); Tick();
++    Check(g_plays.size() == 1 && HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "another spell with the same SpellVisual keeps the visual's row");
++    g_casters.clear(); Reset(); Tick();
++    g_casters = { Caster(1, 120) };
++    Reset(); Tick();
++    Check(g_plays.size() == 1 && HasPlay(2, 11, WXL_SPELLVISUAL_KIT_LOOP), "a SpellID row with nothing to draw is not a row: the visual's stands");
++    g_casters.clear(); Tick();
++
+     // 7. the second SpellVisual id of a spell
+     p = {}; p.objectTarget = 2; g_pending[1] = p;
+     g_casters = { Caster(1, 400) };

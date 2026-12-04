@@ -105,7 +105,8 @@ namespace wxl::spellvisualextra
         struct StateFx { uint64_t unit; uint32_t spell; int kind; GhostH h; uint32_t seen; };
 
         Config   g_cfg;
-        RowTable g_rows;
+        RowTable g_rows;                                         // keyed by SpellVisual.dbc id
+        RowTable g_spellRows;                                    // keyed by spell id (the SpellID column): ahead of g_rows for that spell
         std::unordered_map<uint32_t, const Row*> g_rowCache;     // spell id -> its row or nullptr; dropped whenever g_rows changes
         std::unordered_map<uint32_t, bool>       g_kitOk;        // kit id -> exists in SpellVisualKit.dbc (asked once)
         std::vector<CastState>    g_casts;
@@ -248,6 +249,7 @@ namespace wxl::spellvisualextra
             if (!g_csvStamp)
             {
                 g_rows.clear();
+                g_spellRows.clear();
                 wxl::LogCat(kLog, "%s: not found (looked in the WXL folder and the client folder: %s). Nothing is drawn until it exists.", g_cfg.file.c_str(), path);
                 PushProjectiles();
                 return;
@@ -255,23 +257,27 @@ namespace wxl::spellvisualextra
             std::ifstream f(path, std::ios::binary);
             const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             std::string problems;
-            const size_t rows = ParseSidecar(text, g_rows, problems);
+            const size_t rows = ParseSidecar(text, g_rows, g_spellRows, problems);
             LogProblems(problems);
-            wxl::LogCat(kLog, "%s: %zu spell visual(s) with extra kits (%s)", g_cfg.file.c_str(), rows, path);
+            wxl::LogCat(kLog, "%s: %zu spell visual(s) and %zu spell(s) with extra kits (%s)", g_cfg.file.c_str(), rows, g_spellRows.size(), path);
             g_anyState = false;
             for (const auto& kv : g_rows) if (kv.second.fx[kFxCasterState] || kv.second.fx[kFxTargetState]) g_anyState = true;
+            for (const auto& kv : g_spellRows) if (kv.second.fx[kFxCasterState] || kv.second.fx[kFxTargetState]) g_anyState = true;
             PushProjectiles();
         }
 
         // ------------------------------------------------------------------------------------------ what a spell has
-        // The sidecar row of a spell: its first SpellVisual.dbc id that has one (Spell.dbc keeps two).
+        // The sidecar row of a spell: the row of its own spell id (the SpellID column) if there is one, else the row of its first SpellVisual.dbc id that
+        // has one (Spell.dbc keeps two). The spell's own row stands for the whole spell: it is not merged with the visual's.
         const Row* RowFor(uint32_t spell)
         {
             auto it = g_rowCache.find(spell);
             if (it != g_rowCache.end()) return it->second;
             const Row* row = nullptr;
+            auto own = g_spellRows.find(spell);
+            if (own != g_spellRows.end()) row = &own->second;
             uint32_t ids[2] = {};
-            Api()->spellVisualIds(spell, ids);
+            if (!row) Api()->spellVisualIds(spell, ids);
             for (uint32_t id : ids)
             {
                 if (!id) continue;
@@ -826,7 +832,7 @@ namespace wxl::spellvisualextra
             }
             if (!g_cfg.effects && !g_stateFx.empty()) ClearState();
 
-            if (g_rows.empty() && g_casts.empty() && g_channels.empty() && g_stateFx.empty()) return;     // no sidecar: nothing to look at
+            if (g_rows.empty() && g_spellRows.empty() && g_casts.empty() && g_channels.empty() && g_stateFx.empty()) return;     // no sidecar: nothing to look at
             if (nowMs - g_lastPoll < static_cast<uint32_t>(g_cfg.pollMs)) return;
             g_lastPoll = nowMs;
 
