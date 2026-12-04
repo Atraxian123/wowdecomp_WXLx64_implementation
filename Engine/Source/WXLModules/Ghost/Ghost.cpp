@@ -126,7 +126,9 @@ namespace wxl::ghost
         //   c14 = the sheen's color (rgb), and 1 when the effect has one (0: the default, the tint half way to white)
         //   c15 = how the client blends this batch: x = 1 when the batch's own texture alpha is part of its opacity (alpha-blended, and additive with the
         //         source alpha), y = 1 for an additive batch (its black is see-through: the grayscale is the brightest channel, with no floor, and the
-        //         sheen is held back where the texture is dark, so what the client left transparent stays transparent)
+        //         sheen is held back where the texture is dark, so what the client left transparent stays transparent), z = 1 for a later alpha-blended
+        //         material of a mesh whose opaque material already has its layer under it (the client's draw of this one covers that layer by the texture's alpha, so
+        //         the opacity is raised to what puts the layer back to the effect's own: a * t / (1 - (1 - t) * a), and the shell keeps its opacity whatever the alpha)
         // With GHOST_FLAT defined (ps_2_a, which has the derivatives) the sheen is scaled by how much the surface curves: the change of the normal per unit of
         // distance across the screen. A flat surface (a flag, a banner, a cloak seen flat) has none, so it gets no sheen, where a plain Fresnel would turn it
         // uniformly white as soon as it faces away from the viewer.
@@ -156,7 +158,9 @@ namespace wxl::ghost
             "#endif\n"
             "    float3 rc = lerp(lerp(cTint.rgb, float3(1.0, 1.0, 1.0), 0.5), cR.rgb, cR.w);\n"
             "    col += rc * r;\n"
-            "    float a = saturate((cTint.a + r) * ramp) * lerp(1.0, t.a, cB.x);\n"
+            "    float a = saturate((cTint.a + r) * ramp);\n"
+            "    float ta = lerp(1.0, t.a, cB.x);\n"
+            "    a = (cB.z > 0.0) ? (a * ta) / max(1.0 - (1.0 - ta) * a, 0.0001) : a * ta;\n"
             "#ifdef GHOST_FLAT\n"
             "    if (cF.y > 0.0) return float4(1.0 - sh, sh, 0.0, 1.0);\n"
             "#endif\n"
@@ -286,6 +290,7 @@ namespace wxl::ghost
         {
             bool  prepass = true;       // [Ghost] DepthPrepass
             bool  blendModes = true;    // [Ghost] BlendModes: a batch the client blends is drawn blended the same way (additive stays additive)
+            bool  meshAlpha = true;     // [Ghost] MeshAlpha (needs BlendModes): alpha is judged as the client uses it, across all the materials of a mesh
             bool  debug = false;        // [Ghost] Debug
             float alphaRef = 0.35f;     // [Ghost] AlphaRef: texture alpha below this is cut out (fur, wings, hair cards)
             float brightness = 1.0f;    // [Ghost] Brightness: how bright the grayscale is before the tint
@@ -310,6 +315,7 @@ namespace wxl::ghost
         {
             o_.prepass    = IniInt("DepthPrepass", 1) != 0;
             o_.blendModes = IniInt("BlendModes", 1) != 0;
+            o_.meshAlpha  = IniInt("MeshAlpha", 1) != 0;
             o_.debug      = IniInt("Debug", 0) != 0;
             o_.alphaRef   = IniFloat("AlphaRef", 0.35f);
             o_.brightness = IniFloat("Brightness", 1.0f);
@@ -330,6 +336,7 @@ namespace wxl::ghost
             count_ = n;
             match_.clear();
             bounds_.clear();
+            meshes_.clear();
             const bool active = n > 0;
             if (active != active_) { active_ = active; api->ghostSetRendererActive(active ? 1 : 0); }
             pendingModel_ = nullptr;
@@ -492,10 +499,11 @@ namespace wxl::ghost
 
         // The client's blending of the batch about to draw: none (opaque, or alpha-tested), alpha (source alpha over the inverse), additive (the destination
         // kept as it is). False for anything else (the multiplying modes of shadows and decals): those batches are left to the client.
-        static bool ReadBlend(IDirect3DDevice9* dev, Blend& cls, bool& srcAlpha)
+        static bool ReadBlend(IDirect3DDevice9* dev, Blend& cls, bool& srcAlpha, bool& alphaTest)
         {
-            DWORD on = 0, src = 0, dst = 0;
+            DWORD on = 0, src = 0, dst = 0, test = 1;
             srcAlpha = false;
+            alphaTest = !SUCCEEDED(dev->GetRenderState(D3DRS_ALPHATESTENABLE, &test)) || test != 0;     // unknown: cut, as before
             if (FAILED(dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &on))) return false;
             if (!on) { cls = Blend::Opaque; return true; }
             if (FAILED(dev->GetRenderState(D3DRS_SRCBLEND, &src)) || FAILED(dev->GetRenderState(D3DRS_DESTBLEND, &dst))) return false;
@@ -520,8 +528,8 @@ namespace wxl::ghost
 
             // how the client blends this batch: the layers are drawn the same way, so an additive mesh stays see-through where it is black
             Blend cls = Blend::Opaque;
-            bool srcAlpha = false;
-            if (o_.blendModes && !ReadBlend(dev, cls, srcAlpha))
+            bool srcAlpha = false, alphaTest = true;
+            if (o_.blendModes && !ReadBlend(dev, cls, srcAlpha, alphaTest))
             {
                 if (o_.debug && wxl::LogThrottle("ghost.blend", 4, 500)) wxl::LogCat(kLog, "a batch the client blends by multiplying (a shadow or decal) is left to the client");
                 return;
@@ -530,6 +538,7 @@ namespace wxl::ghost
                 wxl::LogCat(kLog, "a ghost batch the client draws %s", cls == Blend::Additive ? (srcAlpha ? "additive, with the source alpha" : "additive, ignoring the source alpha") : (cls == Blend::Alpha ? "alpha-blended" : "opaque or alpha-tested"));
             pendingBlend_ = cls;
             pendingSrcAlpha_ = srcAlpha;
+            pendingAlphaTest_ = alphaTest;
 
             bool replaces = false, fades = false;
             for (int i : layers)
@@ -576,10 +585,18 @@ namespace wxl::ghost
             const Blend cls = pendingBlend_;
             const bool additive = cls == Blend::Additive;
             const bool blended = cls != Blend::Opaque;
-            const float blendParams[4] = { (cls == Blend::Alpha || (additive && pendingSrcAlpha_)) ? 1.0f : 0.0f, additive ? 1.0f : 0.0f, 0.0f, 0.0f };
+            // MeshAlpha: the other materials of this mesh that already have a layer. A later opaque or alpha-blended material is not a second shell on the same
+            // triangles: it adds to what the first left uncovered (a replacing layer) or puts back what its draw covered (a layer over the client's draw).
+            MeshState* mesh = nullptr;
+            if (o_.meshAlpha && o_.blendModes && !additive)
+                mesh = &meshes_[MeshKey{ a.model, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount }];
+            const bool secondary = mesh && mesh->opaqueShell;
+            const float blendParams[4] = { (cls == Blend::Alpha || (additive && pendingSrcAlpha_)) ? 1.0f : 0.0f, additive ? 1.0f : 0.0f, (secondary && cls == Blend::Alpha) ? 1.0f : 0.0f, 0.0f };
             // a blended batch is not cut out by the alpha reference (its soft edges are the point), and writes no depth in the depth-only pass (what it
-            // draws where it is see-through must not hide what is behind it)
-            const float alphaRef = blended ? 0.0f : o_.alphaRef;
+            // draws where it is see-through must not hide what is behind it). With MeshAlpha an opaque material that the client does not alpha-test is not cut
+            // out either: its texture's alpha is not part of its opacity (it often carries something else, a gloss or an environment mask)
+            const bool cutOut = !(o_.meshAlpha && cls == Blend::Opaque && !pendingAlphaTest_);
+            const float alphaRef = (blended || !cutOut) ? 0.0f : o_.alphaRef;
             const bool prepass = o_.prepass && !blended;
 
             dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
@@ -596,12 +613,17 @@ namespace wxl::ghost
             dev->GetRenderState(D3DRS_DEPTHBIAS, &bias0);
             dev->GetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, &slope0);
             bool firstReplace = true;
+            // MeshAlpha, a replacing layer of a later material of a mesh that has an opaque one: it is drawn only where nothing of the mesh is drawn yet (the
+            // same triangles are at the same depth, so a strict depth test tells), and then writes its own depth for the materials after it
+            const bool dedupe = secondary && !additive && zWrite0 != 0;
+            bool dedupeDrawn = false;
             // a layer that keeps the model sits over the client's own draw of this batch: the same triangles, so they sit at the same depth; no depth
             // write (the layers of a unit must all pass, and so must what is drawn after), and a small bias toward the viewer so the two draws, which do
             // not round their positions identically, do not fight (the sign follows the depth function the client uses, as the outline's does)
             DWORD zFunc = D3DCMP_LESSEQUAL;
             const bool reversed = SUCCEEDED(dev->GetRenderState(D3DRS_ZFUNC, &zFunc)) && (zFunc == D3DCMP_GREATER || zFunc == D3DCMP_GREATEREQUAL);
             const float sign = reversed ? 1.0f : -1.0f;
+            const DWORD strictFunc = reversed ? D3DCMP_GREATER : D3DCMP_LESS;
             const float keepBias = sign * 1.0e-5f, keepSlope = sign * 1.0f;
             DWORD keepBiasBits = 0, keepSlopeBits = 0;
             std::memcpy(&keepBiasBits, &keepBias, sizeof(keepBiasBits));
@@ -669,16 +691,18 @@ namespace wxl::ghost
                     dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
                     dev->SetRenderState(D3DRS_DEPTHBIAS, keepBiasBits);
                     dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, keepSlopeBits);
+                    if (dedupe) dev->SetRenderState(D3DRS_ZFUNC, zFunc);
                 }
                 else
                 {
                     // replaces the model: the client's state (an earlier layer that kept it changed these)
-                    dev->SetRenderState(D3DRS_ZWRITEENABLE, zWrite0);
+                    dev->SetRenderState(D3DRS_ZWRITEENABLE, dedupe ? FALSE : zWrite0);
                     dev->SetRenderState(D3DRS_DEPTHBIAS, bias0);
                     dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slope0);
+                    if (dedupe) dev->SetRenderState(D3DRS_ZFUNC, strictFunc);     // not where the mesh's earlier material is
                 }
 
-                if (!st.keepModel && prepass && firstReplace)
+                if (!st.keepModel && prepass && firstReplace && !dedupe)
                 {
                     // depth only: the nearest layer of the batch is what the color pass then keeps
                     dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
@@ -689,9 +713,25 @@ namespace wxl::ghost
                     dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
                 }
                 dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
-                if (!st.keepModel) firstReplace = false;
+                if (!st.keepModel) { firstReplace = false; if (dedupe) dedupeDrawn = true; }
                 ++frameDraws_;
             }
+
+            if (dedupeDrawn)
+            {
+                // the depth of what this material drew (only where it passed the strict test, so only what is its own), for the materials after it
+                dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+                dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+                dev->SetRenderState(D3DRS_ZFUNC, strictFunc);
+                dev->SetRenderState(D3DRS_DEPTHBIAS, bias0);
+                dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slope0);
+                dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+                dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
+            }
+            if (mesh && cls == Blend::Opaque) mesh->opaqueShell = true;
+            if (o_.debug && secondary && wxl::LogThrottle("ghost.mesh", 4, 2000))
+                wxl::LogCat(kLog, "a later material of a mesh (%s): %s", cls == Blend::Alpha ? "alpha-blended" : "opaque or alpha-tested",
+                            dedupe ? "drawn only where the earlier material left it uncovered" : (cls == Blend::Alpha ? "its layer's alpha puts back what the client's draw covered" : "drawn as it is"));
 
             if (o_.debug && !diagnosed_)
             {
@@ -726,6 +766,26 @@ namespace wxl::ghost
         VsEntry* pendingVs_ = nullptr;
         Blend    pendingBlend_ = Blend::Opaque;
         bool     pendingSrcAlpha_ = false;
+        bool     pendingAlphaTest_ = true;
+        // The materials of a mesh: batches of one model that draw the same triangles (a mesh with an opaque material, an additive sheen and an alpha overlay
+        // is drawn three times). Kept for the frame: what the first opaque material of a mesh has drawn is what the later ones are judged against.
+        struct MeshKey
+        {
+            void* model; int32_t baseVertex; uint32_t minIndex, numVerts, startIndex, primCount;
+            bool operator==(const MeshKey& o) const { return model == o.model && baseVertex == o.baseVertex && minIndex == o.minIndex && numVerts == o.numVerts && startIndex == o.startIndex && primCount == o.primCount; }
+        };
+        struct MeshKeyHash
+        {
+            size_t operator()(const MeshKey& k) const
+            {
+                size_t h = reinterpret_cast<size_t>(k.model);
+                for (uint64_t v : { static_cast<uint64_t>(static_cast<uint32_t>(k.baseVertex)), static_cast<uint64_t>(k.minIndex), static_cast<uint64_t>(k.numVerts), static_cast<uint64_t>(k.startIndex), static_cast<uint64_t>(k.primCount) })
+                    h = h * 1099511628211ull ^ static_cast<size_t>(v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+                return h;
+            }
+        };
+        struct MeshState { bool opaqueShell = false; };    // a layer was drawn for an opaque (or alpha-tested) material of the mesh
+        std::unordered_map<MeshKey, MeshState, MeshKeyHash> meshes_;
         uint32_t frameDraws_ = 0;
         bool     diagnosed_ = false;
         uint64_t iniStamp_ = 0;

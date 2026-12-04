@@ -18,6 +18,7 @@ the module instead of by the client, batch by batch.
 Enabled=1            ; 0 = the module does not load (needs a restart)
 KeepModel=1          ; the default of an effect that leaves the KeepModel column of VisualEffectsExtra.csv empty: 1 = the normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is see-through); 3 = as 1, and the model underneath takes the same alpha and ramp, eased in and out with the effect
 BlendModes=1         ; 1 = a batch the client blends is drawn blended the same way (additive stays additive: its black stays see-through); 0 = every batch as alpha-blended
+MeshAlpha=1          ; 1 (needs BlendModes=1) = alpha across all the materials of a mesh, and an opaque material's texture alpha ignored; 0 = every batch on its own
 DepthPrepass=1       ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (only for the effects that replace the model)
 AlphaRef=0.35        ; texture alpha below this is cut out (fur, wings and hair cards)
 Brightness=1.0       ; how bright the grayscale texture is before the tint
@@ -57,6 +58,14 @@ fade, and move `FlatCurvature` until the flags are red and what should shine is 
   is see-through must not hide what is behind it). Opaque and alpha-tested batches (most of the body) are as before. A batch the client blends by **multiplying** (shadows and
   decals) is left to the client untouched. `BlendModes=0` is the old behavior: everything alpha-blended, additive meshes included. Set `Debug=1` to see in the log which kind
   of batch the module meets.
+* **Meshes with several materials** (`MeshAlpha=1`, needs `BlendModes=1`). A mesh can be drawn by the client several times over the same triangles: an opaque material, an
+  additive sheen, an alpha-blended overlay. The module groups the batches of a model that draw the same triangles and judges alpha across all of them, not batch by batch:
+  an **opaque** material that the client does not alpha-test is not cut out by its texture's alpha (which often carries a gloss or environment mask, and left holes);
+  where an effect **replaces** the model, a later opaque or alpha-blended material of the mesh is drawn only where the earlier opaque one left the pixel uncovered
+  (the union of what the materials cover, no stacking, nothing erased); where the effect is blended **over** the client's draw (KeepModel 1 and 3), the later alpha-blended
+  material's layer gets the opacity that puts back what the client's draw of it covered, so the shell keeps the effect's opacity where the overlay is opaque
+  instead of fading out. The color of the shell is the first opaque material's. An additive material still adds its light. Limits: the first material has to write
+  depth (an opaque or alpha-tested one does); batches of a mesh that is split over several different triangle ranges are separate meshes. `MeshAlpha=0` is the old behavior.
 * The model's own shadow and the unit outline (`wxl_outline`) are not changed by it.
 * The sheen needs normals in the vertex format, and the fade needs the model's bounding box; without them the batch is drawn without the sheen or without the fade.
 * The vertex shader repeats what the client's does for M2 models, from the client's source: the bone palette from register `c31` (three registers a bone, up to 75 bones: `c31` to `c255`, so the shader keeps no constants of its own in that range), the

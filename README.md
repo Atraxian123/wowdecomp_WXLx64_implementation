@@ -297,7 +297,7 @@ whether it **replaces** the unit's model or is blended **over** it, and the colo
 | `KeepModel` | `0` the effect replaces the model (what is faded is see-through); `1` the model stays and the effect is blended over it; `3` as 1, and the model underneath takes the same alpha and ramp, eased in as the effect starts and back to normal as it ends (the module draws that model itself, unlit). Empty = `[Ghost] KeepModel` |
 | `MountOnly` | the last column: `0`/empty the effect is on the whole unit; `1` only on its mount, ahead of the unit's other effects there (the rider and the gear keep theirs; nothing while the unit is not mounted) |
 
-Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `BlendModes` (1: a batch the client blends additively or by alpha is drawn blended the same way, so an additive mesh stays see-through where it is black; 0 = every batch as alpha-blended), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
+Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `BlendModes` (1: a batch the client blends additively or by alpha is drawn blended the same way, so an additive mesh stays see-through where it is black; 0 = every batch as alpha-blended), `MeshAlpha` (1, needs BlendModes: alpha is judged across all the materials of a mesh, and an opaque material's texture alpha is ignored; 0 = every batch on its own), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
 out on surfaces that curve less than this, 1 / yards, such as flags; 0 = off), `FlatDebug` (0: paints the fade, green = sheen, red = flat, to tune `FlatCurvature`), `FresnelPower` (3.0) and
 `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and it leaves the models to the client
 when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
@@ -511,6 +511,12 @@ classifies it: destination `ONE` is additive (`Blend::Additive`, with whether th
 modes) is left to the client. The layers are then drawn with `SRCALPHA` / `ONE` for an additive batch (so a black texel adds nothing: the pixel shader takes the brightest channel as the grayscale, with no 0.3 floor, and
 multiplies the sheen by it) or `SRCALPHA` / `INVSRCALPHA` otherwise; the texture's alpha multiplies the opacity for an alpha batch and for an additive one that uses the source alpha (`c15` of the pixel shader, `c17` of the
 KeepModel 3 one); the alpha reference is 0 for a blended batch and it writes no depth in the depth-only pass.
+
+**Mesh alpha** (`MeshAlpha=1`): `OnBatch` keys the batches of a frame by (model, triangle range) in `meshes_`. A batch whose client state has no alpha test (`D3DRS_ALPHATESTENABLE`) and no blending
+is opaque: its texture alpha is not cut at `AlphaRef` (it was, and left holes where the alpha is a mask). The first opaque batch of a mesh marks it (`opaqueShell`); a later opaque or alpha-blended
+batch of it is a second material over the same triangles. For a layer that replaces the model it is drawn with a strict depth test, without depth writes, and then a depth-only pass writes its own
+pixels (the same triangles are at the same depth, so only what the first left uncovered is drawn): the union of the coverage, with no stacking. For a layer over the client's draw the alpha-blended
+one is drawn with `c15.z = 1`, where the pixel shader raises the opacity to `a * t / (1 - (1 - t) * a)`, which puts the shell back to `a` after the client's draw covered it by `t`.
 
 **Mount-only effects** (`MountOnly` column of `VisualEffectsExtra.csv`, `WxlGhostEffect::mountOnly`): `GhostTable::Resolve` keeps them apart from the ordinary effects of the unit. While one
 shows, the unit has two sets of layers (`WxlGhostState::scope`): `MOUNT`, where the mount-only effects take their share first and the ordinary effects get what is left, and `RIDER`, the ordinary
