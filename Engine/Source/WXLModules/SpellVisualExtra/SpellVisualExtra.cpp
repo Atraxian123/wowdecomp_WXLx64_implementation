@@ -118,6 +118,11 @@ namespace wxl::spellvisualextra
 
         EffectTable g_fx;                           // VisualEffectsExtra.csv
         uint64_t    g_fxStamp = 0;
+        // The colors of the effects come from ParticleColor.dbc, which the client has not loaded yet when this module starts: a color that is not found is tried again,
+        // quietly, once a second (CheckFiles) for kColorRetries seconds, and said only if it is still missing then.
+        constexpr int kColorRetries = 60;
+        bool        g_colorsMissing = false;
+        int         g_colorRetries = 0;
         uint32_t    g_nextToken = 1;
         std::vector<StateFx> g_stateFx;
         bool        g_anyState = false;             // some row has a State effect: the auras are looked at
@@ -326,8 +331,9 @@ namespace wxl::spellvisualextra
         }
 
         // Hands the core the library: the effects with their colors worked out. Empty when the module or Effects is off.
-        void PushEffects()
+        void PushEffects(bool quiet = false)
         {
+            g_colorsMissing = false;
             if (!GhostApiOk())
             {
                 if (!g_fx.empty()) wxl::LogCat(kLog, "%s: %zu visual effect(s), but this core has no support for them: ignored", g_cfg.effectsFile.c_str(), g_fx.size());
@@ -350,7 +356,8 @@ namespace wxl::spellvisualextra
                     uint32_t argb = r.color ? Api()->ghostParticleColor(r.color, r.colorSlot, shifts ? 0u : static_cast<uint32_t>(r.colorLevel)) : 0xFFFFFFFFu;
                     if (r.color && !argb)
                     {
-                        wxl::LogCat(kLog, "%s: effect %u: color %u is not in ParticleColor.dbc: grayscale", g_cfg.effectsFile.c_str(), kv.first, r.color);
+                        g_colorsMissing = true;
+                        if (!quiet) wxl::LogCat(kLog, "%s: effect %u: color %u is not in ParticleColor.dbc: grayscale", g_cfg.effectsFile.c_str(), kv.first, r.color);
                         argb = 0xFFFFFFFFu;
                     }
                     e.colorArgb = argb | 0xFF000000u;
@@ -380,7 +387,11 @@ namespace wxl::spellvisualextra
                                 }
                             }
                         }
-                        else wxl::LogCat(kLog, "%s: effect %u: sheen color %u is not in ParticleColor.dbc: the default sheen color", g_cfg.effectsFile.c_str(), kv.first, r.fresnelColor);
+                        else
+                        {
+                            g_colorsMissing = true;
+                            if (!quiet) wxl::LogCat(kLog, "%s: effect %u: sheen color %u is not in ParticleColor.dbc: the default sheen color", g_cfg.effectsFile.c_str(), kv.first, r.fresnelColor);
+                        }
                     }
                     e.type = r.type ? WXL_GHOST_TYPE_FRESNEL : WXL_GHOST_TYPE_PLAIN;
                     e.fresnelPower = r.fresnelPower >= 0.0f ? r.fresnelPower : defPower;
@@ -400,8 +411,10 @@ namespace wxl::spellvisualextra
             Dbg("visual effects: %zu handed to the core", out.size());
         }
 
-        void LoadEffects()
+        // `quiet`: the colors that are not found are not said (see kColorRetries); the first load, at start-up, is before the DBC is there
+        void LoadEffects(bool quiet = false)
         {
+            g_colorRetries = 0;
             char path[1024] = {};
             ResolvePath(g_cfg.effectsFile, path, sizeof(path));
             g_fxStamp = FileStamp(path);
@@ -422,7 +435,7 @@ namespace wxl::spellvisualextra
                 }
                 wxl::LogCat(kLog, "%s: %zu visual effect(s) (%s)", g_cfg.effectsFile.c_str(), n, path);
             }
-            PushEffects();
+            PushEffects(quiet);
         }
 
         bool FxUsable(uint32_t id, uint32_t spell)
@@ -806,6 +819,12 @@ namespace wxl::spellvisualextra
             char fxPath[1024] = {};
             ResolvePath(g_cfg.effectsFile, fxPath, sizeof(fxPath));
             if (reload || FileStamp(fxPath) != g_fxStamp) LoadEffects();       // the ini (Effects, the Fresnel defaults) and the library file
+            else if (g_colorsMissing && g_colorRetries < kColorRetries)
+            {
+                // a color was not in ParticleColor.dbc: the DBC may not have been loaded when the file was read (the first load is at start-up)
+                ++g_colorRetries;
+                PushEffects(g_colorRetries < kColorRetries);
+            }
         }
 
         // Reads both sidecars again whatever their time stamps say (a file replaced by one of the same age, a copy that kept its date, an edit a network
@@ -854,7 +873,7 @@ namespace wxl::spellvisualextra
         LoadConfig();
         g_iniStamp = api->iniStamp ? api->iniStamp() : 0;
         LoadSidecar();
-        LoadEffects();
+        LoadEffects(true);
         g_loaded = true;
         g_started = true;
         api->setSpellVisualTicker(&OnTick, nullptr);

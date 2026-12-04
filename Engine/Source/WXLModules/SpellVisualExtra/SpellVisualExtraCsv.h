@@ -61,7 +61,8 @@ namespace wxl::spellvisualextra
             return k;
         }
 
-        /// The separator the file uses, from its first line: ';', ',' or a tab, whichever appears most (';' wins a tie).
+        /// The separator the file uses, from its first line: ';' if the line has one (and no more commas than that), else ',' or a tab, whichever appears most.
+        /// A ';' ahead of the count of tabs: a file whose columns are lined up with tabs has more of those than separators.
         inline char DetectDelimiter(const std::string& line)
         {
             size_t semi = 0, comma = 0, tab = 0;
@@ -71,7 +72,7 @@ namespace wxl::spellvisualextra
                 if (c == '"') quoted = !quoted;
                 else if (!quoted) { if (c == ';') ++semi; else if (c == ',') ++comma; else if (c == '\t') ++tab; }
             }
-            if (semi >= comma && semi >= tab && semi > 0) return ';';
+            if (semi > 0 && semi >= comma) return ';';
             if (comma >= tab && comma > 0) return ',';
             if (tab > 0) return '\t';
             return ',';

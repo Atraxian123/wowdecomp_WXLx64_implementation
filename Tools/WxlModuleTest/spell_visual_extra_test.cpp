@@ -130,7 +130,8 @@ namespace
         for (const auto& c : g_ghost) if (c.kind == 0 && c.unit == unit && c.token == token) id = c.id;
         g_ghost.push_back({ 1, unit, token, id, 0 });
     }
-    uint32_t ApiGhostColor(uint32_t id, uint32_t slot, uint32_t level) { return id == 5 && slot == 0 ? 0x80112233u + level : 0u; }
+    bool g_dbcReady = true;            // false: ParticleColor.dbc is not loaded yet, nothing is found
+    uint32_t ApiGhostColor(uint32_t id, uint32_t slot, uint32_t level) { return g_dbcReady && id == 5 && slot == 0 ? 0x80112233u + level : 0u; }
     uint32_t ApiGhostAuras(const uint32_t*, uint32_t, WxlGhostAuraHolder* out, uint32_t max) { uint32_t n = 0; for (const auto& h : g_holders) if (n < max) out[n++] = h; return n; }
     int ApiGhostBounds(void*, float*, float*) { return 0; }
 
@@ -750,6 +751,43 @@ int main(int argc, char** argv)
         g_tick(nullptr, g_now, 1); Tick(100);
         Check(secondOf(5) == 400, "ReloadOnLoad on again: the next loading screen does");
 
+        std::remove("WXL/VisualEffectsExtra.csv");
+        Tick(1200);
+    }
+
+    // 14b. the colors of the effects come from ParticleColor.dbc, which the client may not have loaded when the file is read: tried again, quietly
+    {
+        std::printf("colors before the DBC is there\n");
+        auto writeFx = [&](const char* text) { std::ofstream f("WXL/VisualEffectsExtra.csv", std::ios::binary | std::ios::trunc); f << text; };
+        auto colorOf = [&](uint32_t id) -> uint32_t { for (const auto& e : g_ghostLib) if (e.id == id) return e.colorArgb; return 0; };
+        auto sheenOf = [&](uint32_t id) -> uint32_t { for (const auto& e : g_ghostLib) if (e.id == id) return e.fresnelColorArgb; return 0; };
+        auto count = [&](const char* what) { size_t n = 0; for (const auto& l : g_log) if (l.find(what) != std::string::npos) ++n; return n; };
+        g_dbcReady = false;
+        g_log.clear();
+        writeFx("ID;StateTransparency;Color;FresnelColor\n21;50;5;5\n");
+        Tick(1200);
+        Check(colorOf(21) == 0xFFFFFFFFu && sheenOf(21) == 0, "the DBC is not there: grayscale and the default sheen for now");
+        const size_t said = count("is not in ParticleColor.dbc");
+        Tick(1200); Tick(1200); Tick(1200);
+        Check(count("is not in ParticleColor.dbc") == said, "the retries on the following seconds are quiet");
+        g_dbcReady = true;
+        const int pushes = g_ghostLibPushes;
+        Tick(1200);
+        Check(g_ghostLibPushes > pushes && colorOf(21) == 0xFF112233u && sheenOf(21) == 0xFF112233u, "the DBC is there: the next second has the colors, with no edit of the file");
+        const int after = g_ghostLibPushes;
+        Tick(1200); Tick(1200);
+        Check(g_ghostLibPushes == after, "and then nothing is pushed again");
+        // a color that is never there: said once the tries are used up, and the effect stays as it is
+        g_dbcReady = false;
+        g_log.clear();
+        writeFx("ID;StateTransparency;Color\n22;50;5\n");
+        Tick(1200);
+        for (int i = 0; i < 70; ++i) Tick(1000);
+        Check(count("effect 22: color 5 is not in ParticleColor.dbc") == 2 && colorOf(22) == 0xFFFFFFFFu, "a color that never comes: said when the file was read and once more when the tries end");
+        const int stopped = g_ghostLibPushes;
+        Tick(1200); Tick(1200);
+        Check(g_ghostLibPushes == stopped, "and then it is left alone");
+        g_dbcReady = true;
         std::remove("WXL/VisualEffectsExtra.csv");
         Tick(1200);
     }

@@ -60,6 +60,15 @@ int main()
     n = ParseEffects("Name;StateTransparency\n1;30\n", t, prob);
     Check(n == 0 && prob.find("no ID column") != std::string::npos, "a header with no ID column ignores the file");
 
+    std::printf("delimiter\n");
+    // a file whose columns are lined up with tabs has more tabs than separators in its header: the ';' is still the separator
+    n = ParseEffects("\tID;\tStateTransparency;\t\t\t\tAlphaRampUp;\t\t\tColor\n\t1;\t50;\t\t\t\t30;\t\t\t1\n", t, prob);
+    Check(n == 1 && t[1].transparency == 50 && t[1].rampUp == 30 && t[1].color == 1 && prob.empty(), "tab-aligned columns with ';' separators: read as ';'");
+    n = ParseEffects("ID\tStateTransparency\tAlphaRampUp\n1\t50\t30\n", t, prob);
+    Check(n == 1 && t[1].transparency == 50 && t[1].rampUp == 30, "a tab-separated file is still read");
+    n = ParseEffects("ID,StateTransparency,AlphaRampUp\n1,50,30\n", t, prob);
+    Check(n == 1 && t[1].transparency == 50 && t[1].rampUp == 30, "a comma-separated file is still read");
+
     std::printf("Overlay\n");
     n = ParseEffects("ID;StateTransparency;OverlayTexture;OverlayIntensity;OverlayScrollX;OverlayScrollY\n1;50;Spells\\Env\\Shine.blp;1.5;0.25;-0.5\n2;50;;;;\n3;50;a.blp;x;1e;--1\n4;50;a.blp;200;500;0.1\n5;50;+b.blp;0;+0.5;-2\n", t, prob);
     Check(n == 5 && t[1].overlayTexture == "Spells\\Env\\Shine.blp" && t[1].overlayIntensity == 1.5f && t[1].overlayScrollX == 0.25f && t[1].overlayScrollY == -0.5f, "an overlay: the path, the intensity and the signed scroll speeds");

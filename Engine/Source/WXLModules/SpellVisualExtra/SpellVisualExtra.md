@@ -184,6 +184,8 @@ translucent, in one color, with an unlit sheen on its edges, fading toward the b
 | `OverlayIntensity` | How bright the overlay is added: `1` or empty = as in the file, `0.5` half, `2` twice; it fades in and out with the effect. Up to 100. |
 | `OverlayScrollX`, `OverlayScrollY` | The overlay texture moves over the surface, in **texture lengths per second**: `0.25` = a quarter of the texture each second, `-0.5` = half a texture per second the other way. The texture wraps. Empty = still. Either sign, up to ±100. The movement starts when the effect does. |
 
+The colors (`Color`, `FresnelColor`) are looked up in `ParticleColor.dbc`. The client has not loaded it yet when the module starts, so a color that is not found is tried again, quietly, once a second for a minute; if it is still missing then, `WXL.log` says which one. (Reading the file again after an edit or a loading screen looks the colors up at once and says what is missing.)
+
 **Shifting colors.** With `ColorLevel` (or `FresnelColorLevel`) at -1 the effect's color is not one level of the `ParticleColor.dbc` row but all three, which the core
 blends between over time: level 0 to level 1 to level 2 and back to level 0, a whole round taking `ColorShiftTime` (`FresnelColorShiftTime`) milliseconds, each leg a
 third of it, the red, green and blue channels moving in a straight line from one color to the next. A round begins on level 0 when the effect begins on the unit
