@@ -500,6 +500,11 @@ typedef struct WxlGhostEffect
     uint32_t keepModel;         /* WXL_GHOST_KEEP_*: 1 = the unit's normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is
                                    see-through); 3 = blended over the model, which takes the same alpha and ramp, fading in and out with the effect */
     uint32_t fresnelColorArgb;  /* the sheen's color, 0xAARRGGBB; 0 = the default: the tint, half way to white */
+    /* A color that shifts over time. Appended: a core that has colorShiftMs treats a module that stops at fresnelColorArgb as not shifting. */
+    uint32_t colorShiftMs;      /* 0 = colorArgb stays; else the tint goes colorCycleArgb[0] -> [1] -> [2] -> [0] again, a whole round in this many ms, from when the effect began on the unit */
+    uint32_t colorCycleArgb[3]; /* the three colors of that round, 0xAARRGGBB */
+    uint32_t fresnelColorShiftMs;       /* the same for the sheen (only when fresnelColorArgb is set; else the sheen follows the shifting tint) */
+    uint32_t fresnelColorCycleArgb[3];
 } WxlGhostEffect;
 /* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
  * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model

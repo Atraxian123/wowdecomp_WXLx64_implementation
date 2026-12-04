@@ -32,6 +32,21 @@ int main()
     n = ParseEffects("1;50;20;3;2;0\n", t, prob);
     Check(n == 1 && t[1].transparency == 50 && t[1].rampUp == 20 && t[1].color == 3 && t[1].colorLevel == 2 && t[1].colorSlot == 0, "no header: the columns in the order of the documentation");
 
+    std::printf("shifting colors\n");
+    n = ParseEffects("ID;Color;ColorLevel;ColorShiftTime;FresnelColor;FresnelColorLevel;FresnelColorShiftTime;EffectType\n1;5;-1;3000;6;-1;1500;1\n2;5;1;;6;2;;1\n", t, prob);
+    Check(n == 2 && t[1].colorLevel == -1 && t[1].colorShiftMs == 3000 && t[1].fresnelColorLevel == -1 && t[1].fresnelColorShiftMs == 1500, "ColorLevel and FresnelColorLevel -1 with their shift times");
+    Check(t[2].colorLevel == 1 && t[2].colorShiftMs == 0 && t[2].fresnelColorLevel == 2 && t[2].fresnelColorShiftMs == 0 && prob.empty(), "a fixed level has no shift time and nothing to say");
+    n = ParseEffects("ID;Color;ColorLevel;ColorShiftTime;FresnelColor;FresnelColorLevel;FresnelColorShiftTime\n1;5;-1;;6;-1;\n2;0;-1;1000;0;-1;1000\n3;5;-2;;;;\n", t, prob);
+    Check(n == 3 && t[1].colorLevel == 0 && t[1].fresnelColorLevel == 0 && prob.find("ColorLevel -1 needs a ColorShiftTime") != std::string::npos && prob.find("FresnelColorLevel -1 needs a FresnelColorShiftTime") != std::string::npos,
+          "-1 without a shift time is read as level 0, and said");
+    Check(t[2].colorLevel == 0 && t[2].fresnelColorLevel == 0 && prob.find("ColorLevel -1 has no Color to shift") != std::string::npos && prob.find("FresnelColorLevel -1 has no FresnelColor to shift") != std::string::npos,
+          "-1 with no color to shift is read as level 0, and said");
+    Check(t[3].colorLevel == 0 && prob.find("ColorLevel '-2'") != std::string::npos, "-2 is not a level: read as empty, and named");
+    n = ParseEffects("1;50;20;3;-1;0;3000;1\n", t, prob);
+    Check(n == 1 && t[1].color == 3 && t[1].colorLevel == -1 && t[1].colorSlot == 0 && t[1].colorShiftMs == 3000 && t[1].type == 1, "no header: ColorShiftTime comes right after ColorSlot");
+    n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500\n", t, prob);
+    Check(n == 1 && t[1].fresnelColor == 7 && t[1].fresnelColorLevel == -1 && t[1].fresnelColorSlot == 1 && t[1].fresnelColorShiftMs == 2500, "no header: FresnelColorShiftTime comes right after FresnelColorSlot, at the end");
+
     n = ParseEffects("ID;StateTransparency;ColorLevel;EffectType;AlphaRampUp\n1;150;5;9;250\n", t, prob);
     Check(n == 1 && t[1].transparency == 100 && t[1].colorLevel == 0 && t[1].type == 0 && t[1].rampUp == 100, "out of range values are brought back");
     Check(prob.find("StateTransparency above 100") != std::string::npos && prob.find("ColorLevel") != std::string::npos && prob.find("EffectType 9") != std::string::npos, "and said so");

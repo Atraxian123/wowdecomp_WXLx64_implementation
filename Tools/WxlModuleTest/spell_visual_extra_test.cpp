@@ -637,6 +637,24 @@ int main(int argc, char** argv)
         g_holders.clear(); Tick(300);
         Check(released(9, 2) && released(1, 1), "the aura is gone: both released");
 
+        // shifting colors: all three levels reach the core, with the time of a round
+        {
+            std::string keep;       // the library the other checks use, put back afterwards
+            { std::ifstream in("WXL/VisualEffectsExtra.csv", std::ios::binary); keep.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()); }
+            { std::ofstream f("WXL/VisualEffectsExtra.csv", std::ios::binary | std::ios::trunc);
+              f << "ID;Color;ColorLevel;ColorShiftTime;FresnelColor;FresnelColorLevel;FresnelColorShiftTime;EffectType\n6;5;-1;3000;5;-1;1500;1\n7;5;2;;5;1;;1\n8;5;-1;4000;;;;0\n"; }
+            Tick(1200);
+            const WxlGhostEffect* e6 = lib(6); const WxlGhostEffect* e7 = lib(7); const WxlGhostEffect* e8 = lib(8);
+            Check(e6 && e6->colorShiftMs == 3000 && e6->colorCycleArgb[0] == 0xFF112233u && e6->colorCycleArgb[1] == 0xFF112234u && e6->colorCycleArgb[2] == 0xFF112235u && e6->colorArgb == 0xFF112233u,
+                  "ColorLevel -1: the three levels of the ParticleColor row and the round time go to the core (colorArgb is the start level)");
+            Check(e6 && e6->fresnelColorShiftMs == 1500 && e6->fresnelColorCycleArgb[0] == 0xFF112233u && e6->fresnelColorCycleArgb[1] == 0xFF112234u && e6->fresnelColorCycleArgb[2] == 0xFF112235u,
+                  "FresnelColorLevel -1: the same for the sheen");
+            Check(e7 && e7->colorShiftMs == 0 && e7->colorArgb == 0xFF112235u && e7->fresnelColorShiftMs == 0 && e7->fresnelColorArgb == 0xFF112234u, "a fixed level: one color each, no shift");
+            Check(e8 && e8->colorShiftMs == 4000 && e8->fresnelColorArgb == 0 && e8->fresnelColorShiftMs == 0, "a shifting tint with no sheen color: the sheen is left to follow the tint");
+            { std::ofstream f("WXL/VisualEffectsExtra.csv", std::ios::binary | std::ios::trunc); f << keep; }
+            Tick(1200);
+        }
+
         // an effect id the library does not have
         WriteCsv("ID;TargetPrecastEffect\n5;42\n");
         Tick(1200);
@@ -660,6 +678,47 @@ int main(int argc, char** argv)
         g_ini.erase("Effects"); ++g_iniStamp; Tick(1200);
         Check(g_ghostLib.size() == 4, "Effects=1 again: the library is back");
         std::remove("WXL/VisualEffectsExtra.csv");
+    }
+
+    // 14c. a loading screen reads both sidecars again, whatever their time stamps say
+    std::printf("reload after a loading screen\n");
+    {
+        // (on this build the stamp is the file size, so a change of the same length is invisible to the once-a-second look)
+        auto secondOf = [&](uint32_t visual) -> uint32_t { for (const auto& r : g_projRows) if (r.visualId == visual) return r.secondVisual; return 0; };
+        auto effectAlpha = [&]() -> float { for (const auto& e : g_ghostLib) if (e.id == 1) return e.alpha; return -1.0f; };
+        auto writeFx = [&](const char* text) { std::ofstream f("WXL/VisualEffectsExtra.csv", std::ios::binary | std::ios::trunc); f << text; };
+
+        WriteCsv("ID;SecondProjectile;ProjectileFlags\n5;200;1\n");
+        writeFx("ID;StateTransparency\n1;40\n");
+        Tick(1200);
+        Check(secondOf(5) == 200 && effectAlpha() > 0.399f && effectAlpha() < 0.401f, "both sidecars are loaded");
+
+        WriteCsv("ID;SecondProjectile;ProjectileFlags\n5;300;1\n");
+        writeFx("ID;StateTransparency\n1;50\n");
+        Tick(1200);
+        Check(secondOf(5) == 200 && effectAlpha() < 0.401f, "edited to the same size, nothing sees it: the old rows are still in use");
+
+        g_tick(nullptr, g_now, 1);          // the world is torn down: the loading screen begins
+        Tick(100);                          // the first frame after it
+        Check(secondOf(5) == 300, "after the loading screen SpellVisualExtra.csv is read again");
+        Check(effectAlpha() > 0.499f && effectAlpha() < 0.501f, "and so is VisualEffectsExtra.csv");
+        Check(LogHas("after a loading screen"), "and the log says so");
+
+        const int pushes = g_projPushes;
+        Tick(100); Tick(100);
+        Check(g_projPushes == pushes, "once: the ordinary frames after it do not read again");
+
+        // ReloadOnLoad=0 keeps the old behavior
+        g_ini["ReloadOnLoad"] = 0; ++g_iniStamp; Tick(1200);
+        WriteCsv("ID;SecondProjectile;ProjectileFlags\n5;400;1\n");
+        g_tick(nullptr, g_now, 1); Tick(100);
+        Check(secondOf(5) == 300, "ReloadOnLoad=0: the loading screen does not read it again");
+        g_ini.erase("ReloadOnLoad"); ++g_iniStamp; Tick(1200);
+        g_tick(nullptr, g_now, 1); Tick(100);
+        Check(secondOf(5) == 400, "ReloadOnLoad on again: the next loading screen does");
+
+        std::remove("WXL/VisualEffectsExtra.csv");
+        Tick(1200);
     }
 
     // 15. a missing sidecar

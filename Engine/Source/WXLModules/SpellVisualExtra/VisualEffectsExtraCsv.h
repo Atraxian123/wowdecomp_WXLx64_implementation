@@ -18,8 +18,9 @@ namespace wxl::spellvisualextra
         uint32_t transparency = 100;     // StateTransparency: opacity in percent once ramped up (1..100); empty or 0 = 100, no transparency
         uint32_t rampUp       = 0;       // AlphaRampUp: percent of the model height, from the bottom, over which the opacity rises from 0; 0 = no ramp
         uint32_t color        = 0;       // Color: a ParticleColor.dbc id; 0 = no color (grayscale)
-        uint32_t colorLevel   = 0;       // ColorLevel: 0 start, 1 middle, 2 end color of the row
+        int32_t  colorLevel   = 0;       // ColorLevel: 0 start, 1 middle, 2 end color of the row; -1 = the color shifts through the three (see colorShiftMs)
         uint32_t colorSlot    = 0;       // ColorSlot: 0..2, which of the row's three color slots (optional column)
+        uint32_t colorShiftMs = 0;       // ColorShiftTime: with ColorLevel -1, the time of a whole round 0 -> 1 -> 2 -> 0, in ms
         uint32_t type         = 0;       // EffectType: 0 ghost (alpha, ramp, tint), 1 plus the Fresnel sheen
         float    fresnelPower = -1.0f;   // FresnelPower: < 0 = the [Ghost] ini default
         float    fresnelIntensity = -1.0f;   // FresnelIntensity: < 0 = the [Ghost] ini default
@@ -27,14 +28,26 @@ namespace wxl::spellvisualextra
         uint32_t durationMs   = 0;       // DurationMs: for a cast effect, how long it lasts; 0 = the module's default
         int32_t  keepModel    = -1;      // KeepModel: 0 = the effect replaces the model, 1 = the model stays and the effect is blended over it, 3 = as 1 and the model underneath follows the effect's alpha; < 0 = the [Ghost] ini default
         uint32_t fresnelColor      = 0;  // FresnelColor: a ParticleColor.dbc id, the color of the sheen; 0 = the default (the tint, half way to white)
-        uint32_t fresnelColorLevel = 0;  // FresnelColorLevel: 0 start, 1 middle, 2 end color of the row
+        int32_t  fresnelColorLevel = 0;  // FresnelColorLevel: 0 start, 1 middle, 2 end color of the row; -1 = shifts through the three
         uint32_t fresnelColorSlot  = 0;  // FresnelColorSlot: 0..2, which of the row's three color slots
+        uint32_t fresnelColorShiftMs = 0;    // FresnelColorShiftTime: with FresnelColorLevel -1, the time of a whole round, in ms
     };
 
     using EffectTable = std::unordered_map<uint32_t, EffectRow>;
 
     namespace csv
     {
+        /// A color level cell: 0, 1, 2, or -1 (the color shifts through the three).
+        inline bool ParseLevel(const std::string& s, int32_t& out)
+        {
+            const std::string t = Trim(s);
+            if (t == "-1") { out = -1; return true; }
+            uint32_t v = 0;
+            if (!ParseUInt(t, v) || v > 0x7FFFFFFFu) return false;
+            out = static_cast<int32_t>(v);
+            return true;
+        }
+
         /// A decimal number cell ("2", "1.5"): no sign, no trailing text.
         inline bool ParseFloat(const std::string& s, float& out)
         {
@@ -56,10 +69,14 @@ namespace wxl::spellvisualextra
         size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
                       static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
 
-        static const char* const kNames[15] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "EffectType",
-                                                "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel",
-                                                "FresnelColor", "FresnelColorLevel", "FresnelColorSlot" };
-        int col[15] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };      // the cell each is in, -1 = no column
+        // the cells in the order of a file with no header; the two ...ShiftTime columns come right after the ...ColorSlot ones
+        enum Cell { kId, kTransparency, kRampUp, kColor, kColorLevel, kColorSlot, kColorShift, kType, kFresnelPower, kFresnelIntensity, kFade, kDuration, kKeep,
+                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kCellCount };
+        static const char* const kNames[kCellCount] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "ColorShiftTime", "EffectType",
+                                                        "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel",
+                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime" };
+        int col[kCellCount];                                                     // the cell each is in, -1 = no column
+        for (int i = 0; i < kCellCount; ++i) col[i] = i;
         char delim = 0;
         bool first = true;
         int lineNo = 0;
@@ -90,7 +107,7 @@ namespace wxl::spellvisualextra
                     {
                         const std::string k = csv::Key(cells[i]);
                         if (k == "effectid") { col[0] = static_cast<int>(i); continue; }
-                        for (int f = 0; f < 15; ++f)
+                        for (int f = 0; f < kCellCount; ++f)
                             if (k == csv::Key(kNames[f])) col[f] = static_cast<int>(i);
                     }
                     if (col[0] < 0)
@@ -112,36 +129,41 @@ namespace wxl::spellvisualextra
             }
 
             EffectRow row;
-            uint32_t* const whole[6] = { &row.transparency, &row.rampUp, &row.color, &row.colorLevel, &row.colorSlot, &row.type };
-            for (int k = 0; k < 6; ++k)
-            {
-                const std::string c = cell(col[k + 1]);
-                if (c.empty()) continue;
+            auto readUInt = [&](int which, uint32_t& dst) {
+                const std::string c = cell(col[which]);
+                if (c.empty()) return;
                 uint32_t v = 0;
-                if (csv::ParseUInt(c, v)) *whole[k] = v;
-                else problem(lineNo, std::string(kNames[k + 1]) + " '" + c + "' is not a whole number: read as empty");
-            }
-            float* const real[2] = { &row.fresnelPower, &row.fresnelIntensity };
-            for (int k = 0; k < 2; ++k)
-            {
-                const std::string c = cell(col[k + 7]);
-                if (c.empty()) continue;
+                if (csv::ParseUInt(c, v)) dst = v;
+                else problem(lineNo, std::string(kNames[which]) + " '" + c + "' is not a whole number: read as empty");
+            };
+            auto readLevel = [&](int which, int32_t& dst) {
+                const std::string c = cell(col[which]);
+                if (c.empty()) return;
+                int32_t v = 0;
+                if (csv::ParseLevel(c, v)) dst = v;
+                else problem(lineNo, std::string(kNames[which]) + " '" + c + "' is not 0, 1, 2 or -1: read as empty");
+            };
+            auto readFloat = [&](int which, float& dst) {
+                const std::string c = cell(col[which]);
+                if (c.empty()) return;
                 float v = 0;
-                if (csv::ParseFloat(c, v)) *real[k] = v;
-                else problem(lineNo, std::string(kNames[k + 7]) + " '" + c + "' is not a number: read as empty");
-            }
-            uint32_t* const times[2] = { &row.fadeMs, &row.durationMs };
-            for (int k = 0; k < 2; ++k)
-            {
-                const std::string c = cell(col[k + 9]);
-                if (c.empty()) continue;
-                uint32_t v = 0;
-                if (csv::ParseUInt(c, v)) *times[k] = v;
-                else problem(lineNo, std::string(kNames[k + 9]) + " '" + c + "' is not a whole number: read as empty");
-            }
+                if (csv::ParseFloat(c, v)) dst = v;
+                else problem(lineNo, std::string(kNames[which]) + " '" + c + "' is not a number: read as empty");
+            };
 
+            readUInt(kTransparency, row.transparency);
+            readUInt(kRampUp, row.rampUp);
+            readUInt(kColor, row.color);
+            readLevel(kColorLevel, row.colorLevel);
+            readUInt(kColorSlot, row.colorSlot);
+            readUInt(kColorShift, row.colorShiftMs);
+            readUInt(kType, row.type);
+            readFloat(kFresnelPower, row.fresnelPower);
+            readFloat(kFresnelIntensity, row.fresnelIntensity);
+            readUInt(kFade, row.fadeMs);
+            readUInt(kDuration, row.durationMs);
             {
-                const std::string c = cell(col[11]);
+                const std::string c = cell(col[kKeep]);
                 if (!c.empty())
                 {
                     uint32_t v = 0;
@@ -150,24 +172,22 @@ namespace wxl::spellvisualextra
                     else row.keepModel = static_cast<int32_t>(v);
                 }
             }
-
-            uint32_t* const fcol[3] = { &row.fresnelColor, &row.fresnelColorLevel, &row.fresnelColorSlot };
-            for (int k = 0; k < 3; ++k)
-            {
-                const std::string c = cell(col[k + 12]);
-                if (c.empty()) continue;
-                uint32_t v = 0;
-                if (csv::ParseUInt(c, v)) *fcol[k] = v;
-                else problem(lineNo, std::string(kNames[k + 12]) + " '" + c + "' is not a whole number: read as empty");
-            }
+            readUInt(kFresnelColor, row.fresnelColor);
+            readLevel(kFresnelColorLevel, row.fresnelColorLevel);
+            readUInt(kFresnelColorSlot, row.fresnelColorSlot);
+            readUInt(kFresnelColorShift, row.fresnelColorShiftMs);
 
             // keep the values to what the renderer takes
             if (row.transparency == 0) row.transparency = 100;
             if (row.transparency > 100) { problem(lineNo, "StateTransparency above 100: read as 100"); row.transparency = 100; }
             if (row.rampUp > 100) { problem(lineNo, "AlphaRampUp above 100: read as 100"); row.rampUp = 100; }
-            if (row.colorLevel > 2) { problem(lineNo, "ColorLevel is 0, 1 or 2: read as 0"); row.colorLevel = 0; }
+            if (row.colorLevel > 2 || row.colorLevel < -1) { problem(lineNo, "ColorLevel is 0, 1, 2 or -1 (shift through the three): read as 0"); row.colorLevel = 0; }
+            if (row.colorLevel == -1 && !row.colorShiftMs) { problem(lineNo, "ColorLevel -1 needs a ColorShiftTime above 0: read as 0"); row.colorLevel = 0; }
+            if (row.colorLevel == -1 && !row.color) { problem(lineNo, "ColorLevel -1 has no Color to shift: read as 0"); row.colorLevel = 0; }
             if (row.colorSlot > 2) { problem(lineNo, "ColorSlot is 0, 1 or 2: read as 0"); row.colorSlot = 0; }
-            if (row.fresnelColorLevel > 2) { problem(lineNo, "FresnelColorLevel is 0, 1 or 2: read as 0"); row.fresnelColorLevel = 0; }
+            if (row.fresnelColorLevel > 2 || row.fresnelColorLevel < -1) { problem(lineNo, "FresnelColorLevel is 0, 1, 2 or -1 (shift through the three): read as 0"); row.fresnelColorLevel = 0; }
+            if (row.fresnelColorLevel == -1 && !row.fresnelColorShiftMs) { problem(lineNo, "FresnelColorLevel -1 needs a FresnelColorShiftTime above 0: read as 0"); row.fresnelColorLevel = 0; }
+            if (row.fresnelColorLevel == -1 && !row.fresnelColor) { problem(lineNo, "FresnelColorLevel -1 has no FresnelColor to shift: read as 0"); row.fresnelColorLevel = 0; }
             if (row.fresnelColorSlot > 2) { problem(lineNo, "FresnelColorSlot is 0, 1 or 2: read as 0"); row.fresnelColorSlot = 0; }
             if (row.type > 1) { problem(lineNo, "EffectType " + std::to_string(row.type) + " is not known (0 or 1): read as 0"); row.type = 0; }
 

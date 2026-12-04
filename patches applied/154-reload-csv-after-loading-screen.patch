@@ -1,0 +1,164 @@
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -69,6 +69,7 @@
+             std::string file       = "SpellVisualExtra.csv";
+             bool        effects    = true;     // Effects: the visual effect columns
+             std::string effectsFile = "VisualEffectsExtra.csv";
++            bool        reloadOnLoad = true;   // ReloadOnLoad: both sidecars are read again after every loading screen
+         };
+ 
+         // A kit the module has played and must take off again: it belongs to `host`'s object.
+@@ -120,6 +121,7 @@
+         std::vector<StateFx> g_stateFx;
+         bool        g_anyState = false;             // some row has a State effect: the auras are looked at
+         uint32_t    g_stateId = 0, g_lastStatePoll = 0;
++        bool        g_reloadAfterLoad = false;      // the world was left (a loading screen is under way): the sidecars are read again on the first frame in the next one
+         constexpr uint32_t kStatePollMs = 250;
+         constexpr uint32_t kMaxAuraHolders = 1024;
+         constexpr uint32_t kDefaultCastFxMs = 3000;  // a Cast effect with no DurationMs
+@@ -197,6 +199,7 @@
+             c.effects = IniInt("Effects", 1) != 0;
+             const std::string effectsFile = IniStr("EffectsFile");
+             if (!effectsFile.empty()) c.effectsFile = effectsFile;
++            c.reloadOnLoad = IniInt("ReloadOnLoad", 1) != 0;
+             const bool was = g_cfg.enabled;
+             g_cfg = c;
+             if (!g_loaded || was != c.enabled)
+@@ -793,9 +796,25 @@
+             if (reload || FileStamp(fxPath) != g_fxStamp) LoadEffects();       // the ini (Effects, the Fresnel defaults) and the library file
+         }
+ 
++        // Reads both sidecars again whatever their time stamps say (a file replaced by one of the same age, a copy that kept its date, an edit a network
++        // drive showed late): what the player changed while the loading screen was up is in the next world.
++        void ReloadSidecars()
++        {
++            wxl::LogCat(kLog, "after a loading screen: %s and %s are read again", g_cfg.file.c_str(), g_cfg.effectsFile.c_str());
++            LoadSidecar();
++            LoadEffects();
++        }
++
+         void OnTick(void*, uint32_t nowMs, uint32_t reset)
+         {
+-            if (reset) { ForgetAll(); return; }
++            // The client clears its spell visuals when the world is torn down, which is what a loading screen starts with, and ticks again only
++            // once there is a world: the first ordinary tick after the reset is the first frame after the loading screen.
++            if (reset) { ForgetAll(); g_reloadAfterLoad = g_cfg.reloadOnLoad; return; }
++            if (g_reloadAfterLoad)
++            {
++                g_reloadAfterLoad = false;
++                if (g_loaded) ReloadSidecars();      // before the first look at the files there is nothing to read again
++            }
+ 
+             if (!g_loaded || nowMs - g_lastCheck >= 1000u) { g_lastCheck = nowMs; CheckFiles(); g_loaded = true; }
+ 
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -7,7 +7,8 @@
+ 
+ ## The sidecar: `SpellVisualExtra.csv`
+ 
+-Put it in `<client folder>\WXL\` (or beside the client executable). It is read again whenever it is saved, no restart needed.
++Put it in `<client folder>\WXL\` (or beside the client executable). It is read again whenever it is saved, no restart needed, and **after every
++loading screen** (see `ReloadOnLoad` below).
+ 
+ | Column | Kit drawn | When | Where |
+ |---|---|---|---|
+@@ -211,13 +212,18 @@
+ MaxTargets=16        ; units one cast's cast kit is drawn on
+ Effects=1             ; 0 = no visual effects (the eight ...Effect columns and VisualEffectsExtra.csv)
+ EffectsFile=VisualEffectsExtra.csv
++ReloadOnLoad=1        ; 1 = both sidecars (SpellVisualExtra.csv and VisualEffectsExtra.csv) are read again on the first frame after every loading screen
+ Projectiles=1         ; 0 = no second projectiles (the spells go off as the client always did)
+ BirthAnimation=1     ; 1 = a looping kit's models play their birth animation, then hold or stand on a loop; 0 = they just stand
+ DecayOnClear=1       ; 1 = a kit's model plays its decay animation when the kit is taken off; 0 = it vanishes at once
+ Debug=0              ; 1 = log what is decided and what the client answered, and which projectile goes (see "When a kit does not show")
+ ```
+ 
+-Saved while the client runs, the ini is read again. With no sidecar, or an empty one, the module costs one comparison per frame.
++Saved while the client runs, the ini is read again. **After a loading screen** (a map change, a teleport, a login, the return from the character screen) the module
++also reads both sidecars again, whether or not their time stamps changed: the client clears its spell visuals as the world is torn down, and the first frame of the
++next world is the module's cue. Edit the CSVs while the loading screen is up, or in another window and walk through a portal, and the new rows are in the next
++world; nothing has to be saved "again" for it to count. The log says `after a loading screen: ... are read again`. `ReloadOnLoad=0` keeps the old behavior (only
++a changed file is read again, looked at once a second). The reload drops nothing that was running, because the world's effects are gone with the world. With no sidecar, or an empty one, the module costs one comparison per frame.
+ Everything is logged under the category `SVX` (WXL.log is itself opt-in: `[Log] Enabled=1`).
+ 
+ ## Things to know
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -278,7 +278,7 @@
+ Kits on the targets while the caster precasts, when the spell goes off, while it channels, a ground kit during the precast and an
+ optional second projectile (with its own impact, precast and cast kits), from `WXL\SpellVisualExtra.csv`. Keys `[SpellVisualExtra]`: `Enabled` (1), `File`, `Own`/`Others` (1/1),
+ `Precast`/`Cast`/`Channel`/`Area` (1), `Projectiles` (1), `BirthAnimation` (1), `DecayOnClear` (1), `PollMs` (33), `MaxEffects`/`MaxTargets`
+-(64/16), `Debug` (0), `Effects` (1) and `EffectsFile` for the ghost effects. See the section "Spell visual extras" below and `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`.
++(64/16), `Debug` (0), `Effects` (1) and `EffectsFile` for the ghost effects, `ReloadOnLoad` (1: both CSVs are read again after every loading screen). See the section "Spell visual extras" below and `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`.
+ 
+ ### Ghost effects (`wxl_ghost`)
+ 
+@@ -446,6 +446,13 @@
+ `ghostAuraHolders` (every aura of every visible unit, four times a second), looks each spell up like any other (`RowFor`) and keeps one entry per (unit, spell, caster or
+ target) that it releases when the aura has not been seen for a poll.
+ 
++**Reload after a loading screen** (`SpellVisualExtra.cpp`, `OnTick`). `SpellVisualsClear` (the world being torn down, which a loading screen starts with) calls `spellvisualhost::Reset`,
++which calls the module's ticker with `reset = 1`; the module forgets what it was drawing (`ForgetAll`) and, with `[SpellVisualExtra] ReloadOnLoad=1` (the default), sets `g_reloadAfterLoad`. The ticker
++(`SpellVisualsTick`) is called every frame of a world, so the first ordinary tick after the reset is the first frame after the loading screen: there `ReloadSidecars` reads `SpellVisualExtra.csv` and
++`VisualEffectsExtra.csv` again (`LoadSidecar`, which also hands the second projectile table to the core, and `LoadEffects`, which hands over the effect library) whatever the files' time stamps say. The once-a-second
++stamp check is unchanged and still picks up a file saved while playing. Nothing is read before the first look at the files (`g_loaded`), so a reset during start-up does not read twice. `OnWorldEnter` is declared
++in `Event.h` but nothing in the client raises it yet, which is why the reset signal is used.
++
+ **The state** (`Engine/Source/WXLApi/GhostTable.h`, `GhostHost.cpp`). `GhostTable` is engine-free (tested by `Tools/WxlModuleTest/run_ghost_tests.sh`): the library, and per
+ unit a list of entries `{token, effect, start, end, released}`. `Resolve(now)` drops the finished ones (an entry is finished when its end or release is older than its
+ effect's fade) and answers, per unit, the entry that started last with its fade (in over `fadeMs` from the start, out over `fadeMs` from the end or release), so the effect
+diff --git a/Tools/WxlModuleTest/spell_visual_extra_test.cpp b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+--- a/Tools/WxlModuleTest/spell_visual_extra_test.cpp
++++ b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+@@ -680,6 +680,47 @@
+         std::remove("WXL/VisualEffectsExtra.csv");
+     }
+ 
++    // 14c. a loading screen reads both sidecars again, whatever their time stamps say
++    std::printf("reload after a loading screen\n");
++    {
++        // (on this build the stamp is the file size, so a change of the same length is invisible to the once-a-second look)
++        auto secondOf = [&](uint32_t visual) -> uint32_t { for (const auto& r : g_projRows) if (r.visualId == visual) return r.secondVisual; return 0; };
++        auto effectAlpha = [&]() -> float { for (const auto& e : g_ghostLib) if (e.id == 1) return e.alpha; return -1.0f; };
++        auto writeFx = [&](const char* text) { std::ofstream f("WXL/VisualEffectsExtra.csv", std::ios::binary | std::ios::trunc); f << text; };
++
++        WriteCsv("ID;SecondProjectile;ProjectileFlags\n5;200;1\n");
++        writeFx("ID;StateTransparency\n1;40\n");
++        Tick(1200);
++        Check(secondOf(5) == 200 && effectAlpha() > 0.399f && effectAlpha() < 0.401f, "both sidecars are loaded");
++
++        WriteCsv("ID;SecondProjectile;ProjectileFlags\n5;300;1\n");
++        writeFx("ID;StateTransparency\n1;50\n");
++        Tick(1200);
++        Check(secondOf(5) == 200 && effectAlpha() < 0.401f, "edited to the same size, nothing sees it: the old rows are still in use");
++
++        g_tick(nullptr, g_now, 1);          // the world is torn down: the loading screen begins
++        Tick(100);                          // the first frame after it
++        Check(secondOf(5) == 300, "after the loading screen SpellVisualExtra.csv is read again");
++        Check(effectAlpha() > 0.499f && effectAlpha() < 0.501f, "and so is VisualEffectsExtra.csv");
++        Check(LogHas("after a loading screen"), "and the log says so");
++
++        const int pushes = g_projPushes;
++        Tick(100); Tick(100);
++        Check(g_projPushes == pushes, "once: the ordinary frames after it do not read again");
++
++        // ReloadOnLoad=0 keeps the old behavior
++        g_ini["ReloadOnLoad"] = 0; ++g_iniStamp; Tick(1200);
++        WriteCsv("ID;SecondProjectile;ProjectileFlags\n5;400;1\n");
++        g_tick(nullptr, g_now, 1); Tick(100);
++        Check(secondOf(5) == 300, "ReloadOnLoad=0: the loading screen does not read it again");
++        g_ini.erase("ReloadOnLoad"); ++g_iniStamp; Tick(1200);
++        g_tick(nullptr, g_now, 1); Tick(100);
++        Check(secondOf(5) == 400, "ReloadOnLoad on again: the next loading screen does");
++
++        std::remove("WXL/VisualEffectsExtra.csv");
++        Tick(1200);
++    }
++
+     // 15. a missing sidecar
+     std::remove("WXL/SpellVisualExtra.csv");
+     g_log.clear();

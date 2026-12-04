@@ -278,7 +278,7 @@ ProjectedTextureBorder=1   ; 1 = outside its rectangle a projected texture is tr
 Kits on the targets while the caster precasts, when the spell goes off, while it channels, a ground kit during the precast and an
 optional second projectile (with its own impact, precast and cast kits), from `WXL\SpellVisualExtra.csv`. Keys `[SpellVisualExtra]`: `Enabled` (1), `File`, `Own`/`Others` (1/1),
 `Precast`/`Cast`/`Channel`/`Area` (1), `Projectiles` (1), `BirthAnimation` (1), `DecayOnClear` (1), `PollMs` (33), `MaxEffects`/`MaxTargets`
-(64/16), `Debug` (0), `Effects` (1) and `EffectsFile` for the ghost effects. See the section "Spell visual extras" below and `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`.
+(64/16), `Debug` (0), `Effects` (1) and `EffectsFile` for the ghost effects, `ReloadOnLoad` (1: both CSVs are read again after every loading screen). See the section "Spell visual extras" below and `Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md`.
 
 ### Ghost effects (`wxl_ghost`)
 
@@ -460,6 +460,13 @@ it ends exactly what it started. Precast: with the cast's targets, in `StartCast
 `ghostAuraHolders` (every aura of every visible unit, four times a second), looks each spell up like any other (`RowFor`) and keeps one entry per (unit, spell, caster or
 target) that it releases when the aura has not been seen for a poll.
 
+**Reload after a loading screen** (`SpellVisualExtra.cpp`, `OnTick`). `SpellVisualsClear` (the world being torn down, which a loading screen starts with) calls `spellvisualhost::Reset`,
+which calls the module's ticker with `reset = 1`; the module forgets what it was drawing (`ForgetAll`) and, with `[SpellVisualExtra] ReloadOnLoad=1` (the default), sets `g_reloadAfterLoad`. The ticker
+(`SpellVisualsTick`) is called every frame of a world, so the first ordinary tick after the reset is the first frame after the loading screen: there `ReloadSidecars` reads `SpellVisualExtra.csv` and
+`VisualEffectsExtra.csv` again (`LoadSidecar`, which also hands the second projectile table to the core, and `LoadEffects`, which hands over the effect library) whatever the files' time stamps say. The once-a-second
+stamp check is unchanged and still picks up a file saved while playing. Nothing is read before the first look at the files (`g_loaded`), so a reset during start-up does not read twice. `OnWorldEnter` is declared
+in `Event.h` but nothing in the client raises it yet, which is why the reset signal is used.
+
 **The state** (`Engine/Source/WXLApi/GhostTable.h`, `GhostHost.cpp`). `GhostTable` is engine-free (tested by `Tools/WxlModuleTest/run_ghost_tests.sh`): the library, and per
 unit a list of entries `{token, effect, start, end, released}`. `Resolve(now)` drops the finished ones (an entry is finished when its end or release is older than its
 effect's fade) and answers, per unit, the entry that started last with its fade (in over `fadeMs` from the start, out over `fadeMs` from the end or release), so the effect
@@ -467,6 +474,12 @@ before it comes back when it ends. `GhostHost.cpp` adds the engine: `States` tur
 through `CM2Model::m_attachParent`: a mounted unit's root is its mount, so mount, rider and gear share it) with the fade folded into the alpha, `AuraHolders` walks
 `ClntObjMgrEnumVisibleObjects`, `ModelBoundsZ` (`ModelAccess.cpp`) reads the model's bounding box with the same guards as the other model reads, and `Reset` (from
 `SpellVisualsReset`, with the spell visuals' own) ends everything when the world is left.
+
+**Shifting colors** (`GhostColor.h`, `GhostHost.cpp`). `ColorLevel` / `FresnelColorLevel` -1 in `VisualEffectsExtra.csv` makes the module send the core all three levels of the `ParticleColor.dbc`
+row (`WxlGhostEffect::colorCycleArgb[3]`, `fresnelColorCycleArgb[3]`, with `colorShiftMs` / `fresnelColorShiftMs` = the `ColorShiftTime` / `FresnelColorShiftTime`; a missing level takes the start
+color). `GhostTable::Resolve` now reports each layer's age (ms since its entry began), and `GhostHost.cpp`'s `States` works the current color out from it each frame with `ShiftedColor`:
+the position on the round is `age mod period` scaled to three legs, level `leg` to level `leg + 1` (the last back to 0), each channel (and the alpha) mixed linearly and rounded. The renderer is
+not told: it still gets one `colorArgb` and `fresnelColorArgb` in each `WxlGhostState`, which now change from frame to frame. The ParticleColor lookup happens once, when the library is handed over.
 
 **The draw** (`wxl_ghost`, `Engine/Source/WXLModules/Ghost/Ghost.cpp`). The device's indexed `Draw` (`CGxDeviceD3d`, `CGxDeviceD3d9Ex`) raises the new **`OnM2BatchDrawPre`**
 (`M2BatchDrawPreArgs {device, model, skip}`) just before its `DrawIndexedPrimitive`, for the batches the renderer names; a subscriber that sets `*skip` stops the native draw, and

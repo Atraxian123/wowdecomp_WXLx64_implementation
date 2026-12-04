@@ -7,7 +7,8 @@ its impact kit on the targets. This module adds kits on the **targets** at momen
 
 ## The sidecar: `SpellVisualExtra.csv`
 
-Put it in `<client folder>\WXL\` (or beside the client executable). It is read again whenever it is saved, no restart needed.
+Put it in `<client folder>\WXL\` (or beside the client executable). It is read again whenever it is saved, no restart needed, and **after every
+loading screen** (see `ReloadOnLoad` below).
 
 | Column | Kit drawn | When | Where |
 |---|---|---|---|
@@ -160,17 +161,26 @@ translucent, in one color, with an unlit sheen on its edges, fading toward the b
 | `StateTransparency` | The opacity of the model once ramped up, in percent (1 to 100). Empty or 0 = 100. |
 | `AlphaRampUp` | The percent of the model's height, from the bottom, over which the opacity rises from 0 to `StateTransparency`: the lower part of the model is the more transparent. Empty or 0 = no ramp, one opacity all over. |
 | `Color` | A `ParticleColor.dbc` id: the color the grayscale texture is tinted with, and the color of the sheen too, unless `FresnelColor` gives it its own. Empty or 0 = white (a plain grayscale). |
-| `ColorLevel` | Which color of the row: 0 start, 1 middle, 2 end. Empty = 0. |
+| `ColorLevel` | Which color of the row: 0 start, 1 middle, 2 end. Empty = 0. **`-1` makes the color shift:** it goes through the three levels over time, 0 -> 1 -> 2 -> back to 0, blending from each to the next, round and round (see `ColorShiftTime`). |
 | `ColorSlot` | Optional: which of the row's three color slots (0 to 2). Empty = 0. A `ParticleColor.dbc` row holds three slots, each with a start, middle and end color. |
+| `ColorShiftTime` | With `ColorLevel` -1: the time of a **whole round** 0 -> 1 -> 2 -> 0, in milliseconds; each of the three legs takes a third of it. Counted from when the effect begins on the unit (it starts on the start color). Needed for -1 (without it the level is read as 0); ignored for a fixed level. |
 | `EffectType` | `0` (or empty): the ghost, with no sheen. `1`: plus the Fresnel sheen, an unlit glow on the polygons that turn away from the camera, at the edges of the model. |
 | `FresnelColor` | A `ParticleColor.dbc` id: the color of the sheen, apart from `Color` (the tint of the model). Empty or 0 = the default sheen color, the tint half way to white (as before). |
-| `FresnelColorLevel` | Which color of the `FresnelColor` row: 0 start, 1 middle, 2 end. Empty = 0. |
+| `FresnelColorLevel` | Which color of the `FresnelColor` row: 0 start, 1 middle, 2 end. Empty = 0. `-1` makes the sheen's color shift through the three, as `ColorLevel` does (see `FresnelColorShiftTime`). |
 | `FresnelColorSlot` | Optional: which of the row's three color slots (0 to 2). Empty = 0. |
+| `FresnelColorShiftTime` | With `FresnelColorLevel` -1: the time of a whole round of the sheen's color, in milliseconds, counted from when the effect begins. Independent of `ColorShiftTime`. |
 | `FresnelPower` | How tight the sheen hugs the edges (higher = thinner). Empty = `[Ghost] FresnelPower` (3.0). |
 | `FresnelIntensity` | How bright the sheen is. Empty = `[Ghost] FresnelIntensity` (1.5). |
 | `FadeMs` | The effect fades in over this time when it starts and out when it ends. Empty = no fade. |
 | `DurationMs` | For a **cast** effect (which has no natural end): how long it lasts. Empty = 3000. The other moments last as long as the cast, channel or aura. |
 | `KeepModel` | `0`: the effect **replaces** the unit's model, so what is faded (the ramp from the bottom, the fade in and out) is see-through. `1`: the normal model **stays** and the effect is blended over it, so what is faded shows the normal look. Empty = `[Ghost] KeepModel` (1). `3`: as `1`, and the model underneath **follows the effect**: it takes the same `StateTransparency` and `AlphaRampUp`, applied gradually as the effect fades in (`FadeMs`) and returned gradually to its normal look as it fades out. While one effect hands over to another and the two disagree, the normal model is hidden for as long as one of them replaces it. `2` is not assigned. For `3` the module draws the model itself (the client's draw is stopped), with its texture only: the client's own lighting is not applied to it while the effect is on. |
+
+**Shifting colors.** With `ColorLevel` (or `FresnelColorLevel`) at -1 the effect's color is not one level of the `ParticleColor.dbc` row but all three, which the core
+blends between over time: level 0 to level 1 to level 2 and back to level 0, a whole round taking `ColorShiftTime` (`FresnelColorShiftTime`) milliseconds, each leg a
+third of it, the red, green and blue channels moving in a straight line from one color to the next. A round begins on level 0 when the effect begins on the unit
+(a second effect that takes over starts its own round), and the color is worked out again every frame. The tint and the sheen shift independently, each with its own time. A
+sheen with no `FresnelColor` follows the tint, shifting or not. A level the row does not have takes the start color. `-1` with no shift time, or with no `Color`
+(`FresnelColor`) to shift, is read as level 0 and said in `WXL.log`.
 
 The file reads like `SpellVisualExtra.csv`: a header in any order (or none, then the order above), `;` `,` or a tab, `#` and `//` comments, decimal
 or `0x` numbers; a bad cell is read as empty and named in `WXL.log`; `FresnelPower` and `FresnelIntensity` are plain decimal numbers (`1.5`). Values out
@@ -202,13 +212,18 @@ MaxEffects=64        ; looping kits drawn at the same time; more are skipped (lo
 MaxTargets=16        ; units one cast's cast kit is drawn on
 Effects=1             ; 0 = no visual effects (the eight ...Effect columns and VisualEffectsExtra.csv)
 EffectsFile=VisualEffectsExtra.csv
+ReloadOnLoad=1        ; 1 = both sidecars (SpellVisualExtra.csv and VisualEffectsExtra.csv) are read again on the first frame after every loading screen
 Projectiles=1         ; 0 = no second projectiles (the spells go off as the client always did)
 BirthAnimation=1     ; 1 = a looping kit's models play their birth animation, then hold or stand on a loop; 0 = they just stand
 DecayOnClear=1       ; 1 = a kit's model plays its decay animation when the kit is taken off; 0 = it vanishes at once
 Debug=0              ; 1 = log what is decided and what the client answered, and which projectile goes (see "When a kit does not show")
 ```
 
-Saved while the client runs, the ini is read again. With no sidecar, or an empty one, the module costs one comparison per frame.
+Saved while the client runs, the ini is read again. **After a loading screen** (a map change, a teleport, a login, the return from the character screen) the module
+also reads both sidecars again, whether or not their time stamps changed: the client clears its spell visuals as the world is torn down, and the first frame of the
+next world is the module's cue. Edit the CSVs while the loading screen is up, or in another window and walk through a portal, and the new rows are in the next
+world; nothing has to be saved "again" for it to count. The log says `after a loading screen: ... are read again`. `ReloadOnLoad=0` keeps the old behavior (only
+a changed file is read again, looked at once a second). The reload drops nothing that was running, because the world's effects are gone with the world. With no sidecar, or an empty one, the module costs one comparison per frame.
 Everything is logged under the category `SVX` (WXL.log is itself opt-in: `[Log] Enabled=1`).
 
 ## Things to know

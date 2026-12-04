@@ -1,5 +1,6 @@
 // Host test of the ghost effect table: the library, the sources of one unit, which one shows, fades. Engine-free.
 // Build and run: Tools/WxlModuleTest/run_ghost_tests.sh
+#include "Engine/Source/WXLApi/GhostColor.h"
 #include "Engine/Source/WXLApi/GhostTable.h"
 
 #include <cstdio>
@@ -107,6 +108,32 @@ int main()
         }
         Check(lowest > 0.999f, "an effect with no fade of its own is not cut before the next one is there");
         Check(t.Resolve(61600, shown, 8) == 1 && shown[0].fx->id == 2 && shown[0].fade == 1.0f, "and is gone afterwards");
+    }
+
+    std::printf("age of a layer\n");
+    t.Clear();
+    t.Apply(500, 1, 1, 0, 50000);
+    Check(t.Resolve(50000, shown, 8) == 1 && shown[0].ageMs == 0, "a layer that has just begun is 0 ms old");
+    Check(t.Resolve(52500, shown, 8) == 1 && shown[0].ageMs == 2500, "and 2500 ms old 2500 ms later (what a shifting color is measured from)");
+    t.Apply(500, 1, 1, 0, 53000);
+    Check(t.Resolve(53500, shown, 8) == 1 && shown[0].ageMs == 3500, "the same source applying the same effect again keeps when it began");
+
+    std::printf("shifting colors\n");
+    {
+        const uint32_t lv[3] = { 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u };       // blue, green, red
+        using wxl::api::ShiftedColor;
+        Check(ShiftedColor(lv, 3000, 0) == lv[0], "a round begins on level 0");
+        Check(ShiftedColor(lv, 3000, 1000) == lv[1], "a third of the way: level 1");
+        Check(ShiftedColor(lv, 3000, 2000) == lv[2], "two thirds: level 2");
+        Check(ShiftedColor(lv, 3000, 3000) == lv[0], "a whole round later: back on level 0");
+        Check(ShiftedColor(lv, 3000, 3000 * 7 + 1000) == lv[1], "and round and round");
+        Check(ShiftedColor(lv, 3000, 500) == 0xFF007F7Fu || ShiftedColor(lv, 3000, 500) == 0xFF008080u, "half way from level 0 to 1: the channels half way (blue 0xFF -> 0, green 0 -> 0xFF)");
+        const uint32_t half = ShiftedColor(lv, 3000, 2500);
+        Check(((half >> 16) & 0xFF) >= 0x7F && ((half >> 16) & 0xFF) <= 0x80 && (half & 0xFF) >= 0x7F && (half & 0xFF) <= 0x80 && ((half >> 8) & 0xFF) == 0, "level 2 (red) to level 0 (blue): red and blue at about half, no green");
+        Check(ShiftedColor(lv, 0, 12345) == lv[0], "no period: level 0");
+        const uint32_t alpha[3] = { 0x00112233u, 0xFF112233u, 0xFF112233u };
+        Check((ShiftedColor(alpha, 3000, 500) >> 24) >= 0x7F && (ShiftedColor(alpha, 3000, 500) >> 24) <= 0x80, "the alpha is blended like the rest");
+        Check(ShiftedColor(lv, 3000, 4000000000u) != 0u, "a very large age does not overflow");
     }
 
     std::printf("units and limits\n");

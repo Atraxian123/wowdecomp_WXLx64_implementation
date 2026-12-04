@@ -8,23 +8,34 @@
 # StateTransparency  opacity once ramped up, in percent (1..100); empty = 100
 # AlphaRampUp        percent of the model's height, from the bottom, over which the opacity rises from 0 to StateTransparency; empty or 0 = no ramp
 # Color              a ParticleColor.dbc id (the tint of the grayscale model and the color of the sheen); empty or 0 = white
-# ColorLevel         0 = the row's start color, 1 = middle, 2 = end
+# ColorLevel         0 = the row's start color, 1 = middle, 2 = end, -1 = the color SHIFTS: it goes through the three levels, 0 -> 1 -> 2 -> back to 0,
+#                    blending from one to the next, round and round (needs ColorShiftTime)
 # ColorSlot          optional: which of the row's three color slots (0..2); empty = 0
+# ColorShiftTime     with ColorLevel -1: how long a whole round 0 -> 1 -> 2 -> 0 takes, in milliseconds (each of the three legs a third of it), counted from
+#                    when the effect begins on the unit; ignored for a fixed level
 # EffectType         0 = the ghost only, 1 = plus the Fresnel sheen on the edges
 # FresnelPower       how tight the sheen hugs the edges (higher = thinner), e.g. 3; empty = [Ghost] FresnelPower
 # FresnelIntensity   how bright it is, e.g. 1.5; empty = [Ghost] FresnelIntensity
 # FadeMs             fade in when it starts and out when it ends, in ms; empty = none
 # DurationMs         for a Cast effect: how long it lasts; empty = 3000
 # FresnelColor       a ParticleColor.dbc id: the color of the sheen, apart from Color; empty or 0 = the tint half way to white (the default)
-# FresnelColorLevel  0 = the row's start color, 1 = middle, 2 = end
+# FresnelColorLevel  0 = the row's start color, 1 = middle, 2 = end, -1 = the sheen's color shifts through the three (needs FresnelColorShiftTime)
 # FresnelColorSlot   optional: which of the row's three color slots (0..2); empty = 0
+# FresnelColorShiftTime  with FresnelColorLevel -1: the time of a whole round of the sheen's color, in milliseconds
 # KeepModel          0 = the effect replaces the unit's model (what is faded is see-through), 1 = the normal model stays and the effect is blended
 #                    over it (what is faded shows the normal look), 3 = as 1, and the model underneath takes the same alpha and ramp, easing in when the
 #                    effect starts and back to normal when it ends (drawn by the module, unlit: the client's lighting is not applied to it);
 #                    empty = [Ghost] KeepModel (1)
 #
-# Examples (the color ids are placeholders, replace them):
-#   1;45;60;9001;1;1;3;1.5;400;     a spirit: 45% opaque above, fading out over the lower 60% of the model, the middle color of ParticleColor 9001, with the sheen
-#   2;30;0;9002;0;0;;;250;          a plain translucent tint, no ramp, no sheen
-#   3;60;80;9003;2;1;2;2;300;1500   a flash of 1.5 seconds (as a Cast effect)
-ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot
+# Examples (the color ids are placeholders, replace them), written out in full, one cell for every column below:
+#   1;45;60;9001;1;;;1;3;1.5;400;;;;;;
+#       a spirit: 45% opaque above, fading out over the lower 60% of the model, the middle color of ParticleColor 9001, with the sheen
+#   2;30;0;9002;0;;;0;;;250;;;;;;
+#       a plain translucent tint, no ramp, no sheen
+#   3;60;80;9003;2;;;1;2;2;300;1500;;;;;
+#       a flash of 1.5 seconds (as a Cast effect), the end color of ParticleColor 9003
+#   4;45;60;9004;-1;;6000;1;3;1.5;400;;;9005;-1;;3000
+#       a spirit whose tint shifts start -> middle -> end -> start of ParticleColor 9004 over 6 seconds, the sheen over 3 seconds through ParticleColor 9005
+#   5;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000
+#       only the sheen shifts: a steady tint with a sheen that goes round the three colors of ParticleColor 9006 every 2 seconds
+ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;ColorShiftTime;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot;FresnelColorShiftTime

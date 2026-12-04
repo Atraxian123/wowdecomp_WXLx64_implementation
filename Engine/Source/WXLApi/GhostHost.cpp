@@ -20,6 +20,7 @@ namespace wxl::api::ghosthost
 #include "Engine/Source/Os/TimeManager.h"
 #include "Engine/Source/ShaderEffect/ShaderEffect.h"
 #include "Engine/Source/WXL/DrawContext.h"
+#include "Engine/Source/WXLApi/GhostColor.h"
 #include "Engine/Source/WXLApi/GhostTable.h"
 #include "Engine/Source/WXLApi/ModelAccess.h"
 #include "WoW/Source/DB/DBClient/DBClient.h"
@@ -105,7 +106,10 @@ namespace wxl::api::ghosthost
             const void* root = RootModel(Unit(shown[i].unit));
             if (!root) continue;                                   // not visible (or no model yet): nothing to draw this frame
             const WxlGhostEffect& fx = *shown[i].fx;
-            out[count++] = { root, fx.alpha * shown[i].fade, fx.ramp, fx.colorArgb, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, fx.fresnelColorArgb };
+            // a color that shifts over time is worked out here, for this frame, from how long the effect has been on the unit
+            const uint32_t tint = fx.colorShiftMs ? ShiftedColor(fx.colorCycleArgb, fx.colorShiftMs, shown[i].ageMs) : fx.colorArgb;
+            const uint32_t sheen = fx.fresnelColorShiftMs ? ShiftedColor(fx.fresnelColorCycleArgb, fx.fresnelColorShiftMs, shown[i].ageMs) : fx.fresnelColorArgb;
+            out[count++] = { root, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen };
         }
         return count;
     }

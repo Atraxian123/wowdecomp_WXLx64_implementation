@@ -20,7 +20,7 @@ namespace wxl::api
         /// One layer of what shows on one unit at a moment: the effect and its weight (0..1), which is how far it has faded in or out, cut down to
         /// what the layers drawn after it leave. A unit's layers come oldest first and their weights add up to at most 1: the rest is the unit's
         /// own, normal look. While one effect hands over to another the two are both there, one growing as the other shrinks.
-        struct Shown { uint64_t unit; const WxlGhostEffect* fx; float fade; };
+        struct Shown { uint64_t unit; const WxlGhostEffect* fx; float fade; uint32_t ageMs; };     // ageMs: since the entry began on the unit (what a shifting color is measured from)
 
         void SetEffects(const WxlGhostEffect* effects, uint32_t count)
         {
@@ -109,7 +109,7 @@ namespace wxl::api
                     const float w = std::min(Fade(e, fx->second.fadeMs, nowMs), remaining);
                     if (w <= 0.0f) continue;
                     remaining -= w;
-                    out[n++] = { e.unit, &fx->second, w };
+                    out[n++] = { e.unit, &fx->second, w, nowMs - e.start };
                 }
                 std::reverse(out + first, out + n);
             }

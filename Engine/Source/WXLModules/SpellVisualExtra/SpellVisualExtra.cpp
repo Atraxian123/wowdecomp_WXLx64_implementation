@@ -69,6 +69,7 @@ namespace wxl::spellvisualextra
             std::string file       = "SpellVisualExtra.csv";
             bool        effects    = true;     // Effects: the visual effect columns
             std::string effectsFile = "VisualEffectsExtra.csv";
+            bool        reloadOnLoad = true;   // ReloadOnLoad: both sidecars are read again after every loading screen
         };
 
         // A kit the module has played and must take off again: it belongs to `host`'s object.
@@ -120,6 +121,7 @@ namespace wxl::spellvisualextra
         std::vector<StateFx> g_stateFx;
         bool        g_anyState = false;             // some row has a State effect: the auras are looked at
         uint32_t    g_stateId = 0, g_lastStatePoll = 0;
+        bool        g_reloadAfterLoad = false;      // the world was left (a loading screen is under way): the sidecars are read again on the first frame in the next one
         constexpr uint32_t kStatePollMs = 250;
         constexpr uint32_t kMaxAuraHolders = 1024;
         constexpr uint32_t kDefaultCastFxMs = 3000;  // a Cast effect with no DurationMs
@@ -197,6 +199,7 @@ namespace wxl::spellvisualextra
             c.effects = IniInt("Effects", 1) != 0;
             const std::string effectsFile = IniStr("EffectsFile");
             if (!effectsFile.empty()) c.effectsFile = effectsFile;
+            c.reloadOnLoad = IniInt("ReloadOnLoad", 1) != 0;
             const bool was = g_cfg.enabled;
             g_cfg = c;
             if (!g_loaded || was != c.enabled)
@@ -336,17 +339,41 @@ namespace wxl::spellvisualextra
                     e.id = kv.first;
                     e.alpha = static_cast<float>(r.transparency) / 100.0f;
                     e.ramp = static_cast<float>(r.rampUp) / 100.0f;
-                    uint32_t argb = r.color ? Api()->ghostParticleColor(r.color, r.colorSlot, r.colorLevel) : 0xFFFFFFFFu;
+                    // the tint: one level of the row, or (ColorLevel -1) all three, which the core shifts through over ColorShiftTime
+                    const bool shifts = r.color && r.colorLevel < 0;
+                    uint32_t argb = r.color ? Api()->ghostParticleColor(r.color, r.colorSlot, shifts ? 0u : static_cast<uint32_t>(r.colorLevel)) : 0xFFFFFFFFu;
                     if (r.color && !argb)
                     {
                         wxl::LogCat(kLog, "%s: effect %u: color %u is not in ParticleColor.dbc: grayscale", g_cfg.effectsFile.c_str(), kv.first, r.color);
                         argb = 0xFFFFFFFFu;
                     }
                     e.colorArgb = argb | 0xFF000000u;
+                    if (shifts && argb != 0xFFFFFFFFu)
+                    {
+                        e.colorShiftMs = r.colorShiftMs;
+                        for (uint32_t level = 0; level < 3; ++level)
+                        {
+                            const uint32_t c = Api()->ghostParticleColor(r.color, r.colorSlot, level);
+                            e.colorCycleArgb[level] = (c ? c : argb) | 0xFF000000u;       // a level the row does not have takes the start color
+                        }
+                    }
                     if (r.fresnelColor)
                     {
-                        const uint32_t f = Api()->ghostParticleColor(r.fresnelColor, r.fresnelColorSlot, r.fresnelColorLevel);
-                        if (f) e.fresnelColorArgb = f | 0xFF000000u;
+                        const bool sheenShifts = r.fresnelColorLevel < 0;
+                        const uint32_t f = Api()->ghostParticleColor(r.fresnelColor, r.fresnelColorSlot, sheenShifts ? 0u : static_cast<uint32_t>(r.fresnelColorLevel));
+                        if (f)
+                        {
+                            e.fresnelColorArgb = f | 0xFF000000u;
+                            if (sheenShifts)
+                            {
+                                e.fresnelColorShiftMs = r.fresnelColorShiftMs;
+                                for (uint32_t level = 0; level < 3; ++level)
+                                {
+                                    const uint32_t c = Api()->ghostParticleColor(r.fresnelColor, r.fresnelColorSlot, level);
+                                    e.fresnelColorCycleArgb[level] = (c ? c : f) | 0xFF000000u;
+                                }
+                            }
+                        }
                         else wxl::LogCat(kLog, "%s: effect %u: sheen color %u is not in ParticleColor.dbc: the default sheen color", g_cfg.effectsFile.c_str(), kv.first, r.fresnelColor);
                     }
                     e.type = r.type ? WXL_GHOST_TYPE_FRESNEL : WXL_GHOST_TYPE_PLAIN;
@@ -769,9 +796,25 @@ namespace wxl::spellvisualextra
             if (reload || FileStamp(fxPath) != g_fxStamp) LoadEffects();       // the ini (Effects, the Fresnel defaults) and the library file
         }
 
+        // Reads both sidecars again whatever their time stamps say (a file replaced by one of the same age, a copy that kept its date, an edit a network
+        // drive showed late): what the player changed while the loading screen was up is in the next world.
+        void ReloadSidecars()
+        {
+            wxl::LogCat(kLog, "after a loading screen: %s and %s are read again", g_cfg.file.c_str(), g_cfg.effectsFile.c_str());
+            LoadSidecar();
+            LoadEffects();
+        }
+
         void OnTick(void*, uint32_t nowMs, uint32_t reset)
         {
-            if (reset) { ForgetAll(); return; }
+            // The client clears its spell visuals when the world is torn down, which is what a loading screen starts with, and ticks again only
+            // once there is a world: the first ordinary tick after the reset is the first frame after the loading screen.
+            if (reset) { ForgetAll(); g_reloadAfterLoad = g_cfg.reloadOnLoad; return; }
+            if (g_reloadAfterLoad)
+            {
+                g_reloadAfterLoad = false;
+                if (g_loaded) ReloadSidecars();      // before the first look at the files there is nothing to read again
+            }
 
             if (!g_loaded || nowMs - g_lastCheck >= 1000u) { g_lastCheck = nowMs; CheckFiles(); g_loaded = true; }
 
