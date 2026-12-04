@@ -60,6 +60,16 @@ int main()
     n = ParseEffects("Name;StateTransparency\n1;30\n", t, prob);
     Check(n == 0 && prob.find("no ID column") != std::string::npos, "a header with no ID column ignores the file");
 
+    std::printf("MountOnly\n");
+    n = ParseEffects("ID;StateTransparency;MountOnly\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n", t, prob);
+    Check(n == 5 && t[1].mountOnly == 1 && t[2].mountOnly == 0 && t[3].mountOnly == 0, "MountOnly 1 is mount-only, 0 and empty are the whole unit");
+    Check(t[4].mountOnly == 0 && prob.find("MountOnly 2 is not 0 or 1") != std::string::npos, "2 is not a flag: read as empty, and said");
+    Check(t[5].mountOnly == 0 && prob.find("MountOnly 'x'") != std::string::npos, "text is read as empty, and named");
+    n = ParseEffects("ID;StateTransparency\n1;50\n", t, prob);
+    Check(n == 1 && t[1].mountOnly == 0, "a file with no MountOnly column: the whole unit");
+    n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1\n", t, prob);
+    Check(n == 1 && t[1].mountOnly == 1 && t[1].fresnelColorShiftMs == 2500, "no header: MountOnly comes right after FresnelColorShiftTime, as the last column");
+
     std::printf("SpellVisualExtra.csv effect columns\n");
     RowTable r;
     n = ParseSidecar("ID;TargetPrecastKit;ProjectileFlags;CasterPrecastEffect;CasterCastEffect;CasterChannelEffect;CasterStateEffect;TargetPrecastEffect;TargetCastEffect;TargetChannelEffect;TargetStateEffect\n"

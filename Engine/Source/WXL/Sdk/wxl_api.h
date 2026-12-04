@@ -486,6 +486,10 @@ typedef struct WxlSpellVisualPlay
 #define WXL_GHOST_KEEP_REPLACE  0u    /* the effect replaces the model */
 #define WXL_GHOST_KEEP_OVERLAY  1u    /* the model stays, the effect is blended over it */
 #define WXL_GHOST_KEEP_FADE     3u    /* overlay, and the model underneath follows the effect's alpha and ramp, as far as the effect has faded in (2 is not assigned) */
+/* Which batches of a unit's model tree a WxlGhostState layer is for. A unit that is not mounted, or has no mount-only effect, only has WXL_GHOST_SCOPE_ALL layers. */
+#define WXL_GHOST_SCOPE_ALL     0u    /* every batch of the tree (mount, rider, gear) */
+#define WXL_GHOST_SCOPE_MOUNT   1u    /* only the batches of the root model: the mount (a mounted unit with a mount-only effect) */
+#define WXL_GHOST_SCOPE_RIDER   2u    /* every batch of the tree but the root model: the rider and the gear (the same unit, the layers its mount-only effects leave alone) */
 typedef struct WxlGhostEffect
 {
     uint32_t id;                /* the effect's id (VisualEffectsExtra.csv) */
@@ -505,6 +509,9 @@ typedef struct WxlGhostEffect
     uint32_t colorCycleArgb[3]; /* the three colors of that round, 0xAARRGGBB */
     uint32_t fresnelColorShiftMs;       /* the same for the sheen (only when fresnelColorArgb is set; else the sheen follows the shifting tint) */
     uint32_t fresnelColorCycleArgb[3];
+    /* Appended: 0 = the effect is on the whole unit (mount, rider and gear); 1 = only on the unit's mount, where it takes priority over the other effects of the unit
+       (it never touches the rider or the gear, and does nothing while the unit is not mounted). A core without this field treats the effect as 0. */
+    uint32_t mountOnly;
 } WxlGhostEffect;
 /* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
  * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model
@@ -522,6 +529,7 @@ typedef struct WxlGhostState
     float       fade;           /* the layer's weight on the unit, 0..1 (how far it has faded in or out, and its share while one effect hands over to another): alpha is the
                                    effect's own alpha times this. Appended: read it only from a core that has it (it is in every core that has WXL_GHOST_KEEP_FADE) */
     uint32_t    fresnelColorArgb;   /* the effect's fresnelColorArgb: 0 = the default, the tint half way to white */
+    uint32_t    scope;              /* WXL_GHOST_SCOPE_*: which batches of the unit the layer is for. Appended: read it only from a core that has it */
 } WxlGhostState;
 /* A visible unit that carries an aura of one of the asked spells. */
 typedef struct WxlGhostAuraHolder

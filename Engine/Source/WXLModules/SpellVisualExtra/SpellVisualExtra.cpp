@@ -382,6 +382,7 @@ namespace wxl::spellvisualextra
                     e.fadeMs = r.fadeMs;
                     e.durationMs = r.durationMs;
                     e.keepModel = r.keepModel < 0 ? defKeep : static_cast<uint32_t>(r.keepModel);
+                    e.mountOnly = r.mountOnly ? 1u : 0u;
                     out.push_back(e);
                 }
             Api()->ghostSetEffects(out.empty() ? nullptr : out.data(), static_cast<uint32_t>(out.size()));

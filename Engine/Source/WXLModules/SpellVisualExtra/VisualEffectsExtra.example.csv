@@ -26,16 +26,21 @@
 #                    over it (what is faded shows the normal look), 3 = as 1, and the model underneath takes the same alpha and ramp, easing in when the
 #                    effect starts and back to normal when it ends (drawn by the module, unlit: the client's lighting is not applied to it);
 #                    empty = [Ghost] KeepModel (1)
+# MountOnly          0 or empty = the effect is on the whole unit (mount, rider and gear); 1 = only on the unit's MOUNT: the rider and the gear are not touched
+#                    (their own effects stay), and on the mount it comes ahead of the unit's other effects (it takes its share first, they get what is left, so it fades
+#                    in over them and gives the mount back when it ends). Does nothing while the unit is not mounted. Always the last column.
 #
 # Examples (the color ids are placeholders, replace them), written out in full, one cell for every column below:
-#   1;45;60;9001;1;;;1;3;1.5;400;;;;;;
+#   1;45;60;9001;1;;;1;3;1.5;400;;;;;;;
 #       a spirit: 45% opaque above, fading out over the lower 60% of the model, the middle color of ParticleColor 9001, with the sheen
-#   2;30;0;9002;0;;;0;;;250;;;;;;
+#   2;30;0;9002;0;;;0;;;250;;;;;;;
 #       a plain translucent tint, no ramp, no sheen
-#   3;60;80;9003;2;;;1;2;2;300;1500;;;;;
+#   3;60;80;9003;2;;;1;2;2;300;1500;;;;;;
 #       a flash of 1.5 seconds (as a Cast effect), the end color of ParticleColor 9003
-#   4;45;60;9004;-1;;6000;1;3;1.5;400;;;9005;-1;;3000
+#   4;45;60;9004;-1;;6000;1;3;1.5;400;;;9005;-1;;3000;
 #       a spirit whose tint shifts start -> middle -> end -> start of ParticleColor 9004 over 6 seconds, the sheen over 3 seconds through ParticleColor 9005
-#   5;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000
+#   5;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;
 #       only the sheen shifts: a steady tint with a sheen that goes round the three colors of ParticleColor 9006 every 2 seconds
-ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;ColorShiftTime;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot;FresnelColorShiftTime
+#   6;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;1
+#       the same look, but only on the mount: a mounted unit's mount gets it (ahead of its other effects), the rider and the gear keep theirs
+ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;ColorShiftTime;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot;FresnelColorShiftTime;MountOnly

@@ -362,15 +362,49 @@ namespace wxl::ghost
             return cur;
         }
 
-        // The layers (indices into states_, oldest first) of the unit a model belongs to: empty when it has no effect.
+        // True when `model`, followed through its parents, reaches `ancestor`.
+        bool HangsOn(void* model, const void* ancestor)
+        {
+            const WxlApi* api = wxl::module::Api();
+            void* cur = model;
+            for (int hop = 0; hop < 8 && cur; ++hop)
+            {
+                WxlModelInfo mi = {};
+                mi.structSize = sizeof(mi);
+                if (api->modelInfo(cur, &mi) != 0 || !mi.parent) return false;
+                if (mi.parent == ancestor) return true;
+                cur = mi.parent;
+            }
+            return false;
+        }
+
+        // The layers (indices into states_, oldest first) of the unit a model belongs to: empty when it has no effect. A layer with a scope is for the root
+        // model of the unit (the mount) or for the rest of its tree (the rider, the gear) only: a mount-only effect leaves the rider alone.
         const std::vector<int>& FindStates(void* model)
         {
             auto it = match_.find(model);
             if (it != match_.end()) return it->second;
             std::vector<int> found;
-            const void* root = RootOf(model);
+            const void* root = nullptr;
             for (uint32_t i = 0; i < count_; ++i)
-                if (states_[i].model == root) found.push_back(static_cast<int>(i));
+            {
+                const uint32_t scope = states_[i].scope;
+                if (scope == WXL_GHOST_SCOPE_MOUNT)
+                {
+                    // `model` of such a layer is the mount itself: only its own batches
+                    if (states_[i].model == model) found.push_back(static_cast<int>(i));
+                }
+                else if (scope == WXL_GHOST_SCOPE_RIDER)
+                {
+                    // `model` of such a layer is the mount: every model that hangs on it (the rider, then its gear), but not the mount
+                    if (states_[i].model != model && HangsOn(model, states_[i].model)) found.push_back(static_cast<int>(i));
+                }
+                else
+                {
+                    if (!root) root = RootOf(model);
+                    if (states_[i].model == root) found.push_back(static_cast<int>(i));
+                }
+            }
             return match_.emplace(model, std::move(found)).first->second;
         }
 
@@ -675,7 +709,7 @@ namespace wxl::ghost
             // `saved` puts the whole device state back as this scope ends
         }
 
-        static constexpr uint32_t kMaxStates = 64;
+        static constexpr uint32_t kMaxStates = 128;      // a mounted unit with a mount-only effect has two sets of layers
         WxlGhostState states_[kMaxStates] = {};
         uint32_t count_ = 0;
         bool     active_ = false;

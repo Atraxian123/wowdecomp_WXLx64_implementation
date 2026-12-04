@@ -10,10 +10,10 @@ using wxl::api::GhostTable;
 static int g_fail = 0;
 static void Check(bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++g_fail; }
 
-static WxlGhostEffect Fx(uint32_t id, float alpha, uint32_t fade, uint32_t type = 0)
+static WxlGhostEffect Fx(uint32_t id, float alpha, uint32_t fade, uint32_t type = 0, uint32_t mountOnly = 0)
 {
     WxlGhostEffect e = {};
-    e.id = id; e.alpha = alpha; e.fadeMs = fade; e.type = type; e.colorArgb = 0xFF336699u;
+    e.id = id; e.alpha = alpha; e.fadeMs = fade; e.type = type; e.colorArgb = 0xFF336699u; e.mountOnly = mountOnly;
     return e;
 }
 
@@ -135,6 +135,94 @@ int main()
         Check((ShiftedColor(alpha, 3000, 500) >> 24) >= 0x7F && (ShiftedColor(alpha, 3000, 500) >> 24) <= 0x80, "the alpha is blended like the rest");
         Check(ShiftedColor(lv, 3000, 4000000000u) != 0u, "a very large age does not overflow");
     }
+
+    std::printf("mount-only effects\n");
+    {
+        // 1: ordinary, no fade   2: ordinary, no fade   7: mount-only, fades in over 1000 ms   8: mount-only, no fade
+        WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.6f, 0), Fx(7, 0.9f, 1000, 0, 1), Fx(8, 0.8f, 0, 0, 1) };
+        t.Clear();
+        t.SetEffects(fx, 4);
+        auto count = [&](uint32_t n, uint32_t scope) { uint32_t c = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == scope) ++c; return c; };
+        auto sum = [&](uint32_t n, uint32_t scope) { float s = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == scope) s += shown[i].fade; return s; };
+
+        t.Apply(900, 1, 1, 0, 70000);
+        uint32_t n = t.Resolve(70000, shown, 8);
+        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL && shown[0].fx->id == 1, "no mount-only effect: one layer, for the whole unit");
+
+        t.Apply(900, 2, 7, 0, 71000);             // a mount-only effect begins, fading in; the ordinary one began earlier
+        n = t.Resolve(71000, shown, 8);
+        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL, "at its very first moment it has nothing showing yet: the unit is still whole");
+        n = t.Resolve(71500, shown, 8);
+        Check(count(n, WXL_GHOST_SCOPE_RIDER) == 1 && count(n, WXL_GHOST_SCOPE_MOUNT) == 2, "fading in: the rider set has the ordinary effect, the mount set has both");
+        Check(sum(n, WXL_GHOST_SCOPE_RIDER) > 0.999f && sum(n, WXL_GHOST_SCOPE_RIDER) < 1.001f, "the rider and the gear keep their whole effect");
+        {
+            float mo = 0, ord = 0;
+            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) (shown[i].fx->mountOnly ? mo : ord) += shown[i].fade;
+            Check(mo > 0.49f && mo < 0.51f && ord > 0.49f && ord < 0.51f, "on the mount the mount-only effect takes its half, the ordinary one has what is left");
+        }
+        {
+            // the mount's layers are drawn oldest first, the mount-only one last (on top)
+            uint32_t last = 0; bool found = false;
+            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) { last = i; found = true; }
+            Check(found && shown[last].fx->mountOnly == 1, "and it is drawn last on the mount");
+        }
+        n = t.Resolve(72000, shown, 8);
+        Check(count(n, WXL_GHOST_SCOPE_MOUNT) == 1 && shown[count(n, WXL_GHOST_SCOPE_RIDER)].fx->mountOnly == 1 && sum(n, WXL_GHOST_SCOPE_MOUNT) > 0.999f, "faded in: the mount has the mount-only effect alone");
+        Check(count(n, WXL_GHOST_SCOPE_RIDER) == 1 && sum(n, WXL_GHOST_SCOPE_RIDER) > 0.999f, "and the rider still has the ordinary effect");
+
+        // priority is not about which started last: an ordinary effect that starts later does not take the mount
+        t.Apply(900, 3, 2, 0, 73000);
+        n = t.Resolve(73500, shown, 8);
+        bool mountIsMo = false, riderIsNew = false;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) mountIsMo = shown[i].fx->mountOnly == 1 && shown[i].fade > 0.999f;
+            if (shown[i].scope == WXL_GHOST_SCOPE_RIDER) riderIsNew = shown[i].fx->id == 2 && shown[i].fade > 0.999f;
+        }
+        Check(mountIsMo && riderIsNew, "an ordinary effect that starts later takes the rider, but the mount stays with the mount-only one");
+
+        // among mount-only effects the newest wins, like ordinary ones
+        t.Apply(900, 4, 8, 0, 74000);
+        n = t.Resolve(74100, shown, 8);
+        bool mountNewest = false;
+        for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT && shown[i].fx->mountOnly) mountNewest = shown[i].fx->id == 8 && shown[i].fade > 0.999f;
+        Check(mountNewest && count(n, WXL_GHOST_SCOPE_MOUNT) == 1, "among mount-only effects the one that started last takes the mount");
+
+        // ending: the mount gets the ordinary effect back, the rider never noticed
+        t.Release(900, 4, 75000);
+        t.Release(900, 2, 75000);
+        n = t.Resolve(75500, shown, 8);          // effect 8 has no fade and is gone; effect 7 fades out over 1000 ms, half of it left
+        {
+            float mo = 0, ord = 0;
+            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) (shown[i].fx->mountOnly ? mo : ord) += shown[i].fade;
+            Check(mo > 0.49f && mo < 0.51f && ord > 0.49f && ord < 0.51f, "fading out: the mount is handed back to the ordinary effect as the mount-only one goes");
+        }
+        n = t.Resolve(76000, shown, 8);
+        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL && shown[0].fx->id == 2 && shown[0].fade > 0.999f, "faded out: the unit is whole again, with its newest ordinary effect");
+        t.Release(900, 3, 76100); t.Release(900, 1, 76100);
+        Check(t.Resolve(76200, shown, 8) == 0, "and it ends with the rest");
+    }
+    {
+        // a unit with only a mount-only effect: the mount set only, nothing for the rider
+        t.Clear();
+        t.Apply(901, 1, 8, 0, 80000);
+        const uint32_t n = t.Resolve(80000, shown, 8);
+        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_MOUNT, "a unit with only a mount-only effect has a mount layer and nothing for the rider");
+    }
+    {
+        // the two kinds do not hold each other: an ordinary effect that ends is not kept waiting for a mount-only one that is fading in
+        WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(7, 0.9f, 1000, 0, 1) };
+        t.Clear(); t.SetEffects(fx, 2);
+        t.Apply(902, 1, 1, 0, 90000);
+        t.Apply(902, 2, 7, 0, 90000);             // fades in over 1000 ms
+        t.Release(902, 1, 90100);                 // the ordinary one ends: it has no fade of its own
+        const uint32_t n = t.Resolve(90200, shown, 8);
+        bool ordinaryGone = true;
+        for (uint32_t i = 0; i < n; ++i) if (!shown[i].fx->mountOnly) ordinaryGone = false;
+        Check(ordinaryGone, "an ordinary effect that ends is gone at once, not held by a mount-only one fading in");
+    }
+    t.Clear();
+    { WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.8f, 1000, WXL_GHOST_TYPE_FRESNEL) }; t.SetEffects(fx, 2); }
 
     std::printf("units and limits\n");
     t.Clear();

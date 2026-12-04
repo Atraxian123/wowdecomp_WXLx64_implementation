@@ -174,6 +174,7 @@ translucent, in one color, with an unlit sheen on its edges, fading toward the b
 | `FadeMs` | The effect fades in over this time when it starts and out when it ends. Empty = no fade. |
 | `DurationMs` | For a **cast** effect (which has no natural end): how long it lasts. Empty = 3000. The other moments last as long as the cast, channel or aura. |
 | `KeepModel` | `0`: the effect **replaces** the unit's model, so what is faded (the ramp from the bottom, the fade in and out) is see-through. `1`: the normal model **stays** and the effect is blended over it, so what is faded shows the normal look. Empty = `[Ghost] KeepModel` (1). `3`: as `1`, and the model underneath **follows the effect**: it takes the same `StateTransparency` and `AlphaRampUp`, applied gradually as the effect fades in (`FadeMs`) and returned gradually to its normal look as it fades out. While one effect hands over to another and the two disagree, the normal model is hidden for as long as one of them replaces it. `2` is not assigned. For `3` the module draws the model itself (the client's draw is stopped), with its texture only: the client's own lighting is not applied to it while the effect is on. |
+| `MountOnly` | The last column. `0` or empty: the effect is on the **whole unit** (mount, rider and gear). `1`: the effect is on the unit's **mount only**: the rider and the gear are not touched (they keep their own effects), and on the mount it **has priority** over the unit's other effects: it takes its share first (as it fades in, `FadeMs`) and the other effects get what is left, whenever they started, and the mount goes back to them as it fades out. Other effects on the **rider** are not affected by it, and neither are mounts of other units. Does nothing while the unit is not mounted (it waits, and shows when the unit mounts). Only a mount-only effect takes priority over a mount-only one, the newest first, as ordinary effects do among themselves. |
 
 **Shifting colors.** With `ColorLevel` (or `FresnelColorLevel`) at -1 the effect's color is not one level of the `ParticleColor.dbc` row but all three, which the core
 blends between over time: level 0 to level 1 to level 2 and back to level 0, a whole round taking `ColorShiftTime` (`FresnelColorShiftTime`) milliseconds, each leg a
@@ -187,11 +188,13 @@ or `0x` numbers; a bad cell is read as empty and named in `WXL.log`; `FresnelPow
 of range are brought back (and said). A row of `SpellVisualExtra.csv` is kept when any of its kit, projectile **or effect** cells is filled in.
 
 **Who gets it.** `Caster...` is the casting unit; `Target...` is the unit the same-named kit goes on (the cast's target, every unit hit, the channel's
-target). The effect applies to the **whole unit**, its model tree: a mounted player's mount, rider and gear all become the ghost. The two `State` columns
+target). The effect applies to the **whole unit**, its model tree: a mounted player's mount, rider and gear all become the ghost (an effect with `MountOnly` 1 is on the mount only). The two `State` columns
 follow **auras**: every visible unit with an aura of the spell gets `TargetStateEffect`, and whoever cast that aura gets `CasterStateEffect` for as
 long as some visible unit still has it (looked at four times a second; the auras of units that are not visible are not known to the client).
 **Several effects on one unit:** the one that started last shows, and the one before it comes back when that ends; effects do not blend. A unit
-has one ghost state at a time. `Own`, `Others`, `Enabled` and `MaxTargets` apply as for the kits (`Own` and `Others` not to the `State` columns).
+has one ghost state at a time. **Mount-only effects** (`MountOnly` 1) are a second kind on the same unit: the **mount** shows the newest mount-only effect, ahead of
+the ordinary ones (which come back on it when it ends), and the **rider and the gear** show the newest ordinary effect, as if there were no mount-only effect at all. An
+effect that ends is not kept waiting for one of the other kind to fade in. `Own`, `Others`, `Enabled` and `MaxTargets` apply as for the kits (`Own` and `Others` not to the `State` columns).
 
 An unknown effect id (not in `VisualEffectsExtra.csv`) draws nothing and is logged. `[SpellVisualExtra] Effects=0` turns all the effects off.
 

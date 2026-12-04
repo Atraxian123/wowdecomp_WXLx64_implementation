@@ -20,6 +20,7 @@ namespace wxl::api::ghosthost
 #include "Engine/Source/Os/TimeManager.h"
 #include "Engine/Source/ShaderEffect/ShaderEffect.h"
 #include "Engine/Source/WXL/DrawContext.h"
+#include "Engine/Source/WXL/Log.h"
 #include "Engine/Source/WXLApi/GhostColor.h"
 #include "Engine/Source/WXLApi/GhostTable.h"
 #include "Engine/Source/WXLApi/ModelAccess.h"
@@ -50,6 +51,15 @@ namespace wxl::api::ghosthost
             CM2Model* model = unit ? unit->GetObjectModel() : nullptr;
             for (int hop = 0; model && model->m_attachParent && hop < 8; ++hop) model = model->m_attachParent;
             return model;
+        }
+
+        // The unit's mount, or null when it is not mounted: the model its own (the rider's, m_worldModel) is attached to. The rider hangs on the mount at the
+        // mount's seat attachment, so the model at the other end of that attachment is the mount. (GetObjectModel() cannot be asked: while mounted it IS the
+        // mount, which has no parent of its own.)
+        CM2Model* MountOf(CGUnit_C* unit)
+        {
+            CM2Model* rider = unit ? unit->m_worldModel : nullptr;
+            return rider ? rider->m_attachParent : nullptr;
         }
 
         struct AuraScan
@@ -103,13 +113,32 @@ namespace wxl::api::ghosthost
         uint32_t count = 0;
         for (uint32_t i = 0; i < n; ++i)
         {
-            const void* root = RootModel(Unit(shown[i].unit));
+            CGUnit_C* unit = Unit(shown[i].unit);
+            const void* root = RootModel(unit);
             if (!root) continue;                                   // not visible (or no model yet): nothing to draw this frame
+            // a unit with a mount-only effect has two sets of layers (see GhostTable::Shown): for the mount and for the rider and gear while it is mounted; with no
+            // mount there is nothing for a mount-only effect to be on, and the unit shows what its ordinary effects give it
+            // For the split sets the layer names the MOUNT itself as its model (not the root of the tree): the module then picks the mount's batches by that
+            // exact model, and the rider's and the gear's as the models that hang on it.
+            uint32_t scope = shown[i].scope;
+            const void* model = root;
+            if (scope != WXL_GHOST_SCOPE_ALL)
+            {
+                const CM2Model* mount = MountOf(unit);
+                if (wxl::LogThrottle("ghost.mountscope", 6, 3000))
+                    wxl::LogCat("GHOST", "mount-only: unit %llx effect %u scope %u mount %p root %p", static_cast<unsigned long long>(shown[i].unit), shown[i].fx->id, scope, static_cast<const void*>(mount), root);
+                if (!mount)
+                {
+                    if (scope == WXL_GHOST_SCOPE_MOUNT) continue;
+                    scope = WXL_GHOST_SCOPE_ALL;
+                }
+                else model = mount;
+            }
             const WxlGhostEffect& fx = *shown[i].fx;
             // a color that shifts over time is worked out here, for this frame, from how long the effect has been on the unit
             const uint32_t tint = fx.colorShiftMs ? ShiftedColor(fx.colorCycleArgb, fx.colorShiftMs, shown[i].ageMs) : fx.colorArgb;
             const uint32_t sheen = fx.fresnelColorShiftMs ? ShiftedColor(fx.fresnelColorCycleArgb, fx.fresnelColorShiftMs, shown[i].ageMs) : fx.fresnelColorArgb;
-            out[count++] = { root, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen };
+            out[count++] = { model, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen, scope };
         }
         return count;
     }

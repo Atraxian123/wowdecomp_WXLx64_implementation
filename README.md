@@ -295,6 +295,7 @@ whether it **replaces** the unit's model or is blended **over** it, and the colo
 | `EffectType`, `FresnelPower`, `FresnelIntensity` | 1 adds the sheen; how tight it hugs the edges; how bright it is |
 | `FadeMs`, `DurationMs` | fade in and out; how long a cast effect lasts |
 | `KeepModel` | `0` the effect replaces the model (what is faded is see-through); `1` the model stays and the effect is blended over it; `3` as 1, and the model underneath takes the same alpha and ramp, eased in as the effect starts and back to normal as it ends (the module draws that model itself, unlit). Empty = `[Ghost] KeepModel` |
+| `MountOnly` | the last column: `0`/empty the effect is on the whole unit; `1` only on its mount, ahead of the unit's other effects there (the rider and the gear keep theirs; nothing while the unit is not mounted) |
 
 Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `BlendModes` (1: a batch the client blends additively or by alpha is drawn blended the same way, so an additive mesh stays see-through where it is black; 0 = every batch as alpha-blended), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
 out on surfaces that curve less than this, 1 / yards, such as flags; 0 = off), `FlatDebug` (0: paints the fade, green = sheen, red = flat, to tune `FlatCurvature`), `FresnelPower` (3.0) and
@@ -510,6 +511,12 @@ classifies it: destination `ONE` is additive (`Blend::Additive`, with whether th
 modes) is left to the client. The layers are then drawn with `SRCALPHA` / `ONE` for an additive batch (so a black texel adds nothing: the pixel shader takes the brightest channel as the grayscale, with no 0.3 floor, and
 multiplies the sheen by it) or `SRCALPHA` / `INVSRCALPHA` otherwise; the texture's alpha multiplies the opacity for an alpha batch and for an additive one that uses the source alpha (`c15` of the pixel shader, `c17` of the
 KeepModel 3 one); the alpha reference is 0 for a blended batch and it writes no depth in the depth-only pass.
+
+**Mount-only effects** (`MountOnly` column of `VisualEffectsExtra.csv`, `WxlGhostEffect::mountOnly`): `GhostTable::Resolve` keeps them apart from the ordinary effects of the unit. While one
+shows, the unit has two sets of layers (`WxlGhostState::scope`): `MOUNT`, where the mount-only effects take their share first and the ordinary effects get what is left, and `RIDER`, the ordinary
+effects alone. `ghosthost::States` knows whether the unit is mounted (its model hangs on another one): then `MOUNT` is for the mount and `RIDER` for the rider and the gear; if not, `MOUNT` is dropped and
+`RIDER` becomes the whole unit (`ALL`). The renderer's `FindStates` takes the layers of a batch by its scope: a `MOUNT` layer for the root model of the tree only, a `RIDER` one for the rest of it.
+Every other batch rule (blend modes, `KeepModel`) is per layer and unchanged. The models attached to the mount itself (not the rider) count as the rest of the tree.
 
 **The API's shape.** `WxlGhostEffect` (the library) and `WxlGhostState` (what `ghostStates` answers) grow by fields at the end (`keepModel`, `fresnelColorArgb`, and in the state
 `fade`), so the core and the modules that use them are built together.

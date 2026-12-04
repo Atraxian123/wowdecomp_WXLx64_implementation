@@ -31,6 +31,7 @@ namespace wxl::spellvisualextra
         int32_t  fresnelColorLevel = 0;  // FresnelColorLevel: 0 start, 1 middle, 2 end color of the row; -1 = shifts through the three
         uint32_t fresnelColorSlot  = 0;  // FresnelColorSlot: 0..2, which of the row's three color slots
         uint32_t fresnelColorShiftMs = 0;    // FresnelColorShiftTime: with FresnelColorLevel -1, the time of a whole round, in ms
+        uint32_t mountOnly    = 0;       // MountOnly: 0 = the effect is on the whole unit; 1 = only on its mount, ahead of the unit's other effects there (the rider and the gear are not touched)
     };
 
     using EffectTable = std::unordered_map<uint32_t, EffectRow>;
@@ -71,10 +72,10 @@ namespace wxl::spellvisualextra
 
         // the cells in the order of a file with no header; the two ...ShiftTime columns come right after the ...ColorSlot ones
         enum Cell { kId, kTransparency, kRampUp, kColor, kColorLevel, kColorSlot, kColorShift, kType, kFresnelPower, kFresnelIntensity, kFade, kDuration, kKeep,
-                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kCellCount };
+                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kMountOnly, kCellCount };
         static const char* const kNames[kCellCount] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "ColorShiftTime", "EffectType",
                                                         "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel",
-                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime" };
+                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime", "MountOnly" };
         int col[kCellCount];                                                     // the cell each is in, -1 = no column
         for (int i = 0; i < kCellCount; ++i) col[i] = i;
         char delim = 0;
@@ -176,6 +177,16 @@ namespace wxl::spellvisualextra
             readLevel(kFresnelColorLevel, row.fresnelColorLevel);
             readUInt(kFresnelColorSlot, row.fresnelColorSlot);
             readUInt(kFresnelColorShift, row.fresnelColorShiftMs);
+            {
+                const std::string c = cell(col[kMountOnly]);
+                if (!c.empty())
+                {
+                    uint32_t v = 0;
+                    if (!csv::ParseUInt(c, v)) problem(lineNo, "MountOnly '" + c + "' is not a whole number: read as empty");
+                    else if (v > 1) problem(lineNo, "MountOnly " + std::to_string(v) + " is not 0 or 1: read as empty");
+                    else row.mountOnly = v;
+                }
+            }
 
             // keep the values to what the renderer takes
             if (row.transparency == 0) row.transparency = 100;
