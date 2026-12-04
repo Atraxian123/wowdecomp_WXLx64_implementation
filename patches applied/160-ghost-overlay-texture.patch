@@ -1,0 +1,442 @@
+diff --git a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+index 6dc8cbe..008ea64 100644
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -512,6 +512,11 @@ typedef struct WxlGhostEffect
+     /* Appended: 0 = the effect is on the whole unit (mount, rider and gear); 1 = only on the unit's mount, where it takes priority over the other effects of the unit
+        (it never touches the rider or the gear, and does nothing while the unit is not mounted). A core without this field treats the effect as 0. */
+     uint32_t mountOnly;
++    /* Appended: an overlay texture, added over the shell: an environment map (the texture is looked up by the direction the surface faces, as a metal or glass shine)
++       blended additively, so what is black adds nothing. "" = none. A core without these fields has no overlay. */
++    char     overlayTexture[96];        /* path of the texture (a .blp the client can open) */
++    float    overlayIntensity;          /* how bright it is added; 1 = as it is in the file */
++    float    overlayScrollX, overlayScrollY;   /* the texture moves over the surface: texture lengths per second, either sign */
+ } WxlGhostEffect;
+ /* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
+  * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model
+@@ -530,6 +535,11 @@ typedef struct WxlGhostState
+                                    effect's own alpha times this. Appended: read it only from a core that has it (it is in every core that has WXL_GHOST_KEEP_FADE) */
+     uint32_t    fresnelColorArgb;   /* the effect's fresnelColorArgb: 0 = the default, the tint half way to white */
+     uint32_t    scope;              /* WXL_GHOST_SCOPE_*: which batches of the unit the layer is for. Appended: read it only from a core that has it */
++    /* Appended: the layer's overlay (see WxlGhostEffect). overlayTexture is the client's IDirect3DBaseTexture9*, NULL when the effect has none or it is not loaded
++       (yet): never release it. overlayIntensity already has the layer's fade in it; overlayU / overlayV are where the texture has moved to (0..1, wrapped). */
++    void*       overlayTexture;
++    float       overlayIntensity;
++    float       overlayU, overlayV;
+ } WxlGhostState;
+ /* A visible unit that carries an aura of one of the asked spells. */
+ typedef struct WxlGhostAuraHolder
+diff --git a/Engine/Source/WXLApi/GhostHost.cpp b/Engine/Source/WXLApi/GhostHost.cpp
+index 48fb4bc..41da9be 100644
+--- a/Engine/Source/WXLApi/GhostHost.cpp
++++ b/Engine/Source/WXLApi/GhostHost.cpp
+@@ -16,7 +16,13 @@ namespace wxl::api::ghosthost
+ }
+ #else
+ 
++#include "Engine/Source/Base/Status.h"
++#include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
++#include "Engine/Source/Gx/CGxTexFlags.h"
++#include "Engine/Source/Gx/Gx.h"
+ #include "Engine/Source/Model2/M2Model.h"
++#include "Engine/Source/Services/Texture.h"
++#include "Engine/Source/Tempest/CiRect.h"
+ #include "Engine/Source/Os/TimeManager.h"
+ #include "Engine/Source/ShaderEffect/ShaderEffect.h"
+ #include "Engine/Source/WXL/DrawContext.h"
+@@ -31,6 +37,9 @@ namespace wxl::api::ghosthost
+ #include "WoW/Source/ObjectMgrClient/ObjectMgrClient.h"
+ 
+ #include <algorithm>
++#include <cmath>
++#include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace wxl::api::ghosthost
+@@ -62,6 +71,49 @@ namespace wxl::api::ghosthost
+             return rider ? rider->m_attachParent : nullptr;
+         }
+ 
++        // The overlay textures of the effects (WxlGhostEffect::overlayTexture): each file is opened once, with the flags the model textures get (trilinear, wrapping),
++        // and kept for the rest of the process. What the renderer module is handed is the client's own D3D texture, which is made when the texture is first needed.
++        struct OverlayTex { CTexture* tex = nullptr; CGxTex* gx = nullptr; bool failed = false; };
++        std::unordered_map<std::string, OverlayTex> g_overlays;
++
++        void* OverlayD3d(const char* path)
++        {
++            if (!path || !*path) return nullptr;
++            OverlayTex& o = g_overlays[path];
++            if (o.failed) return nullptr;
++            if (!o.tex)
++            {
++                CGxTexFlags flags;
++                flags.m_filter = GxTex_LinearMipLinear;
++                flags.m_wrapU = 1;
++                flags.m_wrapV = 1;
++                o.tex = TextureCreate(path, flags, &GetGlobalStatusObj(), 0);
++                if (!o.tex)
++                {
++                    o.failed = true;
++                    wxl::LogCat("GHOST", "overlay texture '%s' could not be opened: the effect has no overlay", path);
++                    return nullptr;
++                }
++            }
++            if (!o.gx) o.gx = TextureGetGxTex(o.tex, 1, nullptr);      // waits for the file the first time
++            if (!o.gx)
++            {
++                o.failed = true;
++                wxl::LogCat("GHOST", "overlay texture '%s' has no image: the effect has no overlay", path);
++                return nullptr;
++            }
++            if (!g_theGxDevicePtr->TexIsReadyNow(o.gx)) g_theGxDevicePtr->TexMarkForUpdate(o.gx, CiRect(0, 0, 0, 0), 1);     // created and filled now
++            return g_theGxDevicePtr->TexIsReadyNow(o.gx) ? o.gx->m_apiSpecificData : nullptr;
++        }
++
++        // How far a texture that moves `perSecond` texture lengths per second has gone after `ageMs`, as the fraction of a length (0..1).
++        float ScrollOffset(float perSecond, uint32_t ageMs)
++        {
++            if (perSecond == 0.0f) return 0.0f;
++            const double v = std::fmod(static_cast<double>(perSecond) * static_cast<double>(ageMs) / 1000.0, 1.0);
++            return static_cast<float>(v < 0.0 ? v + 1.0 : v);
++        }
++
+         struct AuraScan
+         {
+             const uint32_t*     spells;
+@@ -138,7 +190,11 @@ namespace wxl::api::ghosthost
+             // a color that shifts over time is worked out here, for this frame, from how long the effect has been on the unit
+             const uint32_t tint = fx.colorShiftMs ? ShiftedColor(fx.colorCycleArgb, fx.colorShiftMs, shown[i].ageMs) : fx.colorArgb;
+             const uint32_t sheen = fx.fresnelColorShiftMs ? ShiftedColor(fx.fresnelColorCycleArgb, fx.fresnelColorShiftMs, shown[i].ageMs) : fx.fresnelColorArgb;
+-            out[count++] = { model, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen, scope };
++            // the overlay: the texture (null while it is not loaded, or when the effect has none), how bright, and how far it has moved
++            void* overlay = fx.overlayTexture[0] ? OverlayD3d(fx.overlayTexture) : nullptr;
++            const float overlayIntensity = overlay ? (fx.overlayIntensity > 0.0f ? fx.overlayIntensity : 1.0f) * shown[i].fade : 0.0f;
++            out[count++] = { model, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen, scope,
++                             overlay, overlayIntensity, ScrollOffset(fx.overlayScrollX, shown[i].ageMs), ScrollOffset(fx.overlayScrollY, shown[i].ageMs) };
+         }
+         return count;
+     }
+diff --git a/Engine/Source/WXLModules/Ghost/Ghost.cpp b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+index a10fa72..5e7368d 100644
+--- a/Engine/Source/WXLModules/Ghost/Ghost.cpp
++++ b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+@@ -191,6 +191,28 @@ namespace wxl::ghost
+             "    return float4(t.rgb, saturate(o) * lerp(1.0, t.a, cB.x));\n"
+             "}\n";
+ 
++        // The pixel shader of an effect's overlay texture (WxlGhostEffect::overlayTexture): an environment map, added over the shell. The texture is looked up by the
++        // direction the surface faces (the view-space normal: its x and y, the way a sphere map is read), moved by the scroll offsets, and what it gives is added to
++        // the picture (the draw is blended ONE / ONE, so black adds nothing). The batch's own texture (s0) only says where the surface is: its alpha cuts the same pixels
++        // as the shell's (c11.w), and for an alpha-blended batch it is the weight (c17.x), so the overlay stays on what the client draws.
++        //   s0 = the batch's texture   s1 = the overlay texture (wrapping)
++        //   c11 = brightness (the layer's fade in it), U offset, V offset, alpha reference   c12 = ramp fraction (0 = none), z of the bottom of the model, 1 / height
++        const char* const kOverlayHLSL =
++            "sampler2D s0 : register(s0);\n"
++            "sampler2D s1 : register(s1);\n"
++            "float4 cO : register(c11);\n"
++            "float4 cR : register(c12);\n"
++            "float4 cB : register(c17);\n"
++            "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2, float3 n : TEXCOORD3) : COLOR0\n"
++            "{\n"
++            "    float4 t = tex2D(s0, uv);\n"
++            "    clip(t.a - cO.w);\n"
++            "    float2 e = float2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5) + cO.yz;\n"
++            "    float ramp = (cR.x > 0.0) ? saturate(((h - cR.y) * cR.z) / cR.x) : 1.0;\n"
++            "    float w = ramp * lerp(1.0, t.a, cB.x);\n"
++            "    return float4(tex2D(s1, e).rgb * (cO.x * w), 1.0);\n"
++            "}\n";
++
+         // What the bound vertex declaration carries, as far as the shader cares.
+         struct VertexShape
+         {
+@@ -348,6 +370,8 @@ namespace wxl::ghost
+             SafeRelease(ps_);
+             SafeRelease(psUnder_);
+             psUnderFailed_ = false;
++            SafeRelease(psOverlay_);
++            psOverlayFailed_ = false;
+             for (auto& kv : vs_) SafeRelease(kv.second.vs);
+             vs_.clear();
+             psFailed_ = false;
+@@ -441,6 +465,25 @@ namespace wxl::ghost
+             return true;
+         }
+ 
++        bool EnsureOverlayShader(IDirect3DDevice9* dev)
++        {
++            if (psOverlay_) return true;
++            if (psOverlayFailed_) return false;
++            ID3DBlob* code = Compile(kOverlayHLSL, "ps_2_0", "ghost.overlay.ps");
++            if (code)
++            {
++                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &psOverlay_);
++                code->Release();
++            }
++            if (!psOverlay_)
++            {
++                psOverlayFailed_ = true;
++                wxl::LogCat(kLog, "the pixel shader of the overlay texture could not be made: effects have no overlay");
++                return false;
++            }
++            return true;
++        }
++
+         bool EnsureUnderShader(IDirect3DDevice9* dev)
+         {
+             if (psUnder_) return true;
+@@ -715,6 +758,35 @@ namespace wxl::ghost
+                 dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+                 if (!st.keepModel) { firstReplace = false; if (dedupe) dedupeDrawn = true; }
+                 ++frameDraws_;
++
++                // the overlay of this layer: an environment texture added over the shell, with the depth state the shell was drawn with. Not for an additive batch (it is
++                // light, not a surface), and it needs the surface's normals. A later alpha-blended material of a mesh adds it by its own alpha, which puts back what the
++                // client's draw of it covered of the first material's overlay.
++                if (st.overlayTexture && st.overlayIntensity > 0.0f && !additive && pendingVs_->shape.normal && EnsureOverlayShader(dev))
++                {
++                    const float oc[2][4] = {
++                        { st.overlayIntensity, st.overlayU, st.overlayV, alphaRef },
++                        { b.ok ? st.ramp : 0.0f, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f },
++                    };
++                    dev->SetPixelShader(psOverlay_);
++                    dev->SetPixelShaderConstantF(11, &oc[0][0], 2);
++                    dev->SetPixelShaderConstantF(17, blendParams, 1);
++                    dev->SetTexture(1, static_cast<IDirect3DBaseTexture9*>(st.overlayTexture));
++                    dev->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
++                    dev->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
++                    dev->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
++                    dev->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
++                    dev->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
++                    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
++                    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
++                    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
++                    dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
++                    ++frameDraws_;
++                    dev->SetPixelShader(ps_);
++                    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
++                    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
++                    dev->SetTexture(1, nullptr);
++                }
+             }
+ 
+             if (dedupeDrawn)
+@@ -756,6 +828,8 @@ namespace wxl::ghost
+         std::unordered_map<void*, std::vector<int>> match_;
+         std::unordered_map<void*, Bounds> bounds_;
+         IDirect3DPixelShader9* ps_ = nullptr;
++        IDirect3DPixelShader9* psOverlay_ = nullptr;   // the overlay texture of an effect
++        bool psOverlayFailed_ = false;
+         IDirect3DPixelShader9* psUnder_ = nullptr;   // KeepModel 3: the model underneath
+         bool psUnderFailed_ = false;
+         bool flatOk_ = false;           // the pixel shader is the ps_2_a one that can tell flat surfaces
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+index 7c7c3c2..ea992ed 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -389,6 +389,11 @@ namespace wxl::spellvisualextra
+                     e.durationMs = r.durationMs;
+                     e.keepModel = r.keepModel < 0 ? defKeep : static_cast<uint32_t>(r.keepModel);
+                     e.mountOnly = r.mountOnly ? 1u : 0u;
++                    std::strncpy(e.overlayTexture, r.overlayTexture.c_str(), sizeof(e.overlayTexture) - 1);
++                    e.overlayTexture[sizeof(e.overlayTexture) - 1] = 0;
++                    e.overlayIntensity = r.overlayIntensity;
++                    e.overlayScrollX = r.overlayScrollX;
++                    e.overlayScrollY = r.overlayScrollY;
+                     out.push_back(e);
+                 }
+             Api()->ghostSetEffects(out.empty() ? nullptr : out.data(), static_cast<uint32_t>(out.size()));
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+index 28f13d6..9ca44c2 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -179,7 +179,10 @@ translucent, in one color, with an unlit sheen on its edges, fading toward the b
+ | `FadeMs` | The effect fades in over this time when it starts and out when it ends. Empty = no fade. |
+ | `DurationMs` | For a **cast** effect (which has no natural end): how long it lasts. Empty = 3000. The other moments last as long as the cast, channel or aura. |
+ | `KeepModel` | `0`: the effect **replaces** the unit's model, so what is faded (the ramp from the bottom, the fade in and out) is see-through. `1`: the normal model **stays** and the effect is blended over it, so what is faded shows the normal look. Empty = `[Ghost] KeepModel` (1). `3`: as `1`, and the model underneath **follows the effect**: it takes the same `StateTransparency` and `AlphaRampUp`, applied gradually as the effect fades in (`FadeMs`) and returned gradually to its normal look as it fades out. While one effect hands over to another and the two disagree, the normal model is hidden for as long as one of them replaces it. `2` is not assigned. For `3` the module draws the model itself (the client's draw is stopped), with its texture only: the client's own lighting is not applied to it while the effect is on. |
+-| `MountOnly` | The last column. `0` or empty: the effect is on the **whole unit** (mount, rider and gear). `1`: the effect is on the unit's **mount only**: the rider and the gear are not touched (they keep their own effects), and on the mount it **has priority** over the unit's other effects: it takes its share first (as it fades in, `FadeMs`) and the other effects get what is left, whenever they started, and the mount goes back to them as it fades out. Other effects on the **rider** are not affected by it, and neither are mounts of other units. Does nothing while the unit is not mounted (it waits, and shows when the unit mounts). Only a mount-only effect takes priority over a mount-only one, the newest first, as ordinary effects do among themselves. |
++| `MountOnly` | `0` or empty: the effect is on the **whole unit** (mount, rider and gear). `1`: the effect is on the unit's **mount only**: the rider and the gear are not touched (they keep their own effects), and on the mount it **has priority** over the unit's other effects: it takes its share first (as it fades in, `FadeMs`) and the other effects get what is left, whenever they started, and the mount goes back to them as it fades out. Other effects on the **rider** are not affected by it, and neither are mounts of other units. Does nothing while the unit is not mounted (it waits, and shows when the unit mounts). Only a mount-only effect takes priority over a mount-only one, the newest first, as ordinary effects do among themselves. |
++| `OverlayTexture` | A `.blp` the client can open (up to 95 characters). An **environment map added over the effect's shell**: the texture is read by the direction the surface faces (view-space normal, as a sphere map is), moved by the scroll columns, and **added** to the picture (additive blending: black adds nothing), on the pixels the effect covers. Not on an additive material (it is light, not a surface). The model needs normals. A file that cannot be opened is named in `WXL.log` and the effect has no overlay. Empty = none. |
++| `OverlayIntensity` | How bright the overlay is added: `1` or empty = as in the file, `0.5` half, `2` twice; it fades in and out with the effect. Up to 100. |
++| `OverlayScrollX`, `OverlayScrollY` | The overlay texture moves over the surface, in **texture lengths per second**: `0.25` = a quarter of the texture each second, `-0.5` = half a texture per second the other way. The texture wraps. Empty = still. Either sign, up to ±100. The movement starts when the effect does. |
+ 
+ **Shifting colors.** With `ColorLevel` (or `FresnelColorLevel`) at -1 the effect's color is not one level of the `ParticleColor.dbc` row but all three, which the core
+ blends between over time: level 0 to level 1 to level 2 and back to level 0, a whole round taking `ColorShiftTime` (`FresnelColorShiftTime`) milliseconds, each leg a
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
+index 9a164e8..e2bdf07 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
+@@ -28,19 +28,27 @@
+ #                    empty = [Ghost] KeepModel (1)
+ # MountOnly          0 or empty = the effect is on the whole unit (mount, rider and gear); 1 = only on the unit's MOUNT: the rider and the gear are not touched
+ #                    (their own effects stay), and on the mount it comes ahead of the unit's other effects (it takes its share first, they get what is left, so it fades
+-#                    in over them and gives the mount back when it ends). Does nothing while the unit is not mounted. Always the last column.
++#                    in over them and gives the mount back when it ends). Does nothing while the unit is not mounted.
++# OverlayTexture     a .blp the client can open (a path as in the DBCs, e.g. Spells\EnvironmentFx\Shine.blp): an ENVIRONMENT map added over the shell. The texture is read by the
++#                    direction the surface faces (the way a sphere map is), added to the picture (additive: black adds nothing), on what the effect covers; not on an
++#                    additive material (it is light, not a surface). Empty = none. Up to 95 characters.
++# OverlayIntensity   how bright the overlay is added: 1 or empty = as in the file; 0.5 half; 2 twice (it follows the effect's fade in and out). Up to 100.
++# OverlayScrollX/Y   the texture moves over the surface, in texture lengths per second: 0.25 = a quarter of the texture each second, -0.5 = half a texture per second the
++#                    other way. Empty = still. Either sign, up to +-100. The movement starts when the effect does.
+ #
+ # Examples (the color ids are placeholders, replace them), written out in full, one cell for every column below:
+-#   1;45;60;9001;1;;;1;3;1.5;400;;;;;;;
++#   1;45;60;9001;1;;;1;3;1.5;400;;;;;;;;;;;
+ #       a spirit: 45% opaque above, fading out over the lower 60% of the model, the middle color of ParticleColor 9001, with the sheen
+-#   2;30;0;9002;0;;;0;;;250;;;;;;;
++#   2;30;0;9002;0;;;0;;;250;;;;;;;;;;;
+ #       a plain translucent tint, no ramp, no sheen
+-#   3;60;80;9003;2;;;1;2;2;300;1500;;;;;;
++#   3;60;80;9003;2;;;1;2;2;300;1500;;;;;;;;;;
+ #       a flash of 1.5 seconds (as a Cast effect), the end color of ParticleColor 9003
+-#   4;45;60;9004;-1;;6000;1;3;1.5;400;;;9005;-1;;3000;
++#   4;45;60;9004;-1;;6000;1;3;1.5;400;;;9005;-1;;3000;;;;;
+ #       a spirit whose tint shifts start -> middle -> end -> start of ParticleColor 9004 over 6 seconds, the sheen over 3 seconds through ParticleColor 9005
+-#   5;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;
++#   5;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;;;;;
+ #       only the sheen shifts: a steady tint with a sheen that goes round the three colors of ParticleColor 9006 every 2 seconds
+-#   6;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;1
++#   6;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;1;;;;
+ #       the same look, but only on the mount: a mounted unit's mount gets it (ahead of its other effects), the rider and the gear keep theirs
+-ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;ColorShiftTime;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot;FresnelColorShiftTime;MountOnly
++#   7;50;40;9002;0;;;1;3;1.8;300;;;;;;;;Spells\EnvironmentFx\Shine.blp;1.2;0.1;-0.3
++#       an overlay: an environment texture added over the shell at 1.2 times its brightness, moving a tenth of a texture right and 0.3 down each second
++ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;ColorShiftTime;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot;FresnelColorShiftTime;MountOnly;OverlayTexture;OverlayIntensity;OverlayScrollX;OverlayScrollY
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
+index 3fcdf99..182ba39 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
+@@ -6,6 +6,7 @@
+ 
+ #include "SpellVisualExtraCsv.h"
+ 
++#include <cmath>
+ #include <cstdlib>
+ #include <string>
+ #include <unordered_map>
+@@ -31,6 +32,10 @@ namespace wxl::spellvisualextra
+         int32_t  fresnelColorLevel = 0;  // FresnelColorLevel: 0 start, 1 middle, 2 end color of the row; -1 = shifts through the three
+         uint32_t fresnelColorSlot  = 0;  // FresnelColorSlot: 0..2, which of the row's three color slots
+         uint32_t fresnelColorShiftMs = 0;    // FresnelColorShiftTime: with FresnelColorLevel -1, the time of a whole round, in ms
++        std::string overlayTexture;          // OverlayTexture: a .blp the client can open, an environment map added over the shell (additive); empty = none
++        float overlayIntensity = 1.0f;       // OverlayIntensity: how bright it is added (1 = as in the file)
++        float overlayScrollX = 0.0f;         // OverlayScrollX / Y: the texture moves over the surface, in texture lengths per second (either sign)
++        float overlayScrollY = 0.0f;
+         uint32_t mountOnly    = 0;       // MountOnly: 0 = the effect is on the whole unit; 1 = only on its mount, ahead of the unit's other effects there (the rider and the gear are not touched)
+     };
+ 
+@@ -49,6 +54,18 @@ namespace wxl::spellvisualextra
+             return true;
+         }
+ 
++        /// A decimal number cell that may have a sign ("-0.5", "+2", "1.5"): no trailing text.
++        inline bool ParseSignedFloat(const std::string& s, float& out)
++        {
++            const std::string t = Trim(s);
++            if (t.empty()) return false;
++            char* end = nullptr;
++            const double v = std::strtod(t.c_str(), &end);
++            if (!end || *end != 0 || v != v) return false;
++            out = static_cast<float>(v);
++            return true;
++        }
++
+         /// A decimal number cell ("2", "1.5"): no sign, no trailing text.
+         inline bool ParseFloat(const std::string& s, float& out)
+         {
+@@ -72,10 +89,11 @@ namespace wxl::spellvisualextra
+ 
+         // the cells in the order of a file with no header; the two ...ShiftTime columns come right after the ...ColorSlot ones
+         enum Cell { kId, kTransparency, kRampUp, kColor, kColorLevel, kColorSlot, kColorShift, kType, kFresnelPower, kFresnelIntensity, kFade, kDuration, kKeep,
+-                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kMountOnly, kCellCount };
++                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kMountOnly, kOverlayTexture, kOverlayIntensity, kOverlayScrollX, kOverlayScrollY, kCellCount };
+         static const char* const kNames[kCellCount] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "ColorShiftTime", "EffectType",
+                                                         "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel",
+-                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime", "MountOnly" };
++                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime", "MountOnly",
++                                                        "OverlayTexture", "OverlayIntensity", "OverlayScrollX", "OverlayScrollY" };
+         int col[kCellCount];                                                     // the cell each is in, -1 = no column
+         for (int i = 0; i < kCellCount; ++i) col[i] = i;
+         char delim = 0;
+@@ -144,6 +162,13 @@ namespace wxl::spellvisualextra
+                 if (csv::ParseLevel(c, v)) dst = v;
+                 else problem(lineNo, std::string(kNames[which]) + " '" + c + "' is not 0, 1, 2 or -1: read as empty");
+             };
++            auto readSignedFloat = [&](int which, float& dst) {
++                const std::string c = cell(col[which]);
++                if (c.empty()) return;
++                float v = 0;
++                if (csv::ParseSignedFloat(c, v) && std::fabs(v) <= 100.0f) dst = v;
++                else problem(lineNo, std::string(kNames[which]) + " '" + c + "' is not a number between -100 and 100: read as empty");
++            };
+             auto readFloat = [&](int which, float& dst) {
+                 const std::string c = cell(col[which]);
+                 if (c.empty()) return;
+@@ -177,6 +202,15 @@ namespace wxl::spellvisualextra
+             readLevel(kFresnelColorLevel, row.fresnelColorLevel);
+             readUInt(kFresnelColorSlot, row.fresnelColorSlot);
+             readUInt(kFresnelColorShift, row.fresnelColorShiftMs);
++            {
++                const std::string path = cell(col[kOverlayTexture]);
++                if (path.size() >= 96) problem(lineNo, "OverlayTexture is longer than 95 characters: read as empty");
++                else row.overlayTexture = path;
++            }
++            readFloat(kOverlayIntensity, row.overlayIntensity);
++            if (row.overlayIntensity > 100.0f) { problem(lineNo, "OverlayIntensity above 100: read as 100"); row.overlayIntensity = 100.0f; }
++            readSignedFloat(kOverlayScrollX, row.overlayScrollX);
++            readSignedFloat(kOverlayScrollY, row.overlayScrollY);
+             {
+                 const std::string c = cell(col[kMountOnly]);
+                 if (!c.empty())
+diff --git a/README.md b/README.md
+index e3d3f1c..5e9377d 100644
+--- a/README.md
++++ b/README.md
+@@ -296,6 +296,7 @@ whether it **replaces** the unit's model or is blended **over** it, and the colo
+ | `FadeMs`, `DurationMs` | fade in and out; how long a cast effect lasts |
+ | `KeepModel` | `0` the effect replaces the model (what is faded is see-through); `1` the model stays and the effect is blended over it; `3` as 1, and the model underneath takes the same alpha and ramp, eased in as the effect starts and back to normal as it ends (the module draws that model itself, unlit). Empty = `[Ghost] KeepModel` |
+ | `MountOnly` | the last column: `0`/empty the effect is on the whole unit; `1` only on its mount, ahead of the unit's other effects there (the rider and the gear keep theirs; nothing while the unit is not mounted) |
++| `OverlayTexture`, `OverlayIntensity`, `OverlayScrollX`, `OverlayScrollY` | an environment texture added over the shell (additive), how bright, and how fast it moves (texture lengths per second, either sign) |
+ 
+ Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `BlendModes` (1: a batch the client blends additively or by alpha is drawn blended the same way, so an additive mesh stays see-through where it is black; 0 = every batch as alpha-blended), `MeshAlpha` (1, needs BlendModes: alpha is judged across all the materials of a mesh, and an opaque material's texture alpha is ignored; 0 = every batch on its own), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
+ out on surfaces that curve less than this, 1 / yards, such as flags; 0 = off), `FlatDebug` (0: paints the fade, green = sheen, red = flat, to tune `FlatCurvature`), `FresnelPower` (3.0) and
+@@ -518,6 +519,13 @@ batch of it is a second material over the same triangles. For a layer that repla
+ pixels (the same triangles are at the same depth, so only what the first left uncovered is drawn): the union of the coverage, with no stacking. For a layer over the client's draw the alpha-blended
+ one is drawn with `c15.z = 1`, where the pixel shader raises the opacity to `a * t / (1 - (1 - t) * a)`, which puts the shell back to `a` after the client's draw covered it by `t`.
+ 
++**Overlay texture** (`OverlayTexture` column, `WxlGhostEffect::overlayTexture`): `ghosthost::States` opens the file once (`TextureCreate` with the flags a model texture gets), makes the client's D3D texture
++with `TexMarkForUpdate(.., 1)` when it is first needed, and hands the renderer its `IDirect3DBaseTexture9*` in `WxlGhostState::overlayTexture` each frame (null until it is ready or if the file is missing,
++which is logged once). The scroll offsets are worked out from the layer's age (`ScrollOffset`: the speed in texture lengths per second, wrapped to 0..1, so a long-lived effect keeps its precision). In the
++module each layer with an overlay gets a second draw of the batch right after its shell, with its own pixel shader (`kOverlayHLSL`): the batch's texture only gives the cut-out (and, for an alpha-blended
++batch, the weight), the color is the overlay texture read at the view-space normal's x and y plus the offsets, blended ONE / ONE, with the depth state the shell was drawn with. Additive batches, and
++models without normals, get none.
++
+ **Mount-only effects** (`MountOnly` column of `VisualEffectsExtra.csv`, `WxlGhostEffect::mountOnly`): `GhostTable::Resolve` keeps them apart from the ordinary effects of the unit. While one
+ shows, the unit has two sets of layers (`WxlGhostState::scope`): `MOUNT`, where the mount-only effects take their share first and the ordinary effects get what is left, and `RIDER`, the ordinary
+ effects alone. `ghosthost::States` knows whether the unit is mounted (its model hangs on another one): then `MOUNT` is for the mount and `RIDER` for the rider and the gear; if not, `MOUNT` is dropped and
+diff --git a/Tools/WxlModuleTest/visual_effects_csv_test.cpp b/Tools/WxlModuleTest/visual_effects_csv_test.cpp
+index 035277d..0363345 100644
+--- a/Tools/WxlModuleTest/visual_effects_csv_test.cpp
++++ b/Tools/WxlModuleTest/visual_effects_csv_test.cpp
+@@ -60,6 +60,21 @@ int main()
+     n = ParseEffects("Name;StateTransparency\n1;30\n", t, prob);
+     Check(n == 0 && prob.find("no ID column") != std::string::npos, "a header with no ID column ignores the file");
+ 
++    std::printf("Overlay\n");
++    n = ParseEffects("ID;StateTransparency;OverlayTexture;OverlayIntensity;OverlayScrollX;OverlayScrollY\n1;50;Spells\\Env\\Shine.blp;1.5;0.25;-0.5\n2;50;;;;\n3;50;a.blp;x;1e;--1\n4;50;a.blp;200;500;0.1\n5;50;+b.blp;0;+0.5;-2\n", t, prob);
++    Check(n == 5 && t[1].overlayTexture == "Spells\\Env\\Shine.blp" && t[1].overlayIntensity == 1.5f && t[1].overlayScrollX == 0.25f && t[1].overlayScrollY == -0.5f, "an overlay: the path, the intensity and the signed scroll speeds");
++    Check(t[2].overlayTexture.empty() && t[2].overlayIntensity == 1.0f && t[2].overlayScrollX == 0.0f && t[2].overlayScrollY == 0.0f, "empty cells: no overlay, intensity 1, no movement");
++    Check(t[3].overlayTexture == "a.blp" && t[3].overlayIntensity == 1.0f && t[3].overlayScrollX == 0.0f && t[3].overlayScrollY == 0.0f &&
++          prob.find("OverlayIntensity 'x'") != std::string::npos && prob.find("OverlayScrollX '1e'") != std::string::npos && prob.find("OverlayScrollY '--1'") != std::string::npos, "text in the numbers is read as empty, and named");
++    Check(t[4].overlayIntensity == 100.0f && t[4].overlayScrollX == 0.0f && prob.find("OverlayIntensity above 100") != std::string::npos && prob.find("OverlayScrollX '500'") != std::string::npos, "an intensity above 100 is 100; a speed beyond +-100 is read as empty");
++    Check(t[5].overlayIntensity == 0.0f && t[5].overlayScrollX == 0.5f && t[5].overlayScrollY == -2.0f, "a sign is fine on a speed (and 0 intensity is read as 0: the core treats it as 1)");
++    n = ParseEffects("ID;StateTransparency;OverlayTexture\n1;50;" + std::string(100, 'x') + "\n", t, prob);
++    Check(n == 1 && t[1].overlayTexture.empty() && prob.find("longer than 95") != std::string::npos, "a path that does not fit is read as empty, and said");
++    n = ParseEffects("ID;StateTransparency\n1;50\n", t, prob);
++    Check(n == 1 && t[1].overlayTexture.empty() && t[1].overlayIntensity == 1.0f, "a file with no overlay columns: no overlay");
++    n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1;Env.blp;2;0.1;0.2\n", t, prob);
++    Check(n == 1 && t[1].overlayTexture == "Env.blp" && t[1].overlayIntensity == 2.0f && t[1].overlayScrollX == 0.1f && t[1].overlayScrollY == 0.2f && t[1].mountOnly == 1, "no header: the overlay cells follow MountOnly");
++
+     std::printf("MountOnly\n");
+     n = ParseEffects("ID;StateTransparency;MountOnly\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n", t, prob);
+     Check(n == 5 && t[1].mountOnly == 1 && t[2].mountOnly == 0 && t[3].mountOnly == 0, "MountOnly 1 is mount-only, 0 and empty are the whole unit");

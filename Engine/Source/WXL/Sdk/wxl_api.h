@@ -512,6 +512,11 @@ typedef struct WxlGhostEffect
     /* Appended: 0 = the effect is on the whole unit (mount, rider and gear); 1 = only on the unit's mount, where it takes priority over the other effects of the unit
        (it never touches the rider or the gear, and does nothing while the unit is not mounted). A core without this field treats the effect as 0. */
     uint32_t mountOnly;
+    /* Appended: an overlay texture, added over the shell: an environment map (the texture is looked up by the direction the surface faces, as a metal or glass shine)
+       blended additively, so what is black adds nothing. "" = none. A core without these fields has no overlay. */
+    char     overlayTexture[96];        /* path of the texture (a .blp the client can open) */
+    float    overlayIntensity;          /* how bright it is added; 1 = as it is in the file */
+    float    overlayScrollX, overlayScrollY;   /* the texture moves over the surface: texture lengths per second, either sign */
 } WxlGhostEffect;
 /* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
  * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model
@@ -530,6 +535,11 @@ typedef struct WxlGhostState
                                    effect's own alpha times this. Appended: read it only from a core that has it (it is in every core that has WXL_GHOST_KEEP_FADE) */
     uint32_t    fresnelColorArgb;   /* the effect's fresnelColorArgb: 0 = the default, the tint half way to white */
     uint32_t    scope;              /* WXL_GHOST_SCOPE_*: which batches of the unit the layer is for. Appended: read it only from a core that has it */
+    /* Appended: the layer's overlay (see WxlGhostEffect). overlayTexture is the client's IDirect3DBaseTexture9*, NULL when the effect has none or it is not loaded
+       (yet): never release it. overlayIntensity already has the layer's fade in it; overlayU / overlayV are where the texture has moved to (0..1, wrapped). */
+    void*       overlayTexture;
+    float       overlayIntensity;
+    float       overlayU, overlayV;
 } WxlGhostState;
 /* A visible unit that carries an aura of one of the asked spells. */
 typedef struct WxlGhostAuraHolder

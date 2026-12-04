@@ -16,7 +16,13 @@ namespace wxl::api::ghosthost
 }
 #else
 
+#include "Engine/Source/Base/Status.h"
+#include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
+#include "Engine/Source/Gx/CGxTexFlags.h"
+#include "Engine/Source/Gx/Gx.h"
 #include "Engine/Source/Model2/M2Model.h"
+#include "Engine/Source/Services/Texture.h"
+#include "Engine/Source/Tempest/CiRect.h"
 #include "Engine/Source/Os/TimeManager.h"
 #include "Engine/Source/ShaderEffect/ShaderEffect.h"
 #include "Engine/Source/WXL/DrawContext.h"
@@ -31,6 +37,9 @@ namespace wxl::api::ghosthost
 #include "WoW/Source/ObjectMgrClient/ObjectMgrClient.h"
 
 #include <algorithm>
+#include <cmath>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace wxl::api::ghosthost
@@ -60,6 +69,49 @@ namespace wxl::api::ghosthost
         {
             CM2Model* rider = unit ? unit->m_worldModel : nullptr;
             return rider ? rider->m_attachParent : nullptr;
+        }
+
+        // The overlay textures of the effects (WxlGhostEffect::overlayTexture): each file is opened once, with the flags the model textures get (trilinear, wrapping),
+        // and kept for the rest of the process. What the renderer module is handed is the client's own D3D texture, which is made when the texture is first needed.
+        struct OverlayTex { CTexture* tex = nullptr; CGxTex* gx = nullptr; bool failed = false; };
+        std::unordered_map<std::string, OverlayTex> g_overlays;
+
+        void* OverlayD3d(const char* path)
+        {
+            if (!path || !*path) return nullptr;
+            OverlayTex& o = g_overlays[path];
+            if (o.failed) return nullptr;
+            if (!o.tex)
+            {
+                CGxTexFlags flags;
+                flags.m_filter = GxTex_LinearMipLinear;
+                flags.m_wrapU = 1;
+                flags.m_wrapV = 1;
+                o.tex = TextureCreate(path, flags, &GetGlobalStatusObj(), 0);
+                if (!o.tex)
+                {
+                    o.failed = true;
+                    wxl::LogCat("GHOST", "overlay texture '%s' could not be opened: the effect has no overlay", path);
+                    return nullptr;
+                }
+            }
+            if (!o.gx) o.gx = TextureGetGxTex(o.tex, 1, nullptr);      // waits for the file the first time
+            if (!o.gx)
+            {
+                o.failed = true;
+                wxl::LogCat("GHOST", "overlay texture '%s' has no image: the effect has no overlay", path);
+                return nullptr;
+            }
+            if (!g_theGxDevicePtr->TexIsReadyNow(o.gx)) g_theGxDevicePtr->TexMarkForUpdate(o.gx, CiRect(0, 0, 0, 0), 1);     // created and filled now
+            return g_theGxDevicePtr->TexIsReadyNow(o.gx) ? o.gx->m_apiSpecificData : nullptr;
+        }
+
+        // How far a texture that moves `perSecond` texture lengths per second has gone after `ageMs`, as the fraction of a length (0..1).
+        float ScrollOffset(float perSecond, uint32_t ageMs)
+        {
+            if (perSecond == 0.0f) return 0.0f;
+            const double v = std::fmod(static_cast<double>(perSecond) * static_cast<double>(ageMs) / 1000.0, 1.0);
+            return static_cast<float>(v < 0.0 ? v + 1.0 : v);
         }
 
         struct AuraScan
@@ -138,7 +190,11 @@ namespace wxl::api::ghosthost
             // a color that shifts over time is worked out here, for this frame, from how long the effect has been on the unit
             const uint32_t tint = fx.colorShiftMs ? ShiftedColor(fx.colorCycleArgb, fx.colorShiftMs, shown[i].ageMs) : fx.colorArgb;
             const uint32_t sheen = fx.fresnelColorShiftMs ? ShiftedColor(fx.fresnelColorCycleArgb, fx.fresnelColorShiftMs, shown[i].ageMs) : fx.fresnelColorArgb;
-            out[count++] = { model, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen, scope };
+            // the overlay: the texture (null while it is not loaded, or when the effect has none), how bright, and how far it has moved
+            void* overlay = fx.overlayTexture[0] ? OverlayD3d(fx.overlayTexture) : nullptr;
+            const float overlayIntensity = overlay ? (fx.overlayIntensity > 0.0f ? fx.overlayIntensity : 1.0f) * shown[i].fade : 0.0f;
+            out[count++] = { model, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen, scope,
+                             overlay, overlayIntensity, ScrollOffset(fx.overlayScrollX, shown[i].ageMs), ScrollOffset(fx.overlayScrollY, shown[i].ageMs) };
         }
         return count;
     }

@@ -389,6 +389,11 @@ namespace wxl::spellvisualextra
                     e.durationMs = r.durationMs;
                     e.keepModel = r.keepModel < 0 ? defKeep : static_cast<uint32_t>(r.keepModel);
                     e.mountOnly = r.mountOnly ? 1u : 0u;
+                    std::strncpy(e.overlayTexture, r.overlayTexture.c_str(), sizeof(e.overlayTexture) - 1);
+                    e.overlayTexture[sizeof(e.overlayTexture) - 1] = 0;
+                    e.overlayIntensity = r.overlayIntensity;
+                    e.overlayScrollX = r.overlayScrollX;
+                    e.overlayScrollY = r.overlayScrollY;
                     out.push_back(e);
                 }
             Api()->ghostSetEffects(out.empty() ? nullptr : out.data(), static_cast<uint32_t>(out.size()));

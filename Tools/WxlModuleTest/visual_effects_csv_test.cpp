@@ -60,6 +60,21 @@ int main()
     n = ParseEffects("Name;StateTransparency\n1;30\n", t, prob);
     Check(n == 0 && prob.find("no ID column") != std::string::npos, "a header with no ID column ignores the file");
 
+    std::printf("Overlay\n");
+    n = ParseEffects("ID;StateTransparency;OverlayTexture;OverlayIntensity;OverlayScrollX;OverlayScrollY\n1;50;Spells\\Env\\Shine.blp;1.5;0.25;-0.5\n2;50;;;;\n3;50;a.blp;x;1e;--1\n4;50;a.blp;200;500;0.1\n5;50;+b.blp;0;+0.5;-2\n", t, prob);
+    Check(n == 5 && t[1].overlayTexture == "Spells\\Env\\Shine.blp" && t[1].overlayIntensity == 1.5f && t[1].overlayScrollX == 0.25f && t[1].overlayScrollY == -0.5f, "an overlay: the path, the intensity and the signed scroll speeds");
+    Check(t[2].overlayTexture.empty() && t[2].overlayIntensity == 1.0f && t[2].overlayScrollX == 0.0f && t[2].overlayScrollY == 0.0f, "empty cells: no overlay, intensity 1, no movement");
+    Check(t[3].overlayTexture == "a.blp" && t[3].overlayIntensity == 1.0f && t[3].overlayScrollX == 0.0f && t[3].overlayScrollY == 0.0f &&
+          prob.find("OverlayIntensity 'x'") != std::string::npos && prob.find("OverlayScrollX '1e'") != std::string::npos && prob.find("OverlayScrollY '--1'") != std::string::npos, "text in the numbers is read as empty, and named");
+    Check(t[4].overlayIntensity == 100.0f && t[4].overlayScrollX == 0.0f && prob.find("OverlayIntensity above 100") != std::string::npos && prob.find("OverlayScrollX '500'") != std::string::npos, "an intensity above 100 is 100; a speed beyond +-100 is read as empty");
+    Check(t[5].overlayIntensity == 0.0f && t[5].overlayScrollX == 0.5f && t[5].overlayScrollY == -2.0f, "a sign is fine on a speed (and 0 intensity is read as 0: the core treats it as 1)");
+    n = ParseEffects("ID;StateTransparency;OverlayTexture\n1;50;" + std::string(100, 'x') + "\n", t, prob);
+    Check(n == 1 && t[1].overlayTexture.empty() && prob.find("longer than 95") != std::string::npos, "a path that does not fit is read as empty, and said");
+    n = ParseEffects("ID;StateTransparency\n1;50\n", t, prob);
+    Check(n == 1 && t[1].overlayTexture.empty() && t[1].overlayIntensity == 1.0f, "a file with no overlay columns: no overlay");
+    n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1;Env.blp;2;0.1;0.2\n", t, prob);
+    Check(n == 1 && t[1].overlayTexture == "Env.blp" && t[1].overlayIntensity == 2.0f && t[1].overlayScrollX == 0.1f && t[1].overlayScrollY == 0.2f && t[1].mountOnly == 1, "no header: the overlay cells follow MountOnly");
+
     std::printf("MountOnly\n");
     n = ParseEffects("ID;StateTransparency;MountOnly\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n", t, prob);
     Check(n == 5 && t[1].mountOnly == 1 && t[2].mountOnly == 0 && t[3].mountOnly == 0, "MountOnly 1 is mount-only, 0 and empty are the whole unit");

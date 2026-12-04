@@ -6,6 +6,7 @@
 
 #include "SpellVisualExtraCsv.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <string>
 #include <unordered_map>
@@ -31,6 +32,10 @@ namespace wxl::spellvisualextra
         int32_t  fresnelColorLevel = 0;  // FresnelColorLevel: 0 start, 1 middle, 2 end color of the row; -1 = shifts through the three
         uint32_t fresnelColorSlot  = 0;  // FresnelColorSlot: 0..2, which of the row's three color slots
         uint32_t fresnelColorShiftMs = 0;    // FresnelColorShiftTime: with FresnelColorLevel -1, the time of a whole round, in ms
+        std::string overlayTexture;          // OverlayTexture: a .blp the client can open, an environment map added over the shell (additive); empty = none
+        float overlayIntensity = 1.0f;       // OverlayIntensity: how bright it is added (1 = as in the file)
+        float overlayScrollX = 0.0f;         // OverlayScrollX / Y: the texture moves over the surface, in texture lengths per second (either sign)
+        float overlayScrollY = 0.0f;
         uint32_t mountOnly    = 0;       // MountOnly: 0 = the effect is on the whole unit; 1 = only on its mount, ahead of the unit's other effects there (the rider and the gear are not touched)
     };
 
@@ -46,6 +51,18 @@ namespace wxl::spellvisualextra
             uint32_t v = 0;
             if (!ParseUInt(t, v) || v > 0x7FFFFFFFu) return false;
             out = static_cast<int32_t>(v);
+            return true;
+        }
+
+        /// A decimal number cell that may have a sign ("-0.5", "+2", "1.5"): no trailing text.
+        inline bool ParseSignedFloat(const std::string& s, float& out)
+        {
+            const std::string t = Trim(s);
+            if (t.empty()) return false;
+            char* end = nullptr;
+            const double v = std::strtod(t.c_str(), &end);
+            if (!end || *end != 0 || v != v) return false;
+            out = static_cast<float>(v);
             return true;
         }
 
@@ -72,10 +89,11 @@ namespace wxl::spellvisualextra
 
         // the cells in the order of a file with no header; the two ...ShiftTime columns come right after the ...ColorSlot ones
         enum Cell { kId, kTransparency, kRampUp, kColor, kColorLevel, kColorSlot, kColorShift, kType, kFresnelPower, kFresnelIntensity, kFade, kDuration, kKeep,
-                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kMountOnly, kCellCount };
+                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kMountOnly, kOverlayTexture, kOverlayIntensity, kOverlayScrollX, kOverlayScrollY, kCellCount };
         static const char* const kNames[kCellCount] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "ColorShiftTime", "EffectType",
                                                         "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel",
-                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime", "MountOnly" };
+                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime", "MountOnly",
+                                                        "OverlayTexture", "OverlayIntensity", "OverlayScrollX", "OverlayScrollY" };
         int col[kCellCount];                                                     // the cell each is in, -1 = no column
         for (int i = 0; i < kCellCount; ++i) col[i] = i;
         char delim = 0;
@@ -144,6 +162,13 @@ namespace wxl::spellvisualextra
                 if (csv::ParseLevel(c, v)) dst = v;
                 else problem(lineNo, std::string(kNames[which]) + " '" + c + "' is not 0, 1, 2 or -1: read as empty");
             };
+            auto readSignedFloat = [&](int which, float& dst) {
+                const std::string c = cell(col[which]);
+                if (c.empty()) return;
+                float v = 0;
+                if (csv::ParseSignedFloat(c, v) && std::fabs(v) <= 100.0f) dst = v;
+                else problem(lineNo, std::string(kNames[which]) + " '" + c + "' is not a number between -100 and 100: read as empty");
+            };
             auto readFloat = [&](int which, float& dst) {
                 const std::string c = cell(col[which]);
                 if (c.empty()) return;
@@ -177,6 +202,15 @@ namespace wxl::spellvisualextra
             readLevel(kFresnelColorLevel, row.fresnelColorLevel);
             readUInt(kFresnelColorSlot, row.fresnelColorSlot);
             readUInt(kFresnelColorShift, row.fresnelColorShiftMs);
+            {
+                const std::string path = cell(col[kOverlayTexture]);
+                if (path.size() >= 96) problem(lineNo, "OverlayTexture is longer than 95 characters: read as empty");
+                else row.overlayTexture = path;
+            }
+            readFloat(kOverlayIntensity, row.overlayIntensity);
+            if (row.overlayIntensity > 100.0f) { problem(lineNo, "OverlayIntensity above 100: read as 100"); row.overlayIntensity = 100.0f; }
+            readSignedFloat(kOverlayScrollX, row.overlayScrollX);
+            readSignedFloat(kOverlayScrollY, row.overlayScrollY);
             {
                 const std::string c = cell(col[kMountOnly]);
                 if (!c.empty())

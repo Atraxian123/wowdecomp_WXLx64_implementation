@@ -191,6 +191,28 @@ namespace wxl::ghost
             "    return float4(t.rgb, saturate(o) * lerp(1.0, t.a, cB.x));\n"
             "}\n";
 
+        // The pixel shader of an effect's overlay texture (WxlGhostEffect::overlayTexture): an environment map, added over the shell. The texture is looked up by the
+        // direction the surface faces (the view-space normal: its x and y, the way a sphere map is read), moved by the scroll offsets, and what it gives is added to
+        // the picture (the draw is blended ONE / ONE, so black adds nothing). The batch's own texture (s0) only says where the surface is: its alpha cuts the same pixels
+        // as the shell's (c11.w), and for an alpha-blended batch it is the weight (c17.x), so the overlay stays on what the client draws.
+        //   s0 = the batch's texture   s1 = the overlay texture (wrapping)
+        //   c11 = brightness (the layer's fade in it), U offset, V offset, alpha reference   c12 = ramp fraction (0 = none), z of the bottom of the model, 1 / height
+        const char* const kOverlayHLSL =
+            "sampler2D s0 : register(s0);\n"
+            "sampler2D s1 : register(s1);\n"
+            "float4 cO : register(c11);\n"
+            "float4 cR : register(c12);\n"
+            "float4 cB : register(c17);\n"
+            "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2, float3 n : TEXCOORD3) : COLOR0\n"
+            "{\n"
+            "    float4 t = tex2D(s0, uv);\n"
+            "    clip(t.a - cO.w);\n"
+            "    float2 e = float2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5) + cO.yz;\n"
+            "    float ramp = (cR.x > 0.0) ? saturate(((h - cR.y) * cR.z) / cR.x) : 1.0;\n"
+            "    float w = ramp * lerp(1.0, t.a, cB.x);\n"
+            "    return float4(tex2D(s1, e).rgb * (cO.x * w), 1.0);\n"
+            "}\n";
+
         // What the bound vertex declaration carries, as far as the shader cares.
         struct VertexShape
         {
@@ -348,6 +370,8 @@ namespace wxl::ghost
             SafeRelease(ps_);
             SafeRelease(psUnder_);
             psUnderFailed_ = false;
+            SafeRelease(psOverlay_);
+            psOverlayFailed_ = false;
             for (auto& kv : vs_) SafeRelease(kv.second.vs);
             vs_.clear();
             psFailed_ = false;
@@ -436,6 +460,25 @@ namespace wxl::ghost
             {
                 psFailed_ = true;
                 wxl::LogCat(kLog, "the pixel shader could not be made: no ghost effects are drawn");
+                return false;
+            }
+            return true;
+        }
+
+        bool EnsureOverlayShader(IDirect3DDevice9* dev)
+        {
+            if (psOverlay_) return true;
+            if (psOverlayFailed_) return false;
+            ID3DBlob* code = Compile(kOverlayHLSL, "ps_2_0", "ghost.overlay.ps");
+            if (code)
+            {
+                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &psOverlay_);
+                code->Release();
+            }
+            if (!psOverlay_)
+            {
+                psOverlayFailed_ = true;
+                wxl::LogCat(kLog, "the pixel shader of the overlay texture could not be made: effects have no overlay");
                 return false;
             }
             return true;
@@ -715,6 +758,35 @@ namespace wxl::ghost
                 dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
                 if (!st.keepModel) { firstReplace = false; if (dedupe) dedupeDrawn = true; }
                 ++frameDraws_;
+
+                // the overlay of this layer: an environment texture added over the shell, with the depth state the shell was drawn with. Not for an additive batch (it is
+                // light, not a surface), and it needs the surface's normals. A later alpha-blended material of a mesh adds it by its own alpha, which puts back what the
+                // client's draw of it covered of the first material's overlay.
+                if (st.overlayTexture && st.overlayIntensity > 0.0f && !additive && pendingVs_->shape.normal && EnsureOverlayShader(dev))
+                {
+                    const float oc[2][4] = {
+                        { st.overlayIntensity, st.overlayU, st.overlayV, alphaRef },
+                        { b.ok ? st.ramp : 0.0f, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f },
+                    };
+                    dev->SetPixelShader(psOverlay_);
+                    dev->SetPixelShaderConstantF(11, &oc[0][0], 2);
+                    dev->SetPixelShaderConstantF(17, blendParams, 1);
+                    dev->SetTexture(1, static_cast<IDirect3DBaseTexture9*>(st.overlayTexture));
+                    dev->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+                    dev->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+                    dev->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+                    dev->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+                    dev->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
+                    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+                    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+                    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+                    dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+                    ++frameDraws_;
+                    dev->SetPixelShader(ps_);
+                    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+                    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+                    dev->SetTexture(1, nullptr);
+                }
             }
 
             if (dedupeDrawn)
@@ -756,6 +828,8 @@ namespace wxl::ghost
         std::unordered_map<void*, std::vector<int>> match_;
         std::unordered_map<void*, Bounds> bounds_;
         IDirect3DPixelShader9* ps_ = nullptr;
+        IDirect3DPixelShader9* psOverlay_ = nullptr;   // the overlay texture of an effect
+        bool psOverlayFailed_ = false;
         IDirect3DPixelShader9* psUnder_ = nullptr;   // KeepModel 3: the model underneath
         bool psUnderFailed_ = false;
         bool flatOk_ = false;           // the pixel shader is the ps_2_a one that can tell flat surfaces
