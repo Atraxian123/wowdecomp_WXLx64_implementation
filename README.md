@@ -296,7 +296,7 @@ whether it **replaces** the unit's model or is blended **over** it, and the colo
 | `FadeMs`, `DurationMs` | fade in and out; how long a cast effect lasts |
 | `KeepModel` | `0` the effect replaces the model (what is faded is see-through); `1` the model stays and the effect is blended over it; `3` as 1, and the model underneath takes the same alpha and ramp, eased in as the effect starts and back to normal as it ends (the module draws that model itself, unlit). Empty = `[Ghost] KeepModel` |
 
-Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
+Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `BlendModes` (1: a batch the client blends additively or by alpha is drawn blended the same way, so an additive mesh stays see-through where it is black; 0 = every batch as alpha-blended), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
 out on surfaces that curve less than this, 1 / yards, such as flags; 0 = off), `FlatDebug` (0: paints the fade, green = sheen, red = flat, to tune `FlatCurvature`), `FresnelPower` (3.0) and
 `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and it leaves the models to the client
 when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
@@ -498,18 +498,24 @@ weights, `WxlGhostState::fade`, add up to at most 1 and the alpha already carrie
 **Keeping or replacing the model** is per layer, `WxlGhostState::keepModel`. In `OnM2BatchDrawPre` the client's own draw is stopped when any layer of the unit replaces the model (`0`) or
 asks for the model underneath to follow it (`3`); otherwise it runs and the layers are blended over it. A layer that keeps the model draws with no depth write and a small depth
 bias toward the viewer (the sign following the client's depth function) so it does not fight the draw under it; a layer that replaces it restores the client's depth state, and the first
-of them does the depth-only pass first when `DepthPrepass=1`. For `3` the module draws the model itself first (`kUnderHLSL`: the texture as it is, with the opacity
+of them does the depth-only pass first when `DepthPrepass=1` (only for opaque and alpha-tested batches). For `3` the module draws the model itself first (`kUnderHLSL`: the texture as it is, with the opacity
 `1 - sum(weight * (1 - alpha * ramp))` over the unit's mode-3 layers, at most four), so the model eases into the effect's alpha and ramp as it fades in and back as it fades
 out, and the overlay is drawn over it as with `1`. That model is unlit (the client's own shaders are not reproduced), and without its shader the batch is left to the client. The
 device state is saved and put back with `d3d9guard::ScopedDeviceState`. Whatever fails (no shaders, a shader that does not compile, no state block) leaves the batch to the client: the
 draw is only skipped after everything for it exists. `[Ghost] Debug=1` logs the vertex format, the projection and bone constants of the first ghost batch, and the model height it
 found; `FlatDebug=1` paints the sheen's fade instead of the effect.
 
+**Blend modes** (`BlendModes=1`): `OnPre` reads the batch's `D3DRS_ALPHABLENDENABLE` / `SRCBLEND` / `DESTBLEND` from the device, where the client has set them for that batch, and
+classifies it: destination `ONE` is additive (`Blend::Additive`, with whether the source alpha is used), destination `INVSRCALPHA` is alpha (`Blend::Alpha`), blending off is opaque, anything else (the multiplying
+modes) is left to the client. The layers are then drawn with `SRCALPHA` / `ONE` for an additive batch (so a black texel adds nothing: the pixel shader takes the brightest channel as the grayscale, with no 0.3 floor, and
+multiplies the sheen by it) or `SRCALPHA` / `INVSRCALPHA` otherwise; the texture's alpha multiplies the opacity for an alpha batch and for an additive one that uses the source alpha (`c15` of the pixel shader, `c17` of the
+KeepModel 3 one); the alpha reference is 0 for a blended batch and it writes no depth in the depth-only pass.
+
 **The API's shape.** `WxlGhostEffect` (the library) and `WxlGhostState` (what `ghostStates` answers) grow by fields at the end (`keepModel`, `fresnelColorArgb`, and in the state
 `fade`), so the core and the modules that use them are built together.
 
 Limits: the batches of a model draw in the client's order, so one drawn before the one in front of it blends under it (the depth pass only keeps one layer **within** a batch);
-a batch with several texture layers is drawn once per layer; textures with a soft alpha are cut at `AlphaRef` instead of blended; the model's own shadow and the unit
+a batch with several texture layers is drawn once per layer; batches the client blends by multiplying (shadows, decals) are left to the client; the model's own shadow and the unit
 outline are not changed; the curvature test is a screen-space estimate, so a flag that ripples a lot may need a higher `FlatCurvature`. The vertex shader assumes the constant layout above,
 read from the source: `Debug=1` is how to confirm it on a given client.
 

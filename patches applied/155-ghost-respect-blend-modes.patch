@@ -1,0 +1,293 @@
+diff --git a/Engine/Source/WXLModules/Ghost/Ghost.cpp b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+index 3fe56e1..0242b49 100644
+--- a/Engine/Source/WXLModules/Ghost/Ghost.cpp
++++ b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+@@ -27,6 +27,8 @@
+ // KeepModel 3 is 1 plus the model underneath following the effect: the module also stops the client's draw and draws the batch itself, unlit, with
+ // the same opacity and ramp the effect has, as far as the effect has faded in (opacity = 1 - sum of weight * (1 - alpha * ramp)), so it eases in
+ // when the effect starts and back to the normal look when it ends. The effect is then blended over it as with 1.
++// Each layer is blended the way the client blends the batch (BlendModes=1): an additive batch is added, so its black stays see-through; an alpha batch
++// keeps its texture alpha; one the client multiplies (a shadow, a decal) is left to the client.
+ // The layer is drawn:
+ //   * its own vertex shader, which repeats what the client's does for M2 models (the bone palette from c31, the projection from c2..c5, see
+ //     ShaderEffect.cpp) and also gives the pixel shader the view-space normal (for the sheen) and the height of the vertex in its model (for
+@@ -122,6 +124,9 @@ namespace wxl::ghost
+         //   c12 = brightness of the grayscale, z of the bottom of the model, 1 / height of the model (both 0 when unknown)
+         //   c13 = FlatCurvature (the sheen fades out below it: 0 = no such fade), debug flag (shows the fade as green = sheen, red = flat)
+         //   c14 = the sheen's color (rgb), and 1 when the effect has one (0: the default, the tint half way to white)
++        //   c15 = how the client blends this batch: x = 1 when the batch's own texture alpha is part of its opacity (alpha-blended, and additive with the
++        //         source alpha), y = 1 for an additive batch (its black is see-through: the grayscale is the brightest channel, with no floor, and the
++        //         sheen is held back where the texture is dark, so what the client left transparent stays transparent)
+         // With GHOST_FLAT defined (ps_2_a, which has the derivatives) the sheen is scaled by how much the surface curves: the change of the normal per unit of
+         // distance across the screen. A flat surface (a flag, a banner, a cloak seen flat) has none, so it gets no sheen, where a plain Fresnel would turn it
+         // uniformly white as soon as it faces away from the viewer.
+@@ -132,14 +137,17 @@ namespace wxl::ghost
+             "float4 cQ    : register(c12);\n"
+             "float4 cF    : register(c13);\n"
+             "float4 cR    : register(c14);\n"
++            "float4 cB    : register(c15);\n"
+             "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2, float3 n : TEXCOORD3, float3 p : TEXCOORD4) : COLOR0\n"
+             "{\n"
+             "    float4 t = tex2D(s0, uv);\n"
+             "    clip(t.a - cP.w);\n"
+             "    float lum = dot(t.rgb, float3(0.299, 0.587, 0.114));\n"
+-            "    float3 col = cTint.rgb * (0.3 + lum * cQ.x);\n"
++            "    float v = lerp(lum, max(t.r, max(t.g, t.b)), cB.y);\n"
++            "    float3 col = cTint.rgb * (lerp(0.3, 0.0, cB.y) + v * cQ.x);\n"
+             "    float ramp = (cP.z > 0.0) ? saturate(((h - cQ.y) * cQ.z) / cP.z) : 1.0;\n"
+             "    float r = pow(saturate(rim), max(cP.x, 0.1)) * cP.y;\n"
++            "    r *= lerp(1.0, saturate(v * 2.0), cB.y);\n"
+             "#ifdef GHOST_FLAT\n"
+             "    float3 dn1 = ddx(n); float3 dn2 = ddy(n); float3 dp1 = ddx(p); float3 dp2 = ddy(p);\n"
+             "    float curv = sqrt(dot(dn1, dn1) + dot(dn2, dn2)) / max(sqrt(dot(dp1, dp1) + dot(dp2, dp2)), 0.00001);\n"
+@@ -148,7 +156,7 @@ namespace wxl::ghost
+             "#endif\n"
+             "    float3 rc = lerp(lerp(cTint.rgb, float3(1.0, 1.0, 1.0), 0.5), cR.rgb, cR.w);\n"
+             "    col += rc * r;\n"
+-            "    float a = saturate((cTint.a + r) * ramp);\n"
++            "    float a = saturate((cTint.a + r) * ramp) * lerp(1.0, t.a, cB.x);\n"
+             "#ifdef GHOST_FLAT\n"
+             "    if (cF.y > 0.0) return float4(1.0 - sh, sh, 0.0, 1.0);\n"
+             "#endif\n"
+@@ -158,11 +166,13 @@ namespace wxl::ghost
+         // The pixel shader of the model underneath an effect with KeepModel 3: the batch's texture as it is, with the opacity the effects of the unit give it.
+         //   c11.w = alpha reference   c12.yz = z of the bottom of the model, 1 / height of the model (0 when unknown)
+         //   c13..c16 = up to four layers: weight (how far it has faded in), alpha, ramp fraction (0 = none); the opacity is 1 - sum weight * (1 - alpha * ramp)
++        //   c17.x = 1 when the batch's own texture alpha is part of its opacity (as c15.x of the pixel shader above)
+         const char* const kUnderHLSL =
+             "sampler2D s0 : register(s0);\n"
+             "float4 cP    : register(c11);\n"
+             "float4 cQ    : register(c12);\n"
+             "float4 cL[4] : register(c13);\n"
++            "float4 cB    : register(c17);\n"
+             "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2) : COLOR0\n"
+             "{\n"
+             "    float4 t = tex2D(s0, uv);\n"
+@@ -174,7 +184,7 @@ namespace wxl::ghost
+             "        float r = (cL[i].z > 0.0) ? saturate(hn / cL[i].z) : 1.0;\n"
+             "        o -= cL[i].x * (1.0 - cL[i].y * r);\n"
+             "    }\n"
+-            "    return float4(t.rgb, saturate(o));\n"
++            "    return float4(t.rgb, saturate(o) * lerp(1.0, t.a, cB.x));\n"
+             "}\n";
+ 
+         // What the bound vertex declaration carries, as far as the shader cares.
+@@ -269,9 +279,13 @@ namespace wxl::ghost
+     class Ghost final : public ev::EventScript
+     {
+     public:
++        // How the client blends the batch it is about to draw (read from the device in OnM2BatchDrawPre, where its state is set for that batch).
++        enum class Blend { Opaque, Alpha, Additive };
++
+         struct Options
+         {
+             bool  prepass = true;       // [Ghost] DepthPrepass
++            bool  blendModes = true;    // [Ghost] BlendModes: a batch the client blends is drawn blended the same way (additive stays additive)
+             bool  debug = false;        // [Ghost] Debug
+             float alphaRef = 0.35f;     // [Ghost] AlphaRef: texture alpha below this is cut out (fur, wings, hair cards)
+             float brightness = 1.0f;    // [Ghost] Brightness: how bright the grayscale is before the tint
+@@ -295,6 +309,7 @@ namespace wxl::ghost
+         void Reconfigure()
+         {
+             o_.prepass    = IniInt("DepthPrepass", 1) != 0;
++            o_.blendModes = IniInt("BlendModes", 1) != 0;
+             o_.debug      = IniInt("Debug", 0) != 0;
+             o_.alphaRef   = IniFloat("AlphaRef", 0.35f);
+             o_.brightness = IniFloat("Brightness", 1.0f);
+@@ -441,6 +456,20 @@ namespace wxl::ghost
+             return b;
+         }
+ 
++        // The client's blending of the batch about to draw: none (opaque, or alpha-tested), alpha (source alpha over the inverse), additive (the destination
++        // kept as it is). False for anything else (the multiplying modes of shadows and decals): those batches are left to the client.
++        static bool ReadBlend(IDirect3DDevice9* dev, Blend& cls, bool& srcAlpha)
++        {
++            DWORD on = 0, src = 0, dst = 0;
++            srcAlpha = false;
++            if (FAILED(dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &on))) return false;
++            if (!on) { cls = Blend::Opaque; return true; }
++            if (FAILED(dev->GetRenderState(D3DRS_SRCBLEND, &src)) || FAILED(dev->GetRenderState(D3DRS_DESTBLEND, &dst))) return false;
++            if (dst == D3DBLEND_ONE) { cls = Blend::Additive; srcAlpha = src == D3DBLEND_SRCALPHA; return true; }
++            if (dst == D3DBLEND_INVSRCALPHA) { cls = Blend::Alpha; srcAlpha = true; return true; }
++            return false;
++        }
++
+         // Before the client's own draw: note the batch (and take it over when one of its effects replaces the model), when it is a ghost's and everything for it is ready.
+         void OnPre(const ev::M2BatchDrawPreArgs& a)
+         {
+@@ -455,6 +484,19 @@ namespace wxl::ghost
+             VsEntry* vs = VertexShaderFor(dev);
+             if (!vs) return;
+ 
++            // how the client blends this batch: the layers are drawn the same way, so an additive mesh stays see-through where it is black
++            Blend cls = Blend::Opaque;
++            bool srcAlpha = false;
++            if (o_.blendModes && !ReadBlend(dev, cls, srcAlpha))
++            {
++                if (o_.debug && wxl::LogThrottle("ghost.blend", 4, 500)) wxl::LogCat(kLog, "a batch the client blends by multiplying (a shadow or decal) is left to the client");
++                return;
++            }
++            if (o_.debug && wxl::LogThrottle("ghost.blendkind", 6, 2000))
++                wxl::LogCat(kLog, "a ghost batch the client draws %s", cls == Blend::Additive ? (srcAlpha ? "additive, with the source alpha" : "additive, ignoring the source alpha") : (cls == Blend::Alpha ? "alpha-blended" : "opaque or alpha-tested"));
++            pendingBlend_ = cls;
++            pendingSrcAlpha_ = srcAlpha;
++
+             bool replaces = false, fades = false;
+             for (int i : layers)
+             {
+@@ -495,11 +537,22 @@ namespace wxl::ghost
+             dev->SetVertexShader(pendingVs_->vs);
+             dev->SetPixelShader(ps_);
+ 
++            // the client's own blending of this batch decides the layer's: an additive batch is added (what is black adds nothing, so it stays see-through),
++            // the others are blended over; the texture's alpha takes part in the opacity where the client's blending uses it
++            const Blend cls = pendingBlend_;
++            const bool additive = cls == Blend::Additive;
++            const bool blended = cls != Blend::Opaque;
++            const float blendParams[4] = { (cls == Blend::Alpha || (additive && pendingSrcAlpha_)) ? 1.0f : 0.0f, additive ? 1.0f : 0.0f, 0.0f, 0.0f };
++            // a blended batch is not cut out by the alpha reference (its soft edges are the point), and writes no depth in the depth-only pass (what it
++            // draws where it is see-through must not hide what is behind it)
++            const float alphaRef = blended ? 0.0f : o_.alphaRef;
++            const bool prepass = o_.prepass && !blended;
++
+             dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+             dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+             dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+             dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+-            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
++            dev->SetRenderState(D3DRS_DESTBLEND, additive ? D3DBLEND_ONE : D3DBLEND_INVSRCALPHA);
+             dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+ 
+             const D3DPRIMITIVETYPE prim = static_cast<D3DPRIMITIVETYPE>(a.primType);
+@@ -537,13 +590,14 @@ namespace wxl::ghost
+                 for (int i : layers) if (states_[i].keepModel == WXL_GHOST_KEEP_FADE) wantsUnder = true;
+                 if (wantsUnder)
+                 {
+-                    const float ub[2][4] = { { 0.0f, 0.0f, 0.0f, o_.alphaRef }, { 0.0f, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f } };
++                    const float ub[2][4] = { { 0.0f, 0.0f, 0.0f, alphaRef }, { 0.0f, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f } };
+                     dev->SetPixelShader(psUnder_);
+                     dev->SetPixelShaderConstantF(11, &ub[0][0], 2);
+                     dev->SetPixelShaderConstantF(13, &lay[0][0], 4);
++                    dev->SetPixelShaderConstantF(17, blendParams, 1);
+                     dev->SetRenderState(D3DRS_DEPTHBIAS, bias0);
+                     dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slope0);
+-                    if (o_.prepass)
++                    if (prepass)
+                     {
+                         // depth only first: one layer of the model per pixel, as with the effects that replace it
+                         dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+@@ -566,7 +620,7 @@ namespace wxl::ghost
+                 const bool sheen = st.type == WXL_GHOST_TYPE_FRESNEL && pendingVs_->shape.normal;
+                 const float psParams[3][4] = {
+                     { ArgbChannel(st.colorArgb, 16), ArgbChannel(st.colorArgb, 8), ArgbChannel(st.colorArgb, 0), st.alpha },
+-                    { st.fresnelPower, sheen ? st.fresnelIntensity : 0.0f, b.ok ? st.ramp : 0.0f, o_.alphaRef },
++                    { st.fresnelPower, sheen ? st.fresnelIntensity : 0.0f, b.ok ? st.ramp : 0.0f, alphaRef },
+                     { o_.brightness, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f },
+                 };
+                 dev->SetPixelShaderConstantF(kPsTintReg, &psParams[0][0], 3);
+@@ -574,6 +628,7 @@ namespace wxl::ghost
+                 dev->SetPixelShaderConstantF(13, flatParams, 1);
+                 const float sheenColor[4] = { ArgbChannel(st.fresnelColorArgb, 16), ArgbChannel(st.fresnelColorArgb, 8), ArgbChannel(st.fresnelColorArgb, 0), st.fresnelColorArgb ? 1.0f : 0.0f };
+                 dev->SetPixelShaderConstantF(14, sheenColor, 1);
++                dev->SetPixelShaderConstantF(15, blendParams, 1);
+ 
+                 if (st.keepModel)
+                 {
+@@ -589,7 +644,7 @@ namespace wxl::ghost
+                     dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slope0);
+                 }
+ 
+-                if (!st.keepModel && o_.prepass && firstReplace)
++                if (!st.keepModel && prepass && firstReplace)
+                 {
+                     // depth only: the nearest layer of the batch is what the color pass then keeps
+                     dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+@@ -635,6 +690,8 @@ namespace wxl::ghost
+         void*    pendingModel_ = nullptr;
+         const std::vector<int>* pendingLayers_ = nullptr;
+         VsEntry* pendingVs_ = nullptr;
++        Blend    pendingBlend_ = Blend::Opaque;
++        bool     pendingSrcAlpha_ = false;
+         uint32_t frameDraws_ = 0;
+         bool     diagnosed_ = false;
+         uint64_t iniStamp_ = 0;
+diff --git a/Engine/Source/WXLModules/Ghost/README.md b/Engine/Source/WXLModules/Ghost/README.md
+index 2e57c89..e629b2e 100644
+--- a/Engine/Source/WXLModules/Ghost/README.md
++++ b/Engine/Source/WXLModules/Ghost/README.md
+@@ -17,6 +17,7 @@ the module instead of by the client, batch by batch.
+ [Ghost]
+ Enabled=1            ; 0 = the module does not load (needs a restart)
+ KeepModel=1          ; the default of an effect that leaves the KeepModel column of VisualEffectsExtra.csv empty: 1 = the normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is see-through); 3 = as 1, and the model underneath takes the same alpha and ramp, eased in and out with the effect
++BlendModes=1         ; 1 = a batch the client blends is drawn blended the same way (additive stays additive: its black stays see-through); 0 = every batch as alpha-blended
+ DepthPrepass=1       ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (only for the effects that replace the model)
+ AlphaRef=0.35        ; texture alpha below this is cut out (fur, wings and hair cards)
+ Brightness=1.0       ; how bright the grayscale texture is before the tint
+@@ -49,7 +50,13 @@ fade, and move `FlatCurvature` until the flags are red and what should shine is
+ * The batches of one model are drawn in the client's order: one that is drawn before the one in front of it blends under it. The depth pass keeps one layer
+   inside each batch only.
+ * A batch with several texture layers is drawn once per layer, so it is a little more opaque than the rest.
+-* Textures with a soft alpha channel are cut out at `AlphaRef` rather than blended.
++* **Blend modes.** The module reads how the client is about to blend each batch and draws its layers the same way (`BlendModes=1`). An **additive** batch (a glow, a
++  flame, a magic aura on a mesh: the client adds it, so its black adds nothing) is added too: its texture's brightest channel, tinted, goes in with the opacity of the
++  effect and its ramp, with no floor, and the sheen is held back where the texture is dark, so what was see-through stays see-through. An **alpha-blended** batch takes its
++  texture's alpha as part of the opacity, so soft edges stay soft. Neither is cut out at `AlphaRef`, and neither writes depth in the depth-only pass (what it draws where it
++  is see-through must not hide what is behind it). Opaque and alpha-tested batches (most of the body) are as before. A batch the client blends by **multiplying** (shadows and
++  decals) is left to the client untouched. `BlendModes=0` is the old behavior: everything alpha-blended, additive meshes included. Set `Debug=1` to see in the log which kind
++  of batch the module meets.
+ * The model's own shadow and the unit outline (`wxl_outline`) are not changed by it.
+ * The sheen needs normals in the vertex format, and the fade needs the model's bounding box; without them the batch is drawn without the sheen or without the fade.
+ * The vertex shader repeats what the client's does for M2 models, from the client's source: the bone palette from register `c31` (three registers a bone, up to 75 bones: `c31` to `c255`, so the shader keeps no constants of its own in that range), the
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+index 770ed2e..7a6e43f 100644
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -161,6 +161,8 @@ KeepModel=1
+ ; 1 = the unit's normal look stays and the effect is blended over it: where the effect is faded (the ramp from the bottom, the fade in and out,
+ ; the hand-over to another effect) the normal model shows, and the effect grows out of it. 0 = the effect replaces the model, so what is faded is see-through.
+ ; 3 = as 1, and the model underneath takes the same alpha and ramp as the effect, eased in when it starts and back to normal when it ends
++BlendModes=1
++; 1 = a batch the client blends additively or by alpha is drawn that way (an additive mesh stays see-through where it is black); 0 = every batch alpha-blended, as before
+ DepthPrepass=1
+ ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (only for effects with KeepModel 0)
+ AlphaRef=0.35
+diff --git a/README.md b/README.md
+index 0ad932b..827bf49 100644
+--- a/README.md
++++ b/README.md
+@@ -296,7 +296,7 @@ whether it **replaces** the unit's model or is blended **over** it, and the colo
+ | `FadeMs`, `DurationMs` | fade in and out; how long a cast effect lasts |
+ | `KeepModel` | `0` the effect replaces the model (what is faded is see-through); `1` the model stays and the effect is blended over it; `3` as 1, and the model underneath takes the same alpha and ramp, eased in as the effect starts and back to normal as it ends (the module draws that model itself, unlit). Empty = `[Ghost] KeepModel` |
+ 
+-Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
++Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `BlendModes` (1: a batch the client blends additively or by alpha is drawn blended the same way, so an additive mesh stays see-through where it is black; 0 = every batch as alpha-blended), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
+ out on surfaces that curve less than this, 1 / yards, such as flags; 0 = off), `FlatDebug` (0: paints the fade, green = sheen, red = flat, to tune `FlatCurvature`), `FresnelPower` (3.0) and
+ `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and it leaves the models to the client
+ when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
+@@ -498,18 +498,24 @@ weights, `WxlGhostState::fade`, add up to at most 1 and the alpha already carrie
+ **Keeping or replacing the model** is per layer, `WxlGhostState::keepModel`. In `OnM2BatchDrawPre` the client's own draw is stopped when any layer of the unit replaces the model (`0`) or
+ asks for the model underneath to follow it (`3`); otherwise it runs and the layers are blended over it. A layer that keeps the model draws with no depth write and a small depth
+ bias toward the viewer (the sign following the client's depth function) so it does not fight the draw under it; a layer that replaces it restores the client's depth state, and the first
+-of them does the depth-only pass first when `DepthPrepass=1`. For `3` the module draws the model itself first (`kUnderHLSL`: the texture as it is, with the opacity
++of them does the depth-only pass first when `DepthPrepass=1` (only for opaque and alpha-tested batches). For `3` the module draws the model itself first (`kUnderHLSL`: the texture as it is, with the opacity
+ `1 - sum(weight * (1 - alpha * ramp))` over the unit's mode-3 layers, at most four), so the model eases into the effect's alpha and ramp as it fades in and back as it fades
+ out, and the overlay is drawn over it as with `1`. That model is unlit (the client's own shaders are not reproduced), and without its shader the batch is left to the client. The
+ device state is saved and put back with `d3d9guard::ScopedDeviceState`. Whatever fails (no shaders, a shader that does not compile, no state block) leaves the batch to the client: the
+ draw is only skipped after everything for it exists. `[Ghost] Debug=1` logs the vertex format, the projection and bone constants of the first ghost batch, and the model height it
+ found; `FlatDebug=1` paints the sheen's fade instead of the effect.
+ 
++**Blend modes** (`BlendModes=1`): `OnPre` reads the batch's `D3DRS_ALPHABLENDENABLE` / `SRCBLEND` / `DESTBLEND` from the device, where the client has set them for that batch, and
++classifies it: destination `ONE` is additive (`Blend::Additive`, with whether the source alpha is used), destination `INVSRCALPHA` is alpha (`Blend::Alpha`), blending off is opaque, anything else (the multiplying
++modes) is left to the client. The layers are then drawn with `SRCALPHA` / `ONE` for an additive batch (so a black texel adds nothing: the pixel shader takes the brightest channel as the grayscale, with no 0.3 floor, and
++multiplies the sheen by it) or `SRCALPHA` / `INVSRCALPHA` otherwise; the texture's alpha multiplies the opacity for an alpha batch and for an additive one that uses the source alpha (`c15` of the pixel shader, `c17` of the
++KeepModel 3 one); the alpha reference is 0 for a blended batch and it writes no depth in the depth-only pass.
++
+ **The API's shape.** `WxlGhostEffect` (the library) and `WxlGhostState` (what `ghostStates` answers) grow by fields at the end (`keepModel`, `fresnelColorArgb`, and in the state
+ `fade`), so the core and the modules that use them are built together.
+ 
+ Limits: the batches of a model draw in the client's order, so one drawn before the one in front of it blends under it (the depth pass only keeps one layer **within** a batch);
+-a batch with several texture layers is drawn once per layer; textures with a soft alpha are cut at `AlphaRef` instead of blended; the model's own shadow and the unit
++a batch with several texture layers is drawn once per layer; batches the client blends by multiplying (shadows, decals) are left to the client; the model's own shadow and the unit
+ outline are not changed; the curvature test is a screen-space estimate, so a flag that ripples a lot may need a higher `FlatCurvature`. The vertex shader assumes the constant layout above,
+ read from the source: `Debug=1` is how to confirm it on a given client.
+ 

@@ -17,6 +17,7 @@ the module instead of by the client, batch by batch.
 [Ghost]
 Enabled=1            ; 0 = the module does not load (needs a restart)
 KeepModel=1          ; the default of an effect that leaves the KeepModel column of VisualEffectsExtra.csv empty: 1 = the normal model stays and the effect is blended over it; 0 = the effect replaces the model (what is faded is see-through); 3 = as 1, and the model underneath takes the same alpha and ramp, eased in and out with the effect
+BlendModes=1         ; 1 = a batch the client blends is drawn blended the same way (additive stays additive: its black stays see-through); 0 = every batch as alpha-blended
 DepthPrepass=1       ; 1 = a depth-only pass first, so a batch shows one layer where the model folds over itself (only for the effects that replace the model)
 AlphaRef=0.35        ; texture alpha below this is cut out (fur, wings and hair cards)
 Brightness=1.0       ; how bright the grayscale texture is before the tint
@@ -49,7 +50,13 @@ fade, and move `FlatCurvature` until the flags are red and what should shine is 
 * The batches of one model are drawn in the client's order: one that is drawn before the one in front of it blends under it. The depth pass keeps one layer
   inside each batch only.
 * A batch with several texture layers is drawn once per layer, so it is a little more opaque than the rest.
-* Textures with a soft alpha channel are cut out at `AlphaRef` rather than blended.
+* **Blend modes.** The module reads how the client is about to blend each batch and draws its layers the same way (`BlendModes=1`). An **additive** batch (a glow, a
+  flame, a magic aura on a mesh: the client adds it, so its black adds nothing) is added too: its texture's brightest channel, tinted, goes in with the opacity of the
+  effect and its ramp, with no floor, and the sheen is held back where the texture is dark, so what was see-through stays see-through. An **alpha-blended** batch takes its
+  texture's alpha as part of the opacity, so soft edges stay soft. Neither is cut out at `AlphaRef`, and neither writes depth in the depth-only pass (what it draws where it
+  is see-through must not hide what is behind it). Opaque and alpha-tested batches (most of the body) are as before. A batch the client blends by **multiplying** (shadows and
+  decals) is left to the client untouched. `BlendModes=0` is the old behavior: everything alpha-blended, additive meshes included. Set `Debug=1` to see in the log which kind
+  of batch the module meets.
 * The model's own shadow and the unit outline (`wxl_outline`) are not changed by it.
 * The sheen needs normals in the vertex format, and the fade needs the model's bounding box; without them the batch is drawn without the sheen or without the fade.
 * The vertex shader repeats what the client's does for M2 models, from the client's source: the bone palette from register `c31` (three registers a bone, up to 75 bones: `c31` to `c255`, so the shader keeps no constants of its own in that range), the

@@ -1,0 +1,531 @@
+diff --git a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+index ad6a89c..6dc8cbe 100644
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -486,6 +486,10 @@ typedef struct WxlSpellVisualPlay
+ #define WXL_GHOST_KEEP_REPLACE  0u    /* the effect replaces the model */
+ #define WXL_GHOST_KEEP_OVERLAY  1u    /* the model stays, the effect is blended over it */
+ #define WXL_GHOST_KEEP_FADE     3u    /* overlay, and the model underneath follows the effect's alpha and ramp, as far as the effect has faded in (2 is not assigned) */
++/* Which batches of a unit's model tree a WxlGhostState layer is for. A unit that is not mounted, or has no mount-only effect, only has WXL_GHOST_SCOPE_ALL layers. */
++#define WXL_GHOST_SCOPE_ALL     0u    /* every batch of the tree (mount, rider, gear) */
++#define WXL_GHOST_SCOPE_MOUNT   1u    /* only the batches of the root model: the mount (a mounted unit with a mount-only effect) */
++#define WXL_GHOST_SCOPE_RIDER   2u    /* every batch of the tree but the root model: the rider and the gear (the same unit, the layers its mount-only effects leave alone) */
+ typedef struct WxlGhostEffect
+ {
+     uint32_t id;                /* the effect's id (VisualEffectsExtra.csv) */
+@@ -505,6 +509,9 @@ typedef struct WxlGhostEffect
+     uint32_t colorCycleArgb[3]; /* the three colors of that round, 0xAARRGGBB */
+     uint32_t fresnelColorShiftMs;       /* the same for the sheen (only when fresnelColorArgb is set; else the sheen follows the shifting tint) */
+     uint32_t fresnelColorCycleArgb[3];
++    /* Appended: 0 = the effect is on the whole unit (mount, rider and gear); 1 = only on the unit's mount, where it takes priority over the other effects of the unit
++       (it never touches the rider or the gear, and does nothing while the unit is not mounted). A core without this field treats the effect as 0. */
++    uint32_t mountOnly;
+ } WxlGhostEffect;
+ /* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
+  * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model
+@@ -522,6 +529,7 @@ typedef struct WxlGhostState
+     float       fade;           /* the layer's weight on the unit, 0..1 (how far it has faded in or out, and its share while one effect hands over to another): alpha is the
+                                    effect's own alpha times this. Appended: read it only from a core that has it (it is in every core that has WXL_GHOST_KEEP_FADE) */
+     uint32_t    fresnelColorArgb;   /* the effect's fresnelColorArgb: 0 = the default, the tint half way to white */
++    uint32_t    scope;              /* WXL_GHOST_SCOPE_*: which batches of the unit the layer is for. Appended: read it only from a core that has it */
+ } WxlGhostState;
+ /* A visible unit that carries an aura of one of the asked spells. */
+ typedef struct WxlGhostAuraHolder
+diff --git a/Engine/Source/WXLApi/GhostHost.cpp b/Engine/Source/WXLApi/GhostHost.cpp
+index e13890f..e8afcfd 100644
+--- a/Engine/Source/WXLApi/GhostHost.cpp
++++ b/Engine/Source/WXLApi/GhostHost.cpp
+@@ -52,6 +52,13 @@ namespace wxl::api::ghosthost
+             return model;
+         }
+ 
++        // True when the unit is on a mount: its model hangs on another one (the mount's).
++        bool Mounted(CGUnit_C* unit)
++        {
++            CM2Model* model = unit ? unit->GetObjectModel() : nullptr;
++            return model && model->m_attachParent;
++        }
++
+         struct AuraScan
+         {
+             const uint32_t*     spells;
+@@ -103,13 +110,22 @@ namespace wxl::api::ghosthost
+         uint32_t count = 0;
+         for (uint32_t i = 0; i < n; ++i)
+         {
+-            const void* root = RootModel(Unit(shown[i].unit));
++            CGUnit_C* unit = Unit(shown[i].unit);
++            const void* root = RootModel(unit);
+             if (!root) continue;                                   // not visible (or no model yet): nothing to draw this frame
++            // a unit with a mount-only effect has two sets of layers (see GhostTable::Shown): for the mount and for the rider and gear while it is mounted; with no
++            // mount there is nothing for a mount-only effect to be on, and the unit shows what its ordinary effects give it
++            uint32_t scope = shown[i].scope;
++            if (scope != WXL_GHOST_SCOPE_ALL && !Mounted(unit))
++            {
++                if (scope == WXL_GHOST_SCOPE_MOUNT) continue;
++                scope = WXL_GHOST_SCOPE_ALL;
++            }
+             const WxlGhostEffect& fx = *shown[i].fx;
+             // a color that shifts over time is worked out here, for this frame, from how long the effect has been on the unit
+             const uint32_t tint = fx.colorShiftMs ? ShiftedColor(fx.colorCycleArgb, fx.colorShiftMs, shown[i].ageMs) : fx.colorArgb;
+             const uint32_t sheen = fx.fresnelColorShiftMs ? ShiftedColor(fx.fresnelColorCycleArgb, fx.fresnelColorShiftMs, shown[i].ageMs) : fx.fresnelColorArgb;
+-            out[count++] = { root, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen };
++            out[count++] = { root, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen, scope };
+         }
+         return count;
+     }
+diff --git a/Engine/Source/WXLApi/GhostTable.h b/Engine/Source/WXLApi/GhostTable.h
+index f778599..6528dff 100644
+--- a/Engine/Source/WXLApi/GhostTable.h
++++ b/Engine/Source/WXLApi/GhostTable.h
+@@ -20,7 +20,11 @@ namespace wxl::api
+         /// One layer of what shows on one unit at a moment: the effect and its weight (0..1), which is how far it has faded in or out, cut down to
+         /// what the layers drawn after it leave. A unit's layers come oldest first and their weights add up to at most 1: the rest is the unit's
+         /// own, normal look. While one effect hands over to another the two are both there, one growing as the other shrinks.
+-        struct Shown { uint64_t unit; const WxlGhostEffect* fx; float fade; uint32_t ageMs; };     // ageMs: since the entry began on the unit (what a shifting color is measured from)
++        /// `scope` (WXL_GHOST_SCOPE_*) says which batches of the unit's model tree the layer is for. A unit with no mount-only effect showing has its layers in
++        /// scope ALL. A unit with one has two sets: RIDER (what the unit's ordinary effects give the rider and the gear) and MOUNT (the mount-only effects, which
++        /// take their share first, then the ordinary ones with what is left); the host is the one that knows whether the unit is mounted, and uses the sets as
++        /// its own: mounted, MOUNT goes to the mount and RIDER to the rider and the gear; not mounted, RIDER is the whole unit and MOUNT is dropped.
++        struct Shown { uint64_t unit; const WxlGhostEffect* fx; float fade; uint32_t ageMs; uint32_t scope; };     // ageMs: since the entry began on the unit (what a shifting color is measured from)
+ 
+         void SetEffects(const WxlGhostEffect* effects, uint32_t count)
+         {
+@@ -62,12 +66,12 @@ namespace wxl::api
+                     e.end = end; e.released = 0; e.hold = 0;
+                 }
+                 else e.end = end;
+-                HoldOthers(unit, token, fadeIn, nowMs);
++                HoldOthers(unit, token, effectId, fadeIn, nowMs);
+                 return true;
+             }
+             if (m_entries.size() >= kMaxEntries) return false;
+             m_entries.push_back({ unit, token, effectId, nowMs, end, 0, 0, ++m_seq });
+-            HoldOthers(unit, token, fadeIn, nowMs);
++            HoldOthers(unit, token, effectId, fadeIn, nowMs);
+             return true;
+         }
+ 
+@@ -77,9 +81,10 @@ namespace wxl::api
+                 if (e.unit == unit && e.token == token && !e.released)
+                 {
+                     e.released = nowMs ? nowMs : 1u;
+-                    // an effect that started after this one and is still fading in takes over from it: this one stays until that is done
++                    // an effect of the same kind (mount-only or not) that started after this one and is still fading in takes over from it: this one stays until
++                    // that is done
+                     for (const Entry& n : m_entries)
+-                        if (n.unit == unit && &n != &e && Newer(n, e)) Extend(e.hold, n.start + FadeMsOf(n.effect));
++                        if (n.unit == unit && &n != &e && Newer(n, e) && MountOnlyOf(n.effect) == MountOnlyOf(e.effect)) Extend(e.hold, n.start + FadeMsOf(n.effect));
+                 }
+         }
+ 
+@@ -87,6 +92,9 @@ namespace wxl::api
+         /// takes as much as it has faded in; what is left goes to the entry before it, and so on, so the layers of a unit add up to 1 (or less
+         /// when the effects themselves fade to nothing) whatever hands over to what, and the unit is never left bare in between. The layers of
+         /// a unit come oldest first, which is the order to draw them in.
++        /// Mount-only effects (WxlGhostEffect::mountOnly) are a second kind on the same unit: for the mount they come before the ordinary ones, whenever they
++        /// started (they are the first to take their share, the ordinary effects get what is left, so one fading in hands the mount over to it and one fading
++        /// out hands it back), and the ordinary ones are all the rider and the gear get. See Shown::scope.
+         uint32_t Resolve(uint32_t nowMs, Shown* out, uint32_t max)
+         {
+             m_entries.erase(std::remove_if(m_entries.begin(), m_entries.end(), [&](const Entry& e) { return Finished(e, nowMs); }), m_entries.end());
+@@ -98,20 +106,18 @@ namespace wxl::api
+             {
+                 std::vector<size_t>& idx = kv.second;
+                 std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return Newer(m_entries[a], m_entries[b]); });   // newest first
+-                const uint32_t first = n;
+-                float remaining = 1.0f;
+-                for (size_t i : idx)
++                std::vector<size_t> whole, mount;       // the ordinary effects, and the mount-only ones
++                for (size_t i : idx) (MountOnlyOf(m_entries[i].effect) ? mount : whole).push_back(i);
++
++                if (!AnyVisible(mount, nowMs))
+                 {
+-                    if (remaining <= 0.0f || n >= max) break;
+-                    const Entry& e = m_entries[i];
+-                    auto fx = m_fx.find(e.effect);
+-                    if (fx == m_fx.end()) continue;
+-                    const float w = std::min(Fade(e, fx->second.fadeMs, nowMs), remaining);
+-                    if (w <= 0.0f) continue;
+-                    remaining -= w;
+-                    out[n++] = { e.unit, &fx->second, w, nowMs - e.start };
++                    n = Layers(whole, WXL_GHOST_SCOPE_ALL, nowMs, out, n, max);
++                    continue;
+                 }
+-                std::reverse(out + first, out + n);
++                n = Layers(whole, WXL_GHOST_SCOPE_RIDER, nowMs, out, n, max);
++                std::vector<size_t> top = mount;        // the mount: the mount-only effects take their share first, the ordinary ones what is left
++                top.insert(top.end(), whole.begin(), whole.end());
++                n = Layers(top, WXL_GHOST_SCOPE_MOUNT, nowMs, out, n, max);
+             }
+             return n;
+         }
+@@ -126,6 +132,41 @@ namespace wxl::api
+         struct Entry { uint64_t unit; uint32_t token, effect, start, end, released, hold; uint64_t seq; };
+         static constexpr uint32_t kRetired = 0xFFFFFFFFu;     // the token of what a source's earlier effect becomes when the source takes another one
+ 
++        bool MountOnlyOf(uint32_t effectId) const { auto it = m_fx.find(effectId); return it != m_fx.end() && it->second.mountOnly != 0; }
++
++        // true when one of the entries has something showing at `nowMs`
++        bool AnyVisible(const std::vector<size_t>& order, uint32_t nowMs) const
++        {
++            for (size_t i : order)
++            {
++                const Entry& e = m_entries[i];
++                auto fx = m_fx.find(e.effect);
++                if (fx != m_fx.end() && Fade(e, fx->second.fadeMs, nowMs) > 0.0f) return true;
++            }
++            return false;
++        }
++
++        // The entries in `order` (the one that takes its share first, first) as layers: each takes as much as it has faded in out of what is left, from 1.
++        // Appended to `out` from `n`, oldest first (the order to draw them in); returns the new count.
++        uint32_t Layers(const std::vector<size_t>& order, uint32_t scope, uint32_t nowMs, Shown* out, uint32_t n, uint32_t max) const
++        {
++            const uint32_t first = n;
++            float remaining = 1.0f;
++            for (size_t i : order)
++            {
++                if (remaining <= 0.0f || n >= max) break;
++                const Entry& e = m_entries[i];
++                auto fx = m_fx.find(e.effect);
++                if (fx == m_fx.end()) continue;
++                const float w = std::min(Fade(e, fx->second.fadeMs, nowMs), remaining);
++                if (w <= 0.0f) continue;
++                remaining -= w;
++                out[n++] = { e.unit, &fx->second, w, nowMs - e.start, scope };
++            }
++            std::reverse(out + first, out + n);
++            return n;
++        }
++
+         uint32_t FadeMsOf(uint32_t effectId) const { auto it = m_fx.find(effectId); return it == m_fx.end() ? 0u : it->second.fadeMs; }
+         uint32_t FadeMs(const Entry& e) const { return FadeMsOf(e.effect); }
+ 
+@@ -134,11 +175,13 @@ namespace wxl::api
+             if (!hold || static_cast<int32_t>(until - hold) > 0) hold = until ? until : 1u;
+         }
+ 
+-        // a new entry came: every other entry of the unit is kept until it has faded in (it matters once they are ended)
+-        void HoldOthers(uint64_t unit, uint32_t token, uint32_t fadeIn, uint32_t nowMs)
++        // a new entry came: every other entry of the unit of the same kind (mount-only or not: the two kinds do not hand over to each other, so an ordinary
++        // effect that ends is not kept waiting for a mount-only one to fade in) is kept until it has faded in (it matters once they are ended)
++        void HoldOthers(uint64_t unit, uint32_t token, uint32_t effectId, uint32_t fadeIn, uint32_t nowMs)
+         {
++            const bool mo = MountOnlyOf(effectId);
+             for (Entry& e : m_entries)
+-                if (e.unit == unit && e.token != token) Extend(e.hold, nowMs + fadeIn);
++                if (e.unit == unit && e.token != token && MountOnlyOf(e.effect) == mo) Extend(e.hold, nowMs + fadeIn);
+         }
+ 
+         // the moment the entry stops being wanted: its duration, or the release, whichever came first, and not before what holds it (0 = not yet)
+diff --git a/Engine/Source/WXLModules/Ghost/Ghost.cpp b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+index 3fe56e1..fc86b3f 100644
+--- a/Engine/Source/WXLModules/Ghost/Ghost.cpp
++++ b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+@@ -347,15 +347,22 @@ namespace wxl::ghost
+             return cur;
+         }
+ 
+-        // The layers (indices into states_, oldest first) of the unit a model belongs to: empty when it has no effect.
++        // The layers (indices into states_, oldest first) of the unit a model belongs to: empty when it has no effect. A layer with a scope is for the root
++        // model of the unit (the mount) or for the rest of its tree (the rider, the gear) only: a mount-only effect leaves the rider alone.
+         const std::vector<int>& FindStates(void* model)
+         {
+             auto it = match_.find(model);
+             if (it != match_.end()) return it->second;
+             std::vector<int> found;
+             const void* root = RootOf(model);
++            const bool isRoot = root == model;
+             for (uint32_t i = 0; i < count_; ++i)
+-                if (states_[i].model == root) found.push_back(static_cast<int>(i));
++            {
++                if (states_[i].model != root) continue;
++                const uint32_t scope = states_[i].scope;
++                if ((scope == WXL_GHOST_SCOPE_MOUNT && !isRoot) || (scope == WXL_GHOST_SCOPE_RIDER && isRoot)) continue;
++                found.push_back(static_cast<int>(i));
++            }
+             return match_.emplace(model, std::move(found)).first->second;
+         }
+ 
+@@ -620,7 +627,7 @@ namespace wxl::ghost
+             // `saved` puts the whole device state back as this scope ends
+         }
+ 
+-        static constexpr uint32_t kMaxStates = 64;
++        static constexpr uint32_t kMaxStates = 128;      // a mounted unit with a mount-only effect has two sets of layers
+         WxlGhostState states_[kMaxStates] = {};
+         uint32_t count_ = 0;
+         bool     active_ = false;
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+index 151d66b..3ba8270 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -382,6 +382,7 @@ namespace wxl::spellvisualextra
+                     e.fadeMs = r.fadeMs;
+                     e.durationMs = r.durationMs;
+                     e.keepModel = r.keepModel < 0 ? defKeep : static_cast<uint32_t>(r.keepModel);
++                    e.mountOnly = r.mountOnly ? 1u : 0u;
+                     out.push_back(e);
+                 }
+             Api()->ghostSetEffects(out.empty() ? nullptr : out.data(), static_cast<uint32_t>(out.size()));
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+index e724231..fad684f 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -174,6 +174,7 @@ translucent, in one color, with an unlit sheen on its edges, fading toward the b
+ | `FadeMs` | The effect fades in over this time when it starts and out when it ends. Empty = no fade. |
+ | `DurationMs` | For a **cast** effect (which has no natural end): how long it lasts. Empty = 3000. The other moments last as long as the cast, channel or aura. |
+ | `KeepModel` | `0`: the effect **replaces** the unit's model, so what is faded (the ramp from the bottom, the fade in and out) is see-through. `1`: the normal model **stays** and the effect is blended over it, so what is faded shows the normal look. Empty = `[Ghost] KeepModel` (1). `3`: as `1`, and the model underneath **follows the effect**: it takes the same `StateTransparency` and `AlphaRampUp`, applied gradually as the effect fades in (`FadeMs`) and returned gradually to its normal look as it fades out. While one effect hands over to another and the two disagree, the normal model is hidden for as long as one of them replaces it. `2` is not assigned. For `3` the module draws the model itself (the client's draw is stopped), with its texture only: the client's own lighting is not applied to it while the effect is on. |
++| `MountOnly` | The last column. `0` or empty: the effect is on the **whole unit** (mount, rider and gear). `1`: the effect is on the unit's **mount only**: the rider and the gear are not touched (they keep their own effects), and on the mount it **has priority** over the unit's other effects: it takes its share first (as it fades in, `FadeMs`) and the other effects get what is left, whenever they started, and the mount goes back to them as it fades out. Other effects on the **rider** are not affected by it, and neither are mounts of other units. Does nothing while the unit is not mounted (it waits, and shows when the unit mounts). Only a mount-only effect takes priority over a mount-only one, the newest first, as ordinary effects do among themselves. |
+ 
+ **Shifting colors.** With `ColorLevel` (or `FresnelColorLevel`) at -1 the effect's color is not one level of the `ParticleColor.dbc` row but all three, which the core
+ blends between over time: level 0 to level 1 to level 2 and back to level 0, a whole round taking `ColorShiftTime` (`FresnelColorShiftTime`) milliseconds, each leg a
+@@ -187,11 +188,13 @@ or `0x` numbers; a bad cell is read as empty and named in `WXL.log`; `FresnelPow
+ of range are brought back (and said). A row of `SpellVisualExtra.csv` is kept when any of its kit, projectile **or effect** cells is filled in.
+ 
+ **Who gets it.** `Caster...` is the casting unit; `Target...` is the unit the same-named kit goes on (the cast's target, every unit hit, the channel's
+-target). The effect applies to the **whole unit**, its model tree: a mounted player's mount, rider and gear all become the ghost. The two `State` columns
++target). The effect applies to the **whole unit**, its model tree: a mounted player's mount, rider and gear all become the ghost (an effect with `MountOnly` 1 is on the mount only). The two `State` columns
+ follow **auras**: every visible unit with an aura of the spell gets `TargetStateEffect`, and whoever cast that aura gets `CasterStateEffect` for as
+ long as some visible unit still has it (looked at four times a second; the auras of units that are not visible are not known to the client).
+ **Several effects on one unit:** the one that started last shows, and the one before it comes back when that ends; effects do not blend. A unit
+-has one ghost state at a time. `Own`, `Others`, `Enabled` and `MaxTargets` apply as for the kits (`Own` and `Others` not to the `State` columns).
++has one ghost state at a time. **Mount-only effects** (`MountOnly` 1) are a second kind on the same unit: the **mount** shows the newest mount-only effect, ahead of
++the ordinary ones (which come back on it when it ends), and the **rider and the gear** show the newest ordinary effect, as if there were no mount-only effect at all. An
++effect that ends is not kept waiting for one of the other kind to fade in. `Own`, `Others`, `Enabled` and `MaxTargets` apply as for the kits (`Own` and `Others` not to the `State` columns).
+ 
+ An unknown effect id (not in `VisualEffectsExtra.csv`) draws nothing and is logged. `[SpellVisualExtra] Effects=0` turns all the effects off.
+ 
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
+index 33d168d..9a164e8 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
+@@ -26,16 +26,21 @@
+ #                    over it (what is faded shows the normal look), 3 = as 1, and the model underneath takes the same alpha and ramp, easing in when the
+ #                    effect starts and back to normal when it ends (drawn by the module, unlit: the client's lighting is not applied to it);
+ #                    empty = [Ghost] KeepModel (1)
++# MountOnly          0 or empty = the effect is on the whole unit (mount, rider and gear); 1 = only on the unit's MOUNT: the rider and the gear are not touched
++#                    (their own effects stay), and on the mount it comes ahead of the unit's other effects (it takes its share first, they get what is left, so it fades
++#                    in over them and gives the mount back when it ends). Does nothing while the unit is not mounted. Always the last column.
+ #
+ # Examples (the color ids are placeholders, replace them), written out in full, one cell for every column below:
+-#   1;45;60;9001;1;;;1;3;1.5;400;;;;;;
++#   1;45;60;9001;1;;;1;3;1.5;400;;;;;;;
+ #       a spirit: 45% opaque above, fading out over the lower 60% of the model, the middle color of ParticleColor 9001, with the sheen
+-#   2;30;0;9002;0;;;0;;;250;;;;;;
++#   2;30;0;9002;0;;;0;;;250;;;;;;;
+ #       a plain translucent tint, no ramp, no sheen
+-#   3;60;80;9003;2;;;1;2;2;300;1500;;;;;
++#   3;60;80;9003;2;;;1;2;2;300;1500;;;;;;
+ #       a flash of 1.5 seconds (as a Cast effect), the end color of ParticleColor 9003
+-#   4;45;60;9004;-1;;6000;1;3;1.5;400;;;9005;-1;;3000
++#   4;45;60;9004;-1;;6000;1;3;1.5;400;;;9005;-1;;3000;
+ #       a spirit whose tint shifts start -> middle -> end -> start of ParticleColor 9004 over 6 seconds, the sheen over 3 seconds through ParticleColor 9005
+-#   5;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000
++#   5;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;
+ #       only the sheen shifts: a steady tint with a sheen that goes round the three colors of ParticleColor 9006 every 2 seconds
+-ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;ColorShiftTime;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot;FresnelColorShiftTime
++#   6;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;1
++#       the same look, but only on the mount: a mounted unit's mount gets it (ahead of its other effects), the rider and the gear keep theirs
++ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;ColorShiftTime;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot;FresnelColorShiftTime;MountOnly
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
+index 4943df6..3fcdf99 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
+@@ -31,6 +31,7 @@ namespace wxl::spellvisualextra
+         int32_t  fresnelColorLevel = 0;  // FresnelColorLevel: 0 start, 1 middle, 2 end color of the row; -1 = shifts through the three
+         uint32_t fresnelColorSlot  = 0;  // FresnelColorSlot: 0..2, which of the row's three color slots
+         uint32_t fresnelColorShiftMs = 0;    // FresnelColorShiftTime: with FresnelColorLevel -1, the time of a whole round, in ms
++        uint32_t mountOnly    = 0;       // MountOnly: 0 = the effect is on the whole unit; 1 = only on its mount, ahead of the unit's other effects there (the rider and the gear are not touched)
+     };
+ 
+     using EffectTable = std::unordered_map<uint32_t, EffectRow>;
+@@ -71,10 +72,10 @@ namespace wxl::spellvisualextra
+ 
+         // the cells in the order of a file with no header; the two ...ShiftTime columns come right after the ...ColorSlot ones
+         enum Cell { kId, kTransparency, kRampUp, kColor, kColorLevel, kColorSlot, kColorShift, kType, kFresnelPower, kFresnelIntensity, kFade, kDuration, kKeep,
+-                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kCellCount };
++                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kMountOnly, kCellCount };
+         static const char* const kNames[kCellCount] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "ColorShiftTime", "EffectType",
+                                                         "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel",
+-                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime" };
++                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime", "MountOnly" };
+         int col[kCellCount];                                                     // the cell each is in, -1 = no column
+         for (int i = 0; i < kCellCount; ++i) col[i] = i;
+         char delim = 0;
+@@ -176,6 +177,16 @@ namespace wxl::spellvisualextra
+             readLevel(kFresnelColorLevel, row.fresnelColorLevel);
+             readUInt(kFresnelColorSlot, row.fresnelColorSlot);
+             readUInt(kFresnelColorShift, row.fresnelColorShiftMs);
++            {
++                const std::string c = cell(col[kMountOnly]);
++                if (!c.empty())
++                {
++                    uint32_t v = 0;
++                    if (!csv::ParseUInt(c, v)) problem(lineNo, "MountOnly '" + c + "' is not a whole number: read as empty");
++                    else if (v > 1) problem(lineNo, "MountOnly " + std::to_string(v) + " is not 0 or 1: read as empty");
++                    else row.mountOnly = v;
++                }
++            }
+ 
+             // keep the values to what the renderer takes
+             if (row.transparency == 0) row.transparency = 100;
+diff --git a/README.md b/README.md
+index 827bf49..d8c9f14 100644
+--- a/README.md
++++ b/README.md
+@@ -295,6 +295,7 @@ whether it **replaces** the unit's model or is blended **over** it, and the colo
+ | `EffectType`, `FresnelPower`, `FresnelIntensity` | 1 adds the sheen; how tight it hugs the edges; how bright it is |
+ | `FadeMs`, `DurationMs` | fade in and out; how long a cast effect lasts |
+ | `KeepModel` | `0` the effect replaces the model (what is faded is see-through); `1` the model stays and the effect is blended over it; `3` as 1, and the model underneath takes the same alpha and ramp, eased in as the effect starts and back to normal as it ends (the module draws that model itself, unlit). Empty = `[Ghost] KeepModel` |
++| `MountOnly` | the last column: `0`/empty the effect is on the whole unit; `1` only on its mount, ahead of the unit's other effects there (the rider and the gear keep theirs; nothing while the unit is not mounted) |
+ 
+ Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `BlendModes` (1: a batch the client blends additively or by alpha is drawn blended the same way, so an additive mesh stays see-through where it is black; 0 = every batch as alpha-blended), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
+ out on surfaces that curve less than this, 1 / yards, such as flags; 0 = off), `FlatDebug` (0: paints the fade, green = sheen, red = flat, to tune `FlatCurvature`), `FresnelPower` (3.0) and
+@@ -511,6 +512,12 @@ modes) is left to the client. The layers are then drawn with `SRCALPHA` / `ONE`
+ multiplies the sheen by it) or `SRCALPHA` / `INVSRCALPHA` otherwise; the texture's alpha multiplies the opacity for an alpha batch and for an additive one that uses the source alpha (`c15` of the pixel shader, `c17` of the
+ KeepModel 3 one); the alpha reference is 0 for a blended batch and it writes no depth in the depth-only pass.
+ 
++**Mount-only effects** (`MountOnly` column of `VisualEffectsExtra.csv`, `WxlGhostEffect::mountOnly`): `GhostTable::Resolve` keeps them apart from the ordinary effects of the unit. While one
++shows, the unit has two sets of layers (`WxlGhostState::scope`): `MOUNT`, where the mount-only effects take their share first and the ordinary effects get what is left, and `RIDER`, the ordinary
++effects alone. `ghosthost::States` knows whether the unit is mounted (its model hangs on another one): then `MOUNT` is for the mount and `RIDER` for the rider and the gear; if not, `MOUNT` is dropped and
++`RIDER` becomes the whole unit (`ALL`). The renderer's `FindStates` takes the layers of a batch by its scope: a `MOUNT` layer for the root model of the tree only, a `RIDER` one for the rest of it.
++Every other batch rule (blend modes, `KeepModel`) is per layer and unchanged. The models attached to the mount itself (not the rider) count as the rest of the tree.
++
+ **The API's shape.** `WxlGhostEffect` (the library) and `WxlGhostState` (what `ghostStates` answers) grow by fields at the end (`keepModel`, `fresnelColorArgb`, and in the state
+ `fade`), so the core and the modules that use them are built together.
+ 
+diff --git a/Tools/WxlModuleTest/ghost_table_test.cpp b/Tools/WxlModuleTest/ghost_table_test.cpp
+index 3a04834..d4549f9 100644
+--- a/Tools/WxlModuleTest/ghost_table_test.cpp
++++ b/Tools/WxlModuleTest/ghost_table_test.cpp
+@@ -10,10 +10,10 @@ using wxl::api::GhostTable;
+ static int g_fail = 0;
+ static void Check(bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++g_fail; }
+ 
+-static WxlGhostEffect Fx(uint32_t id, float alpha, uint32_t fade, uint32_t type = 0)
++static WxlGhostEffect Fx(uint32_t id, float alpha, uint32_t fade, uint32_t type = 0, uint32_t mountOnly = 0)
+ {
+     WxlGhostEffect e = {};
+-    e.id = id; e.alpha = alpha; e.fadeMs = fade; e.type = type; e.colorArgb = 0xFF336699u;
++    e.id = id; e.alpha = alpha; e.fadeMs = fade; e.type = type; e.colorArgb = 0xFF336699u; e.mountOnly = mountOnly;
+     return e;
+ }
+ 
+@@ -136,6 +136,94 @@ int main()
+         Check(ShiftedColor(lv, 3000, 4000000000u) != 0u, "a very large age does not overflow");
+     }
+ 
++    std::printf("mount-only effects\n");
++    {
++        // 1: ordinary, no fade   2: ordinary, no fade   7: mount-only, fades in over 1000 ms   8: mount-only, no fade
++        WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.6f, 0), Fx(7, 0.9f, 1000, 0, 1), Fx(8, 0.8f, 0, 0, 1) };
++        t.Clear();
++        t.SetEffects(fx, 4);
++        auto count = [&](uint32_t n, uint32_t scope) { uint32_t c = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == scope) ++c; return c; };
++        auto sum = [&](uint32_t n, uint32_t scope) { float s = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == scope) s += shown[i].fade; return s; };
++
++        t.Apply(900, 1, 1, 0, 70000);
++        uint32_t n = t.Resolve(70000, shown, 8);
++        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL && shown[0].fx->id == 1, "no mount-only effect: one layer, for the whole unit");
++
++        t.Apply(900, 2, 7, 0, 71000);             // a mount-only effect begins, fading in; the ordinary one began earlier
++        n = t.Resolve(71000, shown, 8);
++        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL, "at its very first moment it has nothing showing yet: the unit is still whole");
++        n = t.Resolve(71500, shown, 8);
++        Check(count(n, WXL_GHOST_SCOPE_RIDER) == 1 && count(n, WXL_GHOST_SCOPE_MOUNT) == 2, "fading in: the rider set has the ordinary effect, the mount set has both");
++        Check(sum(n, WXL_GHOST_SCOPE_RIDER) > 0.999f && sum(n, WXL_GHOST_SCOPE_RIDER) < 1.001f, "the rider and the gear keep their whole effect");
++        {
++            float mo = 0, ord = 0;
++            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) (shown[i].fx->mountOnly ? mo : ord) += shown[i].fade;
++            Check(mo > 0.49f && mo < 0.51f && ord > 0.49f && ord < 0.51f, "on the mount the mount-only effect takes its half, the ordinary one has what is left");
++        }
++        {
++            // the mount's layers are drawn oldest first, the mount-only one last (on top)
++            uint32_t last = 0; bool found = false;
++            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) { last = i; found = true; }
++            Check(found && shown[last].fx->mountOnly == 1, "and it is drawn last on the mount");
++        }
++        n = t.Resolve(72000, shown, 8);
++        Check(count(n, WXL_GHOST_SCOPE_MOUNT) == 1 && shown[count(n, WXL_GHOST_SCOPE_RIDER)].fx->mountOnly == 1 && sum(n, WXL_GHOST_SCOPE_MOUNT) > 0.999f, "faded in: the mount has the mount-only effect alone");
++        Check(count(n, WXL_GHOST_SCOPE_RIDER) == 1 && sum(n, WXL_GHOST_SCOPE_RIDER) > 0.999f, "and the rider still has the ordinary effect");
++
++        // priority is not about which started last: an ordinary effect that starts later does not take the mount
++        t.Apply(900, 3, 2, 0, 73000);
++        n = t.Resolve(73500, shown, 8);
++        bool mountIsMo = false, riderIsNew = false;
++        for (uint32_t i = 0; i < n; ++i)
++        {
++            if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) mountIsMo = shown[i].fx->mountOnly == 1 && shown[i].fade > 0.999f;
++            if (shown[i].scope == WXL_GHOST_SCOPE_RIDER) riderIsNew = shown[i].fx->id == 2 && shown[i].fade > 0.999f;
++        }
++        Check(mountIsMo && riderIsNew, "an ordinary effect that starts later takes the rider, but the mount stays with the mount-only one");
++
++        // among mount-only effects the newest wins, like ordinary ones
++        t.Apply(900, 4, 8, 0, 74000);
++        n = t.Resolve(74100, shown, 8);
++        bool mountNewest = false;
++        for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT && shown[i].fx->mountOnly) mountNewest = shown[i].fx->id == 8 && shown[i].fade > 0.999f;
++        Check(mountNewest && count(n, WXL_GHOST_SCOPE_MOUNT) == 1, "among mount-only effects the one that started last takes the mount");
++
++        // ending: the mount gets the ordinary effect back, the rider never noticed
++        t.Release(900, 4, 75000);
++        t.Release(900, 2, 75000);
++        n = t.Resolve(75500, shown, 8);          // effect 8 has no fade and is gone; effect 7 fades out over 1000 ms, half of it left
++        {
++            float mo = 0, ord = 0;
++            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) (shown[i].fx->mountOnly ? mo : ord) += shown[i].fade;
++            Check(mo > 0.49f && mo < 0.51f && ord > 0.49f && ord < 0.51f, "fading out: the mount is handed back to the ordinary effect as the mount-only one goes");
++        }
++        n = t.Resolve(76000, shown, 8);
++        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL && shown[0].fx->id == 2 && shown[0].fade > 0.999f, "faded out: the unit is whole again, with its newest ordinary effect");
++        t.Release(900, 3, 76100); t.Release(900, 1, 76100);
++        Check(t.Resolve(76200, shown, 8) == 0, "and it ends with the rest");
++    }
++    {
++        // a unit with only a mount-only effect: the mount set only, nothing for the rider
++        t.Clear();
++        t.Apply(901, 1, 8, 0, 80000);
++        const uint32_t n = t.Resolve(80000, shown, 8);
++        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_MOUNT, "a unit with only a mount-only effect has a mount layer and nothing for the rider");
++    }
++    {
++        // the two kinds do not hold each other: an ordinary effect that ends is not kept waiting for a mount-only one that is fading in
++        WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(7, 0.9f, 1000, 0, 1) };
++        t.Clear(); t.SetEffects(fx, 2);
++        t.Apply(902, 1, 1, 0, 90000);
++        t.Apply(902, 2, 7, 0, 90000);             // fades in over 1000 ms
++        t.Release(902, 1, 90100);                 // the ordinary one ends: it has no fade of its own
++        const uint32_t n = t.Resolve(90200, shown, 8);
++        bool ordinaryGone = true;
++        for (uint32_t i = 0; i < n; ++i) if (!shown[i].fx->mountOnly) ordinaryGone = false;
++        Check(ordinaryGone, "an ordinary effect that ends is gone at once, not held by a mount-only one fading in");
++    }
++    t.Clear();
++    { WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.8f, 1000, WXL_GHOST_TYPE_FRESNEL) }; t.SetEffects(fx, 2); }
++
+     std::printf("units and limits\n");
+     t.Clear();
+     t.Apply(1, 1, 1, 0, 40000); t.Apply(2, 1, 1, 0, 40000); t.Apply(3, 1, 1, 0, 40000);
+diff --git a/Tools/WxlModuleTest/visual_effects_csv_test.cpp b/Tools/WxlModuleTest/visual_effects_csv_test.cpp
+index 20e8fe0..035277d 100644
+--- a/Tools/WxlModuleTest/visual_effects_csv_test.cpp
++++ b/Tools/WxlModuleTest/visual_effects_csv_test.cpp
+@@ -60,6 +60,16 @@ int main()
+     n = ParseEffects("Name;StateTransparency\n1;30\n", t, prob);
+     Check(n == 0 && prob.find("no ID column") != std::string::npos, "a header with no ID column ignores the file");
+ 
++    std::printf("MountOnly\n");
++    n = ParseEffects("ID;StateTransparency;MountOnly\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n", t, prob);
++    Check(n == 5 && t[1].mountOnly == 1 && t[2].mountOnly == 0 && t[3].mountOnly == 0, "MountOnly 1 is mount-only, 0 and empty are the whole unit");
++    Check(t[4].mountOnly == 0 && prob.find("MountOnly 2 is not 0 or 1") != std::string::npos, "2 is not a flag: read as empty, and said");
++    Check(t[5].mountOnly == 0 && prob.find("MountOnly 'x'") != std::string::npos, "text is read as empty, and named");
++    n = ParseEffects("ID;StateTransparency\n1;50\n", t, prob);
++    Check(n == 1 && t[1].mountOnly == 0, "a file with no MountOnly column: the whole unit");
++    n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1\n", t, prob);
++    Check(n == 1 && t[1].mountOnly == 1 && t[1].fresnelColorShiftMs == 2500, "no header: MountOnly comes right after FresnelColorShiftTime, as the last column");
++
+     std::printf("SpellVisualExtra.csv effect columns\n");
+     RowTable r;
+     n = ParseSidecar("ID;TargetPrecastKit;ProjectileFlags;CasterPrecastEffect;CasterCastEffect;CasterChannelEffect;CasterStateEffect;TargetPrecastEffect;TargetCastEffect;TargetChannelEffect;TargetStateEffect\n"
