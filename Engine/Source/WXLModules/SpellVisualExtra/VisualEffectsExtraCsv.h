@@ -32,8 +32,8 @@ namespace wxl::spellvisualextra
         int32_t  fresnelColorLevel = 0;  // FresnelColorLevel: 0 start, 1 middle, 2 end color of the row; -1 = shifts through the three
         uint32_t fresnelColorSlot  = 0;  // FresnelColorSlot: 0..2, which of the row's three color slots
         uint32_t fresnelColorShiftMs = 0;    // FresnelColorShiftTime: with FresnelColorLevel -1, the time of a whole round, in ms
-        std::string overlayTexture;          // OverlayTexture: a .blp the client can open, an environment map added over the shell (additive); empty = none
-        float overlayIntensity = 1.0f;       // OverlayIntensity: how bright it is added (1 = as in the file)
+        std::string overlayTexture;          // OverlayTexture: a .blp the client can open, taking the place of the model's own environment maps; empty = none
+        float overlayIntensity = 1.0f;       // OverlayIntensity: how bright it is (1 = as in the file)
         float overlayScrollX = 0.0f;         // OverlayScrollX / Y: the texture moves over the surface, in texture lengths per second (either sign)
         float overlayScrollY = 0.0f;
         uint32_t mountOnly    = 0;       // MountOnly: 0 = the effect is on the whole unit; 1 = only on its mount, ahead of the unit's other effects there (the rider and the gear are not touched)

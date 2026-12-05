@@ -36,6 +36,12 @@
 //   * its own pixel shader: the batch's texture as grayscale, tinted, the sheen added unlit on what faces away from the camera, alpha ramped.
 //   * a depth-only pass first, so a batch shows one layer even where the model folds over itself (the batches of a model are still drawn in the
 //     order the client draws them: one that is drawn before the one in front of it blends under it).
+// Environment textures (OverlayTexture of VisualEffectsExtra.csv): the effect does not add a texture, it takes the place of the model's own environment maps. The
+// core names the texture units of each batch that are environment-mapped (ghostBatchEnvUnits, read off the batch's shader id). On such a unit the effect's
+// texture is read by the direction the surface faces (the view-space normal, as a sphere map is) and moved by the scroll offsets: in the layers, a unit 0
+// environment map is the batch's texture (grayscale and tint as always, at the intensity), a unit 1 one is added to the layer's color; in the model underneath
+// (KeepModel 3), the unit 0 one is its texture; and in the client's own draw (KeepModel 1, [Ghost] EnvSwapModel=1) the texture on that stage is the
+// effect's for the draw, the scroll put on its texture matrix, everything put back after it. A batch with no environment map is left as it is.
 // Everything the draw changes is put back from a state block. If the client is not drawing M2 models with its vertex shaders, or anything
 // the module needs cannot be made, it does nothing and the models draw as they always did.
 
@@ -72,6 +78,8 @@ namespace wxl::ghost
         // The vertex shader therefore has no constants of its own: what the fade needs goes to the pixel shader.
         constexpr int kProjReg = 2, kBoneReg = 31, kMaxBones = 75, kBoneRegs = kMaxBones * 3;
         constexpr int kPsTintReg = 10;
+        // ghostBatchEnvUnits: the batch's texture units that are environment maps (wxl_api.h)
+        constexpr uint32_t kEnvUnit0 = 1u, kEnvUnit1 = 2u, kEnvMatrixStage1 = 16u;
         static_assert(kBoneReg + kBoneRegs <= 256, "the bone palette must fit the vs_2_0 constant file");
 
         int IniInt(const char* key, int def)
@@ -120,8 +128,13 @@ namespace wxl::ghost
         }
 
         // The pixel shader: the batch's texture as grayscale, tinted; the sheen on top, unlit; the alpha with the ramp toward the bottom.
+        // With GHOST_ENV defined (a second compile of the same source, used for the batches that have an environment map and an effect texture):
+        //   c18 = x: 1 when unit 0 is an environment map (s0 is then the effect's texture, read by the normal instead of the batch's coordinates),
+        //         y, z: the texture's scroll offsets, w: 1 when unit 1 is an environment map (s1 is the effect's texture, added to the color)
+        //   c19.x = the intensity (brightness of the texture)
         //   c10 = tint (rgb) and opacity (a)   c11 = Fresnel power, Fresnel intensity, ramp fraction (0 = none), alpha reference
-        //   c12 = brightness of the grayscale, z of the bottom of the model, 1 / height of the model (both 0 when unknown)
+        //   c12 = brightness of the grayscale, z of the bottom of the model, 1 / height of the model (both 0 when unknown), w = 1 when the effect has no color:
+        //         the batch's texture is kept as it is (no grayscale, no tint); the sheen, the opacity and the ramp are the effect's all the same
         //   c13 = FlatCurvature (the sheen fades out below it: 0 = no such fade), debug flag (shows the fade as green = sheen, red = flat)
         //   c14 = the sheen's color (rgb), and 1 when the effect has one (0: the default, the tint half way to white)
         //   c15 = how the client blends this batch: x = 1 when the batch's own texture alpha is part of its opacity (alpha-blended, and additive with the
@@ -140,13 +153,24 @@ namespace wxl::ghost
             "float4 cF    : register(c13);\n"
             "float4 cR    : register(c14);\n"
             "float4 cB    : register(c15);\n"
+            "#ifdef GHOST_ENV\n"
+            "sampler2D s1 : register(s1);\n"
+            "float4 cE    : register(c18);\n"
+            "float4 cS    : register(c19);\n"
+            "#endif\n"
             "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2, float3 n : TEXCOORD3, float3 p : TEXCOORD4) : COLOR0\n"
             "{\n"
+            "#ifdef GHOST_ENV\n"
+            "    float2 ev = float2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5) + cE.yz;\n"
+            "    float4 t = tex2D(s0, lerp(uv, ev, cE.x));\n"
+            "    t.rgb *= lerp(1.0, cS.x, cE.x);\n"
+            "#else\n"
             "    float4 t = tex2D(s0, uv);\n"
+            "#endif\n"
             "    clip(t.a - cP.w);\n"
             "    float lum = dot(t.rgb, float3(0.299, 0.587, 0.114));\n"
             "    float v = lerp(lum, max(t.r, max(t.g, t.b)), cB.y);\n"
-            "    float3 col = cTint.rgb * (lerp(0.3, 0.0, cB.y) + v * cQ.x);\n"
+            "    float3 col = lerp(cTint.rgb * (lerp(0.3, 0.0, cB.y) + v * cQ.x), t.rgb, cQ.w);\n"
             "    float ramp = (cP.z > 0.0) ? saturate(((h - cQ.y) * cQ.z) / cP.z) : 1.0;\n"
             "    float r = pow(saturate(rim), max(cP.x, 0.1)) * cP.y;\n"
             "    r *= lerp(1.0, saturate(v * 2.0), cB.y);\n"
@@ -158,6 +182,9 @@ namespace wxl::ghost
             "#endif\n"
             "    float3 rc = lerp(lerp(cTint.rgb, float3(1.0, 1.0, 1.0), 0.5), cR.rgb, cR.w);\n"
             "    col += rc * r;\n"
+            "#ifdef GHOST_ENV\n"
+            "    col += tex2D(s1, ev).rgb * (cS.x * cE.w);\n"
+            "#endif\n"
             "    float a = saturate((cTint.a + r) * ramp);\n"
             "    float ta = lerp(1.0, t.a, cB.x);\n"
             "    a = (cB.z > 0.0) ? (a * ta) / max(1.0 - (1.0 - ta) * a, 0.0001) : a * ta;\n"
@@ -171,15 +198,29 @@ namespace wxl::ghost
         //   c11.w = alpha reference   c12.yz = z of the bottom of the model, 1 / height of the model (0 when unknown)
         //   c13..c16 = up to four layers: weight (how far it has faded in), alpha, ramp fraction (0 = none); the opacity is 1 - sum weight * (1 - alpha * ramp)
         //   c17.x = 1 when the batch's own texture alpha is part of its opacity (as c15.x of the pixel shader above)
+        // With GHOST_ENV defined: c18 = x: 1 when unit 0 is an environment map (s0 is the effect's texture, read by the normal), y, z: scroll offsets;
+        //   c19.x = intensity
         const char* const kUnderHLSL =
             "sampler2D s0 : register(s0);\n"
             "float4 cP    : register(c11);\n"
             "float4 cQ    : register(c12);\n"
             "float4 cL[4] : register(c13);\n"
             "float4 cB    : register(c17);\n"
+            "#ifdef GHOST_ENV\n"
+            "float4 cE    : register(c18);\n"
+            "float4 cS    : register(c19);\n"
+            "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2, float3 n : TEXCOORD3) : COLOR0\n"
+            "#else\n"
             "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2) : COLOR0\n"
+            "#endif\n"
             "{\n"
+            "#ifdef GHOST_ENV\n"
+            "    float2 ev = float2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5) + cE.yz;\n"
+            "    float4 t = tex2D(s0, lerp(uv, ev, cE.x));\n"
+            "    t.rgb *= lerp(1.0, cS.x, cE.x);\n"
+            "#else\n"
             "    float4 t = tex2D(s0, uv);\n"
+            "#endif\n"
             "    clip(t.a - cP.w);\n"
             "    float hn = (h - cQ.y) * cQ.z;\n"
             "    float o = 1.0;\n"
@@ -189,28 +230,6 @@ namespace wxl::ghost
             "        o -= cL[i].x * (1.0 - cL[i].y * r);\n"
             "    }\n"
             "    return float4(t.rgb, saturate(o) * lerp(1.0, t.a, cB.x));\n"
-            "}\n";
-
-        // The pixel shader of an effect's overlay texture (WxlGhostEffect::overlayTexture): an environment map, added over the shell. The texture is looked up by the
-        // direction the surface faces (the view-space normal: its x and y, the way a sphere map is read), moved by the scroll offsets, and what it gives is added to
-        // the picture (the draw is blended ONE / ONE, so black adds nothing). The batch's own texture (s0) only says where the surface is: its alpha cuts the same pixels
-        // as the shell's (c11.w), and for an alpha-blended batch it is the weight (c17.x), so the overlay stays on what the client draws.
-        //   s0 = the batch's texture   s1 = the overlay texture (wrapping)
-        //   c11 = brightness (the layer's fade in it), U offset, V offset, alpha reference   c12 = ramp fraction (0 = none), z of the bottom of the model, 1 / height
-        const char* const kOverlayHLSL =
-            "sampler2D s0 : register(s0);\n"
-            "sampler2D s1 : register(s1);\n"
-            "float4 cO : register(c11);\n"
-            "float4 cR : register(c12);\n"
-            "float4 cB : register(c17);\n"
-            "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float h : TEXCOORD2, float3 n : TEXCOORD3) : COLOR0\n"
-            "{\n"
-            "    float4 t = tex2D(s0, uv);\n"
-            "    clip(t.a - cO.w);\n"
-            "    float2 e = float2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5) + cO.yz;\n"
-            "    float ramp = (cR.x > 0.0) ? saturate(((h - cR.y) * cR.z) / cR.x) : 1.0;\n"
-            "    float w = ramp * lerp(1.0, t.a, cB.x);\n"
-            "    return float4(tex2D(s1, e).rgb * (cO.x * w), 1.0);\n"
             "}\n";
 
         // What the bound vertex declaration carries, as far as the shader cares.
@@ -311,6 +330,8 @@ namespace wxl::ghost
         struct Options
         {
             bool  prepass = true;       // [Ghost] DepthPrepass
+            bool  overlayAdd = false;   // [Ghost] OverlayMode=1: the effect's texture is an additive layer of the effect (fresnel included) instead of replacing the environment maps
+            bool  envSwapModel = true;  // [Ghost] EnvSwapModel: the client's own draw of a batch gets the effect's texture on its environment-mapped units too
             bool  blendModes = true;    // [Ghost] BlendModes: a batch the client blends is drawn blended the same way (additive stays additive)
             bool  meshAlpha = true;     // [Ghost] MeshAlpha (needs BlendModes): alpha is judged as the client uses it, across all the materials of a mesh
             bool  debug = false;        // [Ghost] Debug
@@ -337,6 +358,8 @@ namespace wxl::ghost
         {
             o_.prepass    = IniInt("DepthPrepass", 1) != 0;
             o_.blendModes = IniInt("BlendModes", 1) != 0;
+            o_.envSwapModel = IniInt("EnvSwapModel", 1) != 0;
+            o_.overlayAdd   = IniInt("OverlayMode", 0) == 1;
             o_.meshAlpha  = IniInt("MeshAlpha", 1) != 0;
             o_.debug      = IniInt("Debug", 0) != 0;
             o_.alphaRef   = IniFloat("AlphaRef", 0.35f);
@@ -370,8 +393,11 @@ namespace wxl::ghost
             SafeRelease(ps_);
             SafeRelease(psUnder_);
             psUnderFailed_ = false;
-            SafeRelease(psOverlay_);
-            psOverlayFailed_ = false;
+            SafeRelease(psEnv_);
+            psEnvFailed_ = false;
+            SafeRelease(psUnderEnv_);
+            psUnderEnvFailed_ = false;
+            RestoreNativeEnv(false);
             for (auto& kv : vs_) SafeRelease(kv.second.vs);
             vs_.clear();
             psFailed_ = false;
@@ -465,23 +491,133 @@ namespace wxl::ghost
             return true;
         }
 
-        bool EnsureOverlayShader(IDirect3DDevice9* dev)
+        // The pixel shader with the environment swap compiled in (GHOST_ENV): the same source, so everything else it does is the plain shader's. Made when the first
+        // batch with an environment map and an effect texture needs it; if it cannot be made those batches are drawn with the plain one, as before.
+        bool EnsureEnvShader(IDirect3DDevice9* dev)
         {
-            if (psOverlay_) return true;
-            if (psOverlayFailed_) return false;
-            ID3DBlob* code = Compile(kOverlayHLSL, "ps_2_0", "ghost.overlay.ps");
+            if (psEnv_) return true;
+            if (psEnvFailed_) return false;
+            ID3DBlob* code = nullptr;
+            if (flatOk_) code = Compile(std::string("#define GHOST_ENV 1\n#define GHOST_FLAT 1\n") + kPixelHLSL, "ps_2_a", "ghost.env.ps");
+            if (!code) code = Compile(std::string("#define GHOST_ENV 1\n") + kPixelHLSL, "ps_2_0", "ghost.env.ps");
             if (code)
             {
-                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &psOverlay_);
+                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &psEnv_);
                 code->Release();
             }
-            if (!psOverlay_)
+            if (!psEnv_)
             {
-                psOverlayFailed_ = true;
-                wxl::LogCat(kLog, "the pixel shader of the overlay texture could not be made: effects have no overlay");
+                psEnvFailed_ = true;
+                wxl::LogCat(kLog, "the pixel shader of the environment textures could not be made: effects do not swap the environment maps of the model");
                 return false;
             }
             return true;
+        }
+
+        bool EnsureUnderEnvShader(IDirect3DDevice9* dev)
+        {
+            if (psUnderEnv_) return true;
+            if (psUnderEnvFailed_) return false;
+            ID3DBlob* code = Compile(std::string("#define GHOST_ENV 1\n") + kUnderHLSL, "ps_2_0", "ghost.under.env.ps");
+            if (code)
+            {
+                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &psUnderEnv_);
+                code->Release();
+            }
+            if (!psUnderEnv_)
+            {
+                psUnderEnvFailed_ = true;
+                wxl::LogCat(kLog, "the pixel shader of the model underneath with environment textures could not be made: its environment maps stay the model's");
+                return false;
+            }
+            return true;
+        }
+
+        // The layer of the unit whose texture the client's own draw is given: of those that have one, the one that has faded in the furthest (the newest on a tie).
+        const WxlGhostState* EnvSource(const std::vector<int>& layers) const
+        {
+            const WxlGhostState* best = nullptr;
+            for (int i : layers)
+            {
+                const WxlGhostState& st = states_[i];
+                if (!st.overlayTexture || !(st.overlayIntensity > 0.0f) || !(st.fade > 0.0f)) continue;
+                if (!best || st.fade >= best->fade) best = &st;
+            }
+            return best;
+        }
+
+        // The client's own draw of a batch, with the effect's texture on the stages of its environment maps: the texture and its wrapping, and the scroll put on the
+        // client's texture matrix of that stage (c6 + 2 * stage, two rows: the translation is the last column). RestoreNativeEnv puts all of it back after the draw.
+        // The rule of wxl_d3d9_guard.hpp: the client's device may not answer a Get, so everything needed to undo the change is read first and every read is checked;
+        // if one failed nothing is changed (the scroll alone needs its constants: without them the texture is swapped and does not move).
+        void SwapNativeEnv(IDirect3DDevice9* dev, uint32_t units, const WxlGhostState& src)
+        {
+            RestoreNativeEnv();
+            IDirect3DBaseTexture9* sel = static_cast<IDirect3DBaseTexture9*>(src.overlayTexture);
+            const bool scroll = src.overlayU != 0.0f || src.overlayV != 0.0f;
+            bool ok = true;
+            for (int u = 0; u < 2 && ok; ++u)
+            {
+                if (!(units & (1u << u))) continue;
+                NativeSwap::Unit& s = swap_.unit[u];
+                ok = SUCCEEDED(dev->GetTexture(u, &s.tex)) && SUCCEEDED(dev->GetSamplerState(u, D3DSAMP_ADDRESSU, &s.addrU)) &&
+                     SUCCEEDED(dev->GetSamplerState(u, D3DSAMP_ADDRESSV, &s.addrV));
+                s.set = ok;
+                if (ok && scroll)
+                {
+                    NativeSwap::Matrix& m = swap_.matrix[u];
+                    m.reg = 6u + 2u * ((u == 0 && (units & kEnvMatrixStage1)) ? 1u : static_cast<uint32_t>(u));
+                    m.set = SUCCEEDED(dev->GetVertexShaderConstantF(m.reg, m.old, 2));
+                }
+            }
+            if (!ok)
+            {
+                for (int u = 0; u < 2; ++u) { SafeRelease(swap_.unit[u].tex); swap_.unit[u].set = false; swap_.matrix[u].set = false; }
+                if (wxl::LogThrottle("ghost.envread", 3, 2000)) wxl::LogCat(kLog, "the device did not answer a read of the stage state: the model's own environment maps are left as they are");
+                return;
+            }
+            swap_.dev = dev;
+            for (int u = 0; u < 2; ++u)
+            {
+                if (!swap_.unit[u].set) continue;
+                dev->SetTexture(u, sel);
+                dev->SetSamplerState(u, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+                dev->SetSamplerState(u, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+                NativeSwap::Matrix& m = swap_.matrix[u];
+                if (m.set)
+                {
+                    float rows[8];
+                    std::memcpy(rows, m.old, sizeof(rows));
+                    rows[3] += src.overlayU;
+                    rows[7] += src.overlayV;
+                    dev->SetVertexShaderConstantF(m.reg, rows, 2);
+                }
+            }
+            swap_.active = true;
+        }
+
+        // `put` false: the device is gone, only let go of what was held.
+        void RestoreNativeEnv(bool put = true)
+        {
+            if (!swap_.active) return;
+            IDirect3DDevice9* dev = swap_.dev;
+            for (int u = 0; u < 2; ++u)
+            {
+                NativeSwap::Unit& s = swap_.unit[u];
+                if (s.set && put && dev)
+                {
+                    dev->SetTexture(u, s.tex);
+                    dev->SetSamplerState(u, D3DSAMP_ADDRESSU, s.addrU);
+                    dev->SetSamplerState(u, D3DSAMP_ADDRESSV, s.addrV);
+                }
+                SafeRelease(s.tex);
+                s.set = false;
+                NativeSwap::Matrix& m = swap_.matrix[u];
+                if (m.set && put && dev) dev->SetVertexShaderConstantF(m.reg, m.old, 2);
+                m.set = false;
+            }
+            swap_.active = false;
+            swap_.dev = nullptr;
         }
 
         bool EnsureUnderShader(IDirect3DDevice9* dev)
@@ -558,7 +694,9 @@ namespace wxl::ghost
         // Before the client's own draw: note the batch (and take it over when one of its effects replaces the model), when it is a ghost's and everything for it is ready.
         void OnPre(const ev::M2BatchDrawPreArgs& a)
         {
+            RestoreNativeEnv();          // what a draw whose OnBatch never came left changed
             pendingModel_ = nullptr;
+            pendingEnv_ = 0;
             if (!count_ || !a.device || !a.model || !a.skip) return;
             const std::vector<int>& layers = FindStates(a.model);
             if (layers.empty()) return;
@@ -596,6 +734,12 @@ namespace wxl::ghost
                 replaces = true;                          // the module draws the model itself, with the alpha
             }
             if (replaces) *a.skip = 1;   // an effect replaces the client's draw: OnM2BatchDraw follows and draws it (else the client's draw stays under it)
+
+            // the batch's environment maps (the core reads them off its shader id). The client's own draw, where it is not stopped, is given the effect's texture on them
+            const WxlApi* api = wxl::module::Api();
+            pendingEnv_ = WXL_API_HAS(api, ghostBatchEnvUnits) && api->ghostBatchEnvUnits ? api->ghostBatchEnvUnits() : 0;
+            if (pendingEnv_ && !replaces && o_.envSwapModel && !o_.overlayAdd)
+                if (const WxlGhostState* src = EnvSource(layers)) SwapNativeEnv(dev, pendingEnv_, *src);
             pendingModel_ = a.model;
             pendingLayers_ = &layers;
             pendingVs_ = vs;
@@ -604,6 +748,7 @@ namespace wxl::ghost
         // After the native draw (skipped when an effect replaces the model): the same draw, as a ghost layer per effect the unit has.
         void OnBatch(const ev::M2BatchDrawArgs& a)
         {
+            RestoreNativeEnv();          // the client's draw is done: its textures, wrapping and texture matrix are as it set them
             if (!pendingModel_ || a.model != pendingModel_) { pendingModel_ = nullptr; return; }
             pendingModel_ = nullptr;
             IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(a.device);
@@ -622,6 +767,33 @@ namespace wxl::ghost
             // bottom is and 1 / its height, to turn the vertex height it is handed into the fade
             dev->SetVertexShader(pendingVs_->vs);
             dev->SetPixelShader(ps_);
+
+            // the environment maps of this batch: what stages 0 and 1 hold (and how they wrap) as the client set them, so a layer that has no effect texture for a stage
+            // puts them back after one that had
+            // OverlayMode=1: no environment map is swapped; the effect's texture is added to the color of every surface batch (not an additive one: that is light) instead
+            uint32_t envUnits = o_.overlayAdd ? 0u : pendingEnv_;
+            bool addTex = o_.overlayAdd && pendingBlend_ != Blend::Additive && pendingVs_->shape.normal;
+            struct StageHold
+            {
+                IDirect3DBaseTexture9* tex = nullptr;
+                DWORD addrU = D3DTADDRESS_WRAP, addrV = D3DTADDRESS_WRAP;
+                ~StageHold() { if (tex) tex->Release(); }
+            } stage[2];
+            if (envUnits || addTex)
+            {
+                // (wxl_d3d9_guard.hpp: a Get may go unanswered; then there is no way to put a stage back between two layers, so the layers keep the model's own textures)
+                bool read = true;
+                for (int s = 0; s < 2 && read; ++s)
+                    read = SUCCEEDED(dev->GetTexture(s, &stage[s].tex)) && SUCCEEDED(dev->GetSamplerState(s, D3DSAMP_ADDRESSU, &stage[s].addrU)) &&
+                           SUCCEEDED(dev->GetSamplerState(s, D3DSAMP_ADDRESSV, &stage[s].addrV));
+                if (!read) { envUnits = 0; addTex = false; }
+            }
+            auto bindStage = [&](int s, IDirect3DBaseTexture9* effectTex)
+            {
+                dev->SetTexture(s, effectTex ? effectTex : stage[s].tex);
+                dev->SetSamplerState(s, D3DSAMP_ADDRESSU, effectTex ? D3DTADDRESS_WRAP : stage[s].addrU);
+                dev->SetSamplerState(s, D3DSAMP_ADDRESSV, effectTex ? D3DTADDRESS_WRAP : stage[s].addrV);
+            };
 
             // the client's own blending of this batch decides the layer's: an additive batch is added (what is black adds nothing, so it stays see-through),
             // the others are blended over; the texture's alpha takes part in the opacity where the client's blending uses it
@@ -690,7 +862,16 @@ namespace wxl::ghost
                 if (wantsUnder)
                 {
                     const float ub[2][4] = { { 0.0f, 0.0f, 0.0f, alphaRef }, { 0.0f, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f } };
-                    dev->SetPixelShader(psUnder_);
+                    // a batch whose unit 0 is an environment map: the model underneath has the effect's texture there
+                    const WxlGhostState* underEnvSrc = (envUnits & kEnvUnit0) && pendingVs_->shape.normal ? EnvSource(layers) : nullptr;
+                    const bool underEnv = underEnvSrc && EnsureUnderEnvShader(dev);
+                    dev->SetPixelShader(underEnv ? psUnderEnv_ : psUnder_);
+                    if (underEnv)
+                    {
+                        const float ce[2][4] = { { 1.0f, underEnvSrc->overlayU, underEnvSrc->overlayV, 0.0f }, { underEnvSrc->overlayIntensity, 0.0f, 0.0f, 0.0f } };
+                        dev->SetPixelShaderConstantF(18, &ce[0][0], 2);
+                        bindStage(0, static_cast<IDirect3DBaseTexture9*>(underEnvSrc->overlayTexture));
+                    }
                     dev->SetPixelShaderConstantF(11, &ub[0][0], 2);
                     dev->SetPixelShaderConstantF(13, &lay[0][0], 4);
                     dev->SetPixelShaderConstantF(17, blendParams, 1);
@@ -709,6 +890,7 @@ namespace wxl::ghost
                     dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
                     ++frameDraws_;
                     dev->SetPixelShader(ps_);
+                    if (underEnv) bindStage(0, nullptr);
                     firstReplace = false;      // the depth of this batch is already written
                 }
             }
@@ -716,11 +898,32 @@ namespace wxl::ghost
             for (size_t layer = 0; layer < layers.size(); ++layer)
             {
                 const WxlGhostState& st = states_[layers[layer]];
+                // the effect's texture on the batch's environment maps: unit 0 is read by the normal in place of the model's own texture, unit 1's is added to the color.
+                // Needs the surface's normals; a layer with no texture draws the batch as it is
+                const bool envLayer = envUnits && st.overlayTexture && st.overlayIntensity > 0.0f && pendingVs_->shape.normal && EnsureEnvShader(dev);
+                const bool envFirst = envLayer && (envUnits & kEnvUnit0) != 0;
+                // OverlayMode=1: the texture is a layer of its own, added to the color on stage 1 (the pixel shader's second-unit term); its brightness goes through the layer's alpha,
+                // which carries the fresnel sheen, so the rim brightens it as it does the rest of the effect
+                const bool addLayer = addTex && st.overlayTexture && st.overlayIntensity > 0.0f && EnsureEnvShader(dev);
+                const bool envSecond = (envLayer && (envUnits & kEnvUnit1) != 0) || addLayer;
+                const bool useEnvShader = envLayer || addLayer;
+                IDirect3DBaseTexture9* envTex = useEnvShader ? static_cast<IDirect3DBaseTexture9*>(st.overlayTexture) : nullptr;
+                dev->SetPixelShader(useEnvShader ? psEnv_ : ps_);
+                if (envUnits || addTex)
+                {
+                    bindStage(0, envFirst ? envTex : nullptr);
+                    bindStage(1, envSecond ? envTex : nullptr);
+                }
+                if (useEnvShader)
+                {
+                    const float ce[2][4] = { { envFirst ? 1.0f : 0.0f, st.overlayU, st.overlayV, envSecond ? 1.0f : 0.0f }, { st.overlayIntensity, 0.0f, 0.0f, 0.0f } };
+                    dev->SetPixelShaderConstantF(18, &ce[0][0], 2);
+                }
                 const bool sheen = st.type == WXL_GHOST_TYPE_FRESNEL && pendingVs_->shape.normal;
                 const float psParams[3][4] = {
                     { ArgbChannel(st.colorArgb, 16), ArgbChannel(st.colorArgb, 8), ArgbChannel(st.colorArgb, 0), st.alpha },
                     { st.fresnelPower, sheen ? st.fresnelIntensity : 0.0f, b.ok ? st.ramp : 0.0f, alphaRef },
-                    { o_.brightness, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f },
+                    { o_.brightness, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, st.keepColors ? 1.0f : 0.0f },
                 };
                 dev->SetPixelShaderConstantF(kPsTintReg, &psParams[0][0], 3);
                 const float flatParams[4] = { flatOk_ ? o_.flatCurvature : 0.0f, flatOk_ && o_.flatDebug ? 1.0f : 0.0f, 0.0f, 0.0f };
@@ -758,35 +961,6 @@ namespace wxl::ghost
                 dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
                 if (!st.keepModel) { firstReplace = false; if (dedupe) dedupeDrawn = true; }
                 ++frameDraws_;
-
-                // the overlay of this layer: an environment texture added over the shell, with the depth state the shell was drawn with. Not for an additive batch (it is
-                // light, not a surface), and it needs the surface's normals. A later alpha-blended material of a mesh adds it by its own alpha, which puts back what the
-                // client's draw of it covered of the first material's overlay.
-                if (st.overlayTexture && st.overlayIntensity > 0.0f && !additive && pendingVs_->shape.normal && EnsureOverlayShader(dev))
-                {
-                    const float oc[2][4] = {
-                        { st.overlayIntensity, st.overlayU, st.overlayV, alphaRef },
-                        { b.ok ? st.ramp : 0.0f, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f },
-                    };
-                    dev->SetPixelShader(psOverlay_);
-                    dev->SetPixelShaderConstantF(11, &oc[0][0], 2);
-                    dev->SetPixelShaderConstantF(17, blendParams, 1);
-                    dev->SetTexture(1, static_cast<IDirect3DBaseTexture9*>(st.overlayTexture));
-                    dev->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
-                    dev->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
-                    dev->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-                    dev->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-                    dev->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
-                    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-                    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
-                    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
-                    dev->DrawIndexedPrimitive(prim, a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
-                    ++frameDraws_;
-                    dev->SetPixelShader(ps_);
-                    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-                    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-                    dev->SetTexture(1, nullptr);
-                }
             }
 
             if (dedupeDrawn)
@@ -828,8 +1002,10 @@ namespace wxl::ghost
         std::unordered_map<void*, std::vector<int>> match_;
         std::unordered_map<void*, Bounds> bounds_;
         IDirect3DPixelShader9* ps_ = nullptr;
-        IDirect3DPixelShader9* psOverlay_ = nullptr;   // the overlay texture of an effect
-        bool psOverlayFailed_ = false;
+        IDirect3DPixelShader9* psEnv_ = nullptr;        // the pixel shader with the environment textures
+        bool psEnvFailed_ = false;
+        IDirect3DPixelShader9* psUnderEnv_ = nullptr;   // the model underneath (KeepModel 3), with them
+        bool psUnderEnvFailed_ = false;
         IDirect3DPixelShader9* psUnder_ = nullptr;   // KeepModel 3: the model underneath
         bool psUnderFailed_ = false;
         bool flatOk_ = false;           // the pixel shader is the ps_2_a one that can tell flat surfaces
@@ -841,6 +1017,17 @@ namespace wxl::ghost
         Blend    pendingBlend_ = Blend::Opaque;
         bool     pendingSrcAlpha_ = false;
         bool     pendingAlphaTest_ = true;
+        uint32_t pendingEnv_ = 0;           // the environment-mapped units of the batch (kEnvUnit0 / kEnvUnit1)
+        // What SwapNativeEnv changed for the client's own draw, to put back in OnBatch
+        struct NativeSwap
+        {
+            struct Unit { bool set = false; IDirect3DBaseTexture9* tex = nullptr; DWORD addrU = 0, addrV = 0; };
+            struct Matrix { bool set = false; uint32_t reg = 0; float old[8] = {}; };
+            bool active = false;
+            IDirect3DDevice9* dev = nullptr;
+            Unit unit[2];
+            Matrix matrix[2];
+        } swap_;
         // The materials of a mesh: batches of one model that draw the same triangles (a mesh with an opaque material, an additive sheen and an alpha overlay
         // is drawn three times). Kept for the frame: what the first opaque material of a mesh has drawn is what the later ones are judged against.
         struct MeshKey

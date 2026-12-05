@@ -18,6 +18,7 @@ namespace wxl::api::ghosthost
     void     SetRendererActive(int active);
     int      ShadersEnabled();
     int      ModelBoundsZ(void* instance, float* minZ, float* maxZ);
+    uint32_t BatchEnvUnits();
 
     /// The world is going away: every running effect ends (the client calls this with the spell visuals' reset).
     void     Reset();

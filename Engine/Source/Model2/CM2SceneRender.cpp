@@ -437,6 +437,8 @@ void CM2SceneRender::DrawBatch() {
     this->m_curBatch = element->m_batch;
     this->m_curSkinSection = element->m_skinSection;
     this->m_curMaterial = &this->m_data->m_materials[this->m_curBatch->m_materialIndex];
+    // WXL: which texture units of this batch are environment-mapped, for the module API's ghostBatchEnvUnits (the ghost renderer swaps their texture)
+    wxl::events::ScopedM2EnvUnits wxlEnvUnits(wxl::events::M2EnvUnits(this->m_curBatch->m_shader, this->m_curBatch->m_textureCount));
     element->m_effect->SetCurrent();
 
     this->SetupLighting();

@@ -12,6 +12,7 @@ namespace wxl::api::ghosthost
     void     SetRendererActive(int) {}
     int      ShadersEnabled() { return 0; }
     int      ModelBoundsZ(void*, float*, float*) { return 0; }
+    uint32_t BatchEnvUnits() { return 0; }
     void     Reset() {}
 }
 #else
@@ -194,7 +195,7 @@ namespace wxl::api::ghosthost
             void* overlay = fx.overlayTexture[0] ? OverlayD3d(fx.overlayTexture) : nullptr;
             const float overlayIntensity = overlay ? (fx.overlayIntensity > 0.0f ? fx.overlayIntensity : 1.0f) * shown[i].fade : 0.0f;
             out[count++] = { model, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen, scope,
-                             overlay, overlayIntensity, ScrollOffset(fx.overlayScrollX, shown[i].ageMs), ScrollOffset(fx.overlayScrollY, shown[i].ageMs) };
+                             overlay, overlayIntensity, ScrollOffset(fx.overlayScrollX, shown[i].ageMs), ScrollOffset(fx.overlayScrollY, shown[i].ageMs), fx.keepColors };
         }
         return count;
     }
@@ -221,6 +222,8 @@ namespace wxl::api::ghosthost
     int ShadersEnabled() { return CShaderEffect::s_enableShaders ? 1 : 0; }
 
     int ModelBoundsZ(void* instance, float* minZ, float* maxZ) { return wxl::api::model::BoundsZ(instance, minZ, maxZ) ? 1 : 0; }
+
+    uint32_t BatchEnvUnits() { return wxl::events::CurrentM2EnvUnits(); }
 
     void Reset()
     {

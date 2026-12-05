@@ -296,7 +296,7 @@ whether it **replaces** the unit's model or is blended **over** it, and the colo
 | `FadeMs`, `DurationMs` | fade in and out; how long a cast effect lasts |
 | `KeepModel` | `0` the effect replaces the model (what is faded is see-through); `1` the model stays and the effect is blended over it; `3` as 1, and the model underneath takes the same alpha and ramp, eased in as the effect starts and back to normal as it ends (the module draws that model itself, unlit). Empty = `[Ghost] KeepModel` |
 | `MountOnly` | the last column: `0`/empty the effect is on the whole unit; `1` only on its mount, ahead of the unit's other effects there (the rider and the gear keep theirs; nothing while the unit is not mounted) |
-| `OverlayTexture`, `OverlayIntensity`, `OverlayScrollX`, `OverlayScrollY` | an environment texture added over the shell (additive), how bright, and how fast it moves (texture lengths per second, either sign) |
+| `OverlayTexture`, `OverlayIntensity`, `OverlayScrollX`, `OverlayScrollY` | a texture that takes the place of the model's own environment maps, how bright, and how fast it moves (texture lengths per second, either sign) |
 
 Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `BlendModes` (1: a batch the client blends additively or by alpha is drawn blended the same way, so an additive mesh stays see-through where it is black; 0 = every batch as alpha-blended), `MeshAlpha` (1, needs BlendModes: alpha is judged across all the materials of a mesh, and an opaque material's texture alpha is ignored; 0 = every batch on its own), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
 out on surfaces that curve less than this, 1 / yards, such as flags; 0 = off), `FlatDebug` (0: paints the fade, green = sheen, red = flat, to tune `FlatCurvature`), `FresnelPower` (3.0) and
@@ -522,9 +522,18 @@ one is drawn with `c15.z = 1`, where the pixel shader raises the opacity to `a *
 **Overlay texture** (`OverlayTexture` column, `WxlGhostEffect::overlayTexture`): `ghosthost::States` opens the file once (`TextureCreate` with the flags a model texture gets), makes the client's D3D texture
 with `TexMarkForUpdate(.., 1)` when it is first needed, and hands the renderer its `IDirect3DBaseTexture9*` in `WxlGhostState::overlayTexture` each frame (null until it is ready or if the file is missing,
 which is logged once). The scroll offsets are worked out from the layer's age (`ScrollOffset`: the speed in texture lengths per second, wrapped to 0..1, so a long-lived effect keeps its precision). In the
-module each layer with an overlay gets a second draw of the batch right after its shell, with its own pixel shader (`kOverlayHLSL`): the batch's texture only gives the cut-out (and, for an alpha-blended
-batch, the weight), the color is the overlay texture read at the view-space normal's x and y plus the offsets, blended ONE / ONE, with the depth state the shell was drawn with. Additive batches, and
-models without normals, get none.
+module the texture is not laid over the model, it replaces the model's environment maps. `CM2SceneRender::DrawBatch` names the environment-mapped texture units of the batch it draws
+(`wxl::events::M2EnvUnits`, read off the batch's shader id the way `CM2Shared::GetEffect` picks the `Env` vertex shaders: bit `0x80` the first unit, bit `0x08` the second, and the fixed combiners
+`0x8001..0x8003` their second unit; `ghostBatchEnvUnits` hands the mask to the module, bit 4 says unit 0's texture matrix is stage 1's). On those units: the shell's pixel shader, built a second time with
+`GHOST_ENV` (the plain one is untouched; if the second cannot be made the batch is drawn plain), reads the effect's texture at the view-space normal's x and y plus the offsets, as the batch's texture when
+unit 0 is the environment map and added to the color when unit 1 is; the model underneath (KeepModel 3) does the same for unit 0; and the client's own draw (KeepModel 1, `[Ghost] EnvSwapModel`) has the
+texture on that stage, wrapping, and the scroll added to its texture matrix (`c6 + 2 * stage`) for the draw, everything put back in `OnBatch`. As the device may not answer a `Get` (`wxl_d3d9_guard.hpp`),
+every read that undoes the swap is checked first and nothing is changed if one fails. A batch with no environment map, and a model without normals, is left as it is. With `[Ghost] OverlayMode=1` nothing is swapped: the same `GHOST_ENV` shader gets the texture on stage 1 for every
+non-additive batch of a model with normals, and adds it to the color (`c18.w = 1`); the layer's alpha carries the fresnel sheen, so the rim brightens it too.
+
+**Effects with no color** (`Color` empty in `VisualEffectsExtra.csv`): `SpellVisualExtra` sets `WxlGhostEffect::keepColors`, the core hands it on in `WxlGhostState::keepColors`, and the pixel shader
+takes `c12.w` as 1: the batch's texture goes out as it is (`lerp(grayscale * tint, texture, c12.w)`), with no grayscale and no tint. The opacity (`StateTransparency`), the ramp and the sheen are not changed
+(the sheen is white unless `FresnelColor` is set). A `Color` that is set, even if the DBC id is not found, is the grayscale tinted as before.
 
 **Mount-only effects** (`MountOnly` column of `VisualEffectsExtra.csv`, `WxlGhostEffect::mountOnly`): `GhostTable::Resolve` keeps them apart from the ordinary effects of the unit. While one
 shows, the unit has two sets of layers (`WxlGhostState::scope`): `MOUNT`, where the mount-only effects take their share first and the ordinary effects get what is left, and `RIDER`, the ordinary

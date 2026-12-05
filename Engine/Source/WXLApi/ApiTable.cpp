@@ -277,6 +277,7 @@ namespace wxl::api
             &wxl::api::ghosthost::SetRendererActive,
             &wxl::api::ghosthost::ShadersEnabled,
             &wxl::api::ghosthost::ModelBoundsZ,
+            &wxl::api::ghosthost::BatchEnvUnits,
         };
     }
 

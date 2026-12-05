@@ -1,0 +1,145 @@
+diff --git a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+index 7d3d187..7bac0e7 100644
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -517,6 +517,8 @@ typedef struct WxlGhostEffect
+     char     overlayTexture[96];        /* path of the texture (a .blp the client can open) */
+     float    overlayIntensity;          /* how bright it is; 1 = as it is in the file */
+     float    overlayScrollX, overlayScrollY;   /* the texture moves over the surface: texture lengths per second, either sign */
++    /* Appended: 1 = the effect has no color (the Color cell is empty): the shell keeps the model's own colors, not the grayscale tinted by the color. 0 = as before. */
++    uint32_t keepColors;
+ } WxlGhostEffect;
+ /* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
+  * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model
+@@ -540,6 +542,7 @@ typedef struct WxlGhostState
+     void*       overlayTexture;
+     float       overlayIntensity;
+     float       overlayU, overlayV;
++    uint32_t    keepColors;         /* the effect's keepColors. Appended: read it only from a core that has it */
+ } WxlGhostState;
+ /* A visible unit that carries an aura of one of the asked spells. */
+ typedef struct WxlGhostAuraHolder
+diff --git a/Engine/Source/WXLApi/GhostHost.cpp b/Engine/Source/WXLApi/GhostHost.cpp
+index 550015b..004071a 100644
+--- a/Engine/Source/WXLApi/GhostHost.cpp
++++ b/Engine/Source/WXLApi/GhostHost.cpp
+@@ -195,7 +195,7 @@ namespace wxl::api::ghosthost
+             void* overlay = fx.overlayTexture[0] ? OverlayD3d(fx.overlayTexture) : nullptr;
+             const float overlayIntensity = overlay ? (fx.overlayIntensity > 0.0f ? fx.overlayIntensity : 1.0f) * shown[i].fade : 0.0f;
+             out[count++] = { model, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen, scope,
+-                             overlay, overlayIntensity, ScrollOffset(fx.overlayScrollX, shown[i].ageMs), ScrollOffset(fx.overlayScrollY, shown[i].ageMs) };
++                             overlay, overlayIntensity, ScrollOffset(fx.overlayScrollX, shown[i].ageMs), ScrollOffset(fx.overlayScrollY, shown[i].ageMs), fx.keepColors };
+         }
+         return count;
+     }
+diff --git a/Engine/Source/WXLModules/Ghost/Ghost.cpp b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+index 1a8a472..f4ff29d 100644
+--- a/Engine/Source/WXLModules/Ghost/Ghost.cpp
++++ b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+@@ -133,7 +133,8 @@ namespace wxl::ghost
+         //         y, z: the texture's scroll offsets, w: 1 when unit 1 is an environment map (s1 is the effect's texture, added to the color)
+         //   c19.x = the intensity (brightness of the texture)
+         //   c10 = tint (rgb) and opacity (a)   c11 = Fresnel power, Fresnel intensity, ramp fraction (0 = none), alpha reference
+-        //   c12 = brightness of the grayscale, z of the bottom of the model, 1 / height of the model (both 0 when unknown)
++        //   c12 = brightness of the grayscale, z of the bottom of the model, 1 / height of the model (both 0 when unknown), w = 1 when the effect has no color:
++        //         the batch's texture is kept as it is (no grayscale, no tint); the sheen, the opacity and the ramp are the effect's all the same
+         //   c13 = FlatCurvature (the sheen fades out below it: 0 = no such fade), debug flag (shows the fade as green = sheen, red = flat)
+         //   c14 = the sheen's color (rgb), and 1 when the effect has one (0: the default, the tint half way to white)
+         //   c15 = how the client blends this batch: x = 1 when the batch's own texture alpha is part of its opacity (alpha-blended, and additive with the
+@@ -169,7 +170,7 @@ namespace wxl::ghost
+             "    clip(t.a - cP.w);\n"
+             "    float lum = dot(t.rgb, float3(0.299, 0.587, 0.114));\n"
+             "    float v = lerp(lum, max(t.r, max(t.g, t.b)), cB.y);\n"
+-            "    float3 col = cTint.rgb * (lerp(0.3, 0.0, cB.y) + v * cQ.x);\n"
++            "    float3 col = lerp(cTint.rgb * (lerp(0.3, 0.0, cB.y) + v * cQ.x), t.rgb, cQ.w);\n"
+             "    float ramp = (cP.z > 0.0) ? saturate(((h - cQ.y) * cQ.z) / cP.z) : 1.0;\n"
+             "    float r = pow(saturate(rim), max(cP.x, 0.1)) * cP.y;\n"
+             "    r *= lerp(1.0, saturate(v * 2.0), cB.y);\n"
+@@ -922,7 +923,7 @@ namespace wxl::ghost
+                 const float psParams[3][4] = {
+                     { ArgbChannel(st.colorArgb, 16), ArgbChannel(st.colorArgb, 8), ArgbChannel(st.colorArgb, 0), st.alpha },
+                     { st.fresnelPower, sheen ? st.fresnelIntensity : 0.0f, b.ok ? st.ramp : 0.0f, alphaRef },
+-                    { o_.brightness, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, 0.0f },
++                    { o_.brightness, b.ok ? b.zMin : 0.0f, b.ok ? 1.0f / (b.zMax - b.zMin) : 0.0f, st.keepColors ? 1.0f : 0.0f },
+                 };
+                 dev->SetPixelShaderConstantF(kPsTintReg, &psParams[0][0], 3);
+                 const float flatParams[4] = { flatOk_ ? o_.flatCurvature : 0.0f, flatOk_ && o_.flatDebug ? 1.0f : 0.0f, 0.0f, 0.0f };
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+index d4cee26..0b4a92a 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -405,6 +405,7 @@ namespace wxl::spellvisualextra
+                     e.overlayIntensity = r.overlayIntensity;
+                     e.overlayScrollX = r.overlayScrollX;
+                     e.overlayScrollY = r.overlayScrollY;
++                    e.keepColors = r.color == 0 ? 1u : 0u;       // no Color: the model keeps its own colors
+                     out.push_back(e);
+                 }
+             Api()->ghostSetEffects(out.empty() ? nullptr : out.data(), static_cast<uint32_t>(out.size()));
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+index 2f5d9be..a223c46 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -165,7 +165,7 @@ translucent, in one color, with an unlit sheen on its edges, fading toward the b
+ | `ID` | The id the `...Effect` columns use (a whole number above 0). |
+ | `StateTransparency` | The opacity of the model once ramped up, in percent (1 to 100). Empty or 0 = 100. |
+ | `AlphaRampUp` | The percent of the model's height, from the bottom, over which the opacity rises from 0 to `StateTransparency`: the lower part of the model is the more transparent. Empty or 0 = no ramp, one opacity all over. |
+-| `Color` | A `ParticleColor.dbc` id: the color the grayscale texture is tinted with, and the color of the sheen too, unless `FresnelColor` gives it its own. Empty or 0 = white (a plain grayscale). |
++| `Color` | A `ParticleColor.dbc` id: the color the grayscale texture is tinted with, and the color of the sheen too, unless `FresnelColor` gives it its own. **Empty or 0 = no color: the model keeps its own colors** (no grayscale, no tint); the transparency, the ramp and the sheen are the effect's all the same, and the sheen is white unless `FresnelColor` gives it a color. |
+ | `ColorLevel` | Which color of the row: 0 start, 1 middle, 2 end. Empty = 0. **`-1` makes the color shift:** it goes through the three levels over time, 0 -> 1 -> 2 -> back to 0, blending from each to the next, round and round (see `ColorShiftTime`). |
+ | `ColorSlot` | Optional: which of the row's three color slots (0 to 2). Empty = 0. A `ParticleColor.dbc` row holds three slots, each with a start, middle and end color. |
+ | `ColorShiftTime` | With `ColorLevel` -1: the time of a **whole round** 0 -> 1 -> 2 -> 0, in milliseconds; each of the three legs takes a third of it. Counted from when the effect begins on the unit (it starts on the start color). Needed for -1 (without it the level is read as 0); ignored for a fixed level. |
+diff --git a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
+index cbbc82d..567549d 100644
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
+@@ -7,7 +7,7 @@
+ # ID                 the effect's id (a whole number above 0)
+ # StateTransparency  opacity once ramped up, in percent (1..100); empty = 100
+ # AlphaRampUp        percent of the model's height, from the bottom, over which the opacity rises from 0 to StateTransparency; empty or 0 = no ramp
+-# Color              a ParticleColor.dbc id (the tint of the grayscale model and the color of the sheen); empty or 0 = white
++# Color              a ParticleColor.dbc id (the tint of the grayscale model and the color of the sheen); empty or 0 = no color: the model keeps its OWN colors (no grayscale)
+ # ColorLevel         0 = the row's start color, 1 = middle, 2 = end, -1 = the color SHIFTS: it goes through the three levels, 0 -> 1 -> 2 -> back to 0,
+ #                    blending from one to the next, round and round (needs ColorShiftTime)
+ # ColorSlot          optional: which of the row's three color slots (0..2); empty = 0
+diff --git a/README.md b/README.md
+index 44fbdac..cdd7f75 100644
+--- a/README.md
++++ b/README.md
+@@ -531,6 +531,10 @@ texture on that stage, wrapping, and the scroll added to its texture matrix (`c6
+ every read that undoes the swap is checked first and nothing is changed if one fails. A batch with no environment map, and a model without normals, is left as it is. With `[Ghost] OverlayMode=1` nothing is swapped: the same `GHOST_ENV` shader gets the texture on stage 1 for every
+ non-additive batch of a model with normals, and adds it to the color (`c18.w = 1`); the layer's alpha carries the fresnel sheen, so the rim brightens it too.
+ 
++**Effects with no color** (`Color` empty in `VisualEffectsExtra.csv`): `SpellVisualExtra` sets `WxlGhostEffect::keepColors`, the core hands it on in `WxlGhostState::keepColors`, and the pixel shader
++takes `c12.w` as 1: the batch's texture goes out as it is (`lerp(grayscale * tint, texture, c12.w)`), with no grayscale and no tint. The opacity (`StateTransparency`), the ramp and the sheen are not changed
++(the sheen is white unless `FresnelColor` is set). A `Color` that is set, even if the DBC id is not found, is the grayscale tinted as before.
++
+ **Mount-only effects** (`MountOnly` column of `VisualEffectsExtra.csv`, `WxlGhostEffect::mountOnly`): `GhostTable::Resolve` keeps them apart from the ordinary effects of the unit. While one
+ shows, the unit has two sets of layers (`WxlGhostState::scope`): `MOUNT`, where the mount-only effects take their share first and the ordinary effects get what is left, and `RIDER`, the ordinary
+ effects alone. `ghosthost::States` knows whether the unit is mounted (its model hangs on another one): then `MOUNT` is for the mount and `RIDER` for the rider and the gear; if not, `MOUNT` is dropped and
+diff --git a/Tools/WxlModuleTest/spell_visual_extra_test.cpp b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+index 383a8f8..79d540e 100644
+--- a/Tools/WxlModuleTest/spell_visual_extra_test.cpp
++++ b/Tools/WxlModuleTest/spell_visual_extra_test.cpp
+@@ -792,6 +792,21 @@ int main(int argc, char** argv)
+         Tick(1200);
+     }
+ 
++    // 14c. no Color: the shell keeps the model's own colors (no grayscale)
++    {
++        std::printf("effects with no color\n");
++        auto writeFx = [&](const char* text) { std::ofstream f("WXL/VisualEffectsExtra.csv", std::ios::binary | std::ios::trunc); f << text; };
++        auto keepOf = [&](uint32_t id) -> int { for (const auto& e : g_ghostLib) if (e.id == id) return static_cast<int>(e.keepColors); return -1; };
++        g_dbcReady = true;
++        writeFx("ID;StateTransparency;Color;FresnelColor\n31;50;;\n32;50;5;\n33;50;;5\n");
++        Tick(1200);
++        Check(keepOf(31) == 1, "an empty Color: the effect keeps the model's colors");
++        Check(keepOf(32) == 0, "a Color: the grayscale tinted by it, as before");
++        Check(keepOf(33) == 1, "a sheen color alone does not give the shell a color");
++        std::remove("WXL/VisualEffectsExtra.csv");
++        Tick(1200);
++    }
++
+     // 15. a missing sidecar
+     std::remove("WXL/SpellVisualExtra.csv");
+     g_log.clear();

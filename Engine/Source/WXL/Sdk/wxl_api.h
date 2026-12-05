@@ -512,11 +512,13 @@ typedef struct WxlGhostEffect
     /* Appended: 0 = the effect is on the whole unit (mount, rider and gear); 1 = only on the unit's mount, where it takes priority over the other effects of the unit
        (it never touches the rider or the gear, and does nothing while the unit is not mounted). A core without this field treats the effect as 0. */
     uint32_t mountOnly;
-    /* Appended: an overlay texture, added over the shell: an environment map (the texture is looked up by the direction the surface faces, as a metal or glass shine)
-       blended additively, so what is black adds nothing. "" = none. A core without these fields has no overlay. */
+    /* Appended: a texture that takes the place of the model's own environment maps (the texture units the client reads by the direction the surface faces, as a
+       metal or glass shine; ghostBatchEnvUnits says which units of a batch they are). Nothing is laid over the model. "" = none. A core without these fields has none. */
     char     overlayTexture[96];        /* path of the texture (a .blp the client can open) */
-    float    overlayIntensity;          /* how bright it is added; 1 = as it is in the file */
+    float    overlayIntensity;          /* how bright it is; 1 = as it is in the file */
     float    overlayScrollX, overlayScrollY;   /* the texture moves over the surface: texture lengths per second, either sign */
+    /* Appended: 1 = the effect has no color (the Color cell is empty): the shell keeps the model's own colors, not the grayscale tinted by the color. 0 = as before. */
+    uint32_t keepColors;
 } WxlGhostEffect;
 /* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
  * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model
@@ -535,11 +537,12 @@ typedef struct WxlGhostState
                                    effect's own alpha times this. Appended: read it only from a core that has it (it is in every core that has WXL_GHOST_KEEP_FADE) */
     uint32_t    fresnelColorArgb;   /* the effect's fresnelColorArgb: 0 = the default, the tint half way to white */
     uint32_t    scope;              /* WXL_GHOST_SCOPE_*: which batches of the unit the layer is for. Appended: read it only from a core that has it */
-    /* Appended: the layer's overlay (see WxlGhostEffect). overlayTexture is the client's IDirect3DBaseTexture9*, NULL when the effect has none or it is not loaded
+    /* Appended: the layer's environment texture (see WxlGhostEffect: the overlay* fields). overlayTexture is the client's IDirect3DBaseTexture9*, NULL when the effect has none or it is not loaded
        (yet): never release it. overlayIntensity already has the layer's fade in it; overlayU / overlayV are where the texture has moved to (0..1, wrapped). */
     void*       overlayTexture;
     float       overlayIntensity;
     float       overlayU, overlayV;
+    uint32_t    keepColors;         /* the effect's keepColors. Appended: read it only from a core that has it */
 } WxlGhostState;
 /* A visible unit that carries an aura of one of the asked spells. */
 typedef struct WxlGhostAuraHolder
@@ -832,6 +835,10 @@ typedef struct WxlApi
     int      (*ghostShadersEnabled)(void);
     /* The lowest and highest z of a model instance's bounding box in model space (the height its ramp is measured over). 1 when known. */
     int      (*ghostModelBoundsZ)(void* instance, float* minZ, float* maxZ);
+    /* Which texture units of the model batch being drawn are environment-mapped (read by the direction the surface faces, a sphere map): bit 0 = unit 0
+     * (stage 0), bit 1 = unit 1 (stage 1); bit 4 = unit 0's texture matrix is the one of stage 1. Valid inside OnM2BatchDrawPre / OnM2BatchDraw, 0
+     * otherwise. Check WXL_API_HAS(api, ghostBatchEnvUnits): a core without it has no environment textures to swap. */
+    uint32_t (*ghostBatchEnvUnits)(void);
 } WxlApi;
 
 #define WXL_API_HAS(api, member) \

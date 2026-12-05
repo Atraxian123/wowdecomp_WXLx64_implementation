@@ -792,6 +792,21 @@ int main(int argc, char** argv)
         Tick(1200);
     }
 
+    // 14c. no Color: the shell keeps the model's own colors (no grayscale)
+    {
+        std::printf("effects with no color\n");
+        auto writeFx = [&](const char* text) { std::ofstream f("WXL/VisualEffectsExtra.csv", std::ios::binary | std::ios::trunc); f << text; };
+        auto keepOf = [&](uint32_t id) -> int { for (const auto& e : g_ghostLib) if (e.id == id) return static_cast<int>(e.keepColors); return -1; };
+        g_dbcReady = true;
+        writeFx("ID;StateTransparency;Color;FresnelColor\n31;50;;\n32;50;5;\n33;50;;5\n");
+        Tick(1200);
+        Check(keepOf(31) == 1, "an empty Color: the effect keeps the model's colors");
+        Check(keepOf(32) == 0, "a Color: the grayscale tinted by it, as before");
+        Check(keepOf(33) == 1, "a sheen color alone does not give the shell a color");
+        std::remove("WXL/VisualEffectsExtra.csv");
+        Tick(1200);
+    }
+
     // 15. a missing sidecar
     std::remove("WXL/SpellVisualExtra.csv");
     g_log.clear();
