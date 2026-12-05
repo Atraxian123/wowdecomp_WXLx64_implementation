@@ -10,6 +10,7 @@
 #include "WoW/Source/WorldClient/Map.h"
 #include "WoW/Source/WorldClient/MapChunk.h"
 #include "WoW/Source/WorldClient/MapRenderChunk.h"
+#include "WoW/Source/WorldClient/TerrainSidecar.h"
 #include "WoW/Source/WorldClient/Types.h"
 #include "WoW/Source/WorldClient/World.h"
 #include <cmath>
@@ -43,6 +44,8 @@ void CMapArea::PurgeChunk(CMapChunk* chunk) {
 // VERIFY: 3489b6fa manual
 // OFFSET: 0x007C35F0
 void CMapArea::Purge() {
+    TerrainSidecar::OnAreaPurge(this);
+
     if (this->m_asyncObject) {
         if (!AsyncFile::Cancel(this->m_asyncObject, CMapArea::FreeAsyncObject)) {
             this->m_fileBuffer = nullptr;
@@ -380,6 +383,7 @@ CMapArea::CMapArea() {
 // VERIFY: 09d8cf56 auto
 // OFFSET: 0x007D7150
 void CMapArea::Load(const char* fileName) {
+    TerrainSidecar::OnAreaLoad(this, fileName);
     CMap::SafeOpen(fileName, &this->m_file);
     this->m_fileSize = SFileGetFileSize(this->m_file, nullptr);
     this->m_fileBuffer = CMapArea::AllocAsyncLoadBuffer(this->m_fileSize);
@@ -597,6 +601,8 @@ void CMapArea::QueryLiquidSounds(C3Vector* pos, float radius, TSGrowableArray<Wo
 // VERIFY: e54d69d6 manual
 // OFFSET: [0x007D6E10, 0x007D7120]
 CMapArea::~CMapArea() {
+    TerrainSidecar::OnAreaPurge(this);
+
     if (this->m_liquid) {
         SMemFree(this->m_liquid, __FILE__, __LINE__, 0);
         this->m_liquid = nullptr;

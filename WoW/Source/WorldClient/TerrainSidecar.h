@@ -1,0 +1,59 @@
+// Terrain sidecar (.adx): draws the texture layers the 3.3.5a ADT cannot carry.
+// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
+//
+// The retail -> 3.3.5a converter keeps at most 4 layers per terrain chunk in the MCLY / MCAL of the converted ADT, so a
+// chunk that has 5 to 8 layers in the retail data (the sample has up to 8, and the format has no cap) loses the rest.
+// With the converter's "Extract sidecar" option on it writes <tile>.adx next to <tile>.adt with every layer and its
+// unreduced 8 bit alpha map. This module reads that file and draws the layers beyond the ones the ADT carries.
+//
+// How it draws
+// ------------
+// The stock terrain pass draws layer 0 opaque and layers 1..3 as alpha blended passes over it (the "multipass" shader
+// path: terrain pixel shader 0, one blend texture whose R / G / B hold the alphas of layers 1 / 2 / 3 and whose A holds
+// the shadow). A layer N > 3 is exactly one more such pass over the result, so after the engine has drawn a chunk this
+// module draws the extra layers the same way, three per blend texture, with:
+//   * the same vertex buffers, the same vertex shader (or fixed function lighting) and the same pixel shader,
+//   * 8 bit alpha straight from the sidecar (built with the engine's own CMapRenderChunk::UnpackAlphaShadowBits, so
+//     the shadow channel is the chunk's real shadow map),
+//   * the layer's MCLY flags honoured the way the engine does (0x80 no lighting, 0x40 animated).
+// The .adx is read through the engine's async file queue (like the ADT itself), never on the render path. Until it has
+// arrived the tile is drawn as the stock client would, and the extra layers appear when the data is in. A request that is
+// still queued or being read when the tile is purged is cancelled with AsyncFile::Cancel.
+// Chunks that have extra layers are never merged with a neighbour into one render chunk (CanMergeChunkLayers).
+//
+// Not done (see README, "Terrain sidecar")
+//   * layers 0..3 stay at the 4 bit precision of the converted ADT (the shaders take them from the 4444 blend texture),
+//   * height textures / MTXP height blending and the MTXP UV scale are parsed (AdxFile.h) but not applied,
+//   * the fixed function (no pixel shader) and the big alpha (MPHD flag 0x4) terrain paths are left alone.
+//
+// Settings, WXL\WXLSetup.ini:
+//     [TerrainSidecar]
+//     Enabled=0           ; 1 = look for <tile>.adx beside every loaded tile and draw its extra layers
+//     MaxExtraLayers=12   ; 1..12, extra layers drawn per chunk (3 per pass)
+//     DebugMissingTextures=0 ; 1 = log missing / unloadable textures and a per-tile summary
+// Log lines (WXL.log, [Log] Enabled=1) are in category TERRAIN.
+#pragma once
+
+#include <cstdint>
+
+class CMapArea;
+class CMapChunk;
+class CMapRenderChunk;
+
+namespace TerrainSidecar
+{
+    /// CMapArea::Load: remembers which file the tile came from. No file access here.
+    void OnAreaLoad(CMapArea* area, const char* adtFileName);
+
+    /// CMapArea::Purge / destructor: frees everything held for the tile (textures included). Safe to call twice.
+    void OnAreaPurge(CMapArea* area);
+
+    /// True when the sidecar gives this chunk layers the converted ADT does not have, or may still give it some (the
+    /// tile's .adx is queued but not read yet). Starts the asynchronous read the first time it is asked about a tile.
+    /// Used to keep such chunks out of merged render chunks.
+    bool ChunkHasExtraLayers(CMapChunk* chunk);
+
+    /// Called right after the engine has drawn the render chunk's own layers (state as left by RenderSetup and the
+    /// single pass / multipass draw). Draws the extra layers; does nothing when there are none.
+    void RenderExtraLayers(CMapRenderChunk* renderChunk);
+}

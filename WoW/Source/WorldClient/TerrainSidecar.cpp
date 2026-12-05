@@ -1,0 +1,730 @@
+// See TerrainSidecar.h.
+#include "WoW/Source/WorldClient/TerrainSidecar.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "Engine/Source/Base/Handle.h"
+#include "Engine/Source/BlizzardCore/SFile2-Core.h"
+#include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
+#include "Engine/Source/Gx/CGxDevice/CGxShader.h"
+#include "Engine/Source/Gx/Gx.h"
+#include "Engine/Source/Services/AsyncFile.h"
+#include "Engine/Source/Services/Texture.h"
+#include "Engine/Source/Tempest/C44Matrix.h"
+#include "Engine/Source/WXL/Ini.h"
+#include "Engine/Source/WXL/Log.h"
+#include "WoW/Source/WorldClient/AdxFile.h"
+#include "WoW/Source/WorldClient/Map.h"
+#include "WoW/Source/WorldClient/MapArea.h"
+#include "WoW/Source/WorldClient/MapChunk.h"
+#include "WoW/Source/WorldClient/MapRenderChunk.h"
+#include "WoW/Source/WorldClient/Types.h"
+#include "WoW/Source/WorldClient/World.h"
+
+namespace
+{
+    // ---- settings ----------------------------------------------------------------------------------------------
+    struct Config
+    {
+        bool enabled = false;
+        int  maxExtraLayers = 12;
+        bool debugMissingTextures = false;
+    };
+
+    const Config& Cfg()
+    {
+        static uint32_t seen = ~0u;
+        static Config cfg;
+        if (wxl::ini::Generation() != seen)
+        {
+            seen = wxl::ini::Generation();
+            cfg.enabled = wxl::ini::GetBool("TerrainSidecar", "Enabled", false);
+            cfg.maxExtraLayers = std::clamp(wxl::ini::GetInt("TerrainSidecar", "MaxExtraLayers", 12), 1, 12);
+            cfg.debugMissingTextures = wxl::ini::GetBool("TerrainSidecar", "DebugMissingTextures", false);
+        }
+        return cfg;
+    }
+
+    // ---- per-tile state ----------------------------------------------------------------------------------------
+    constexpr uint32_t kLayersPerGroup = 3;       // R, G, B of a blend texture (A is the shadow)
+    constexpr uint32_t kMaxGroups = 4;            // MaxExtraLayers / 3
+
+    // One blend texture: up to three extra layers.
+    struct Group
+    {
+        CTexture*             texture = nullptr;
+        std::vector<uint32_t> pixels;             // ARGB8888, what the texture latches from
+        uint32_t              width = 0;          // 64, or 32 for the half size mip the engine uses far away
+        bool                  shadowed = false;   // the shadow map was in the pixels
+        uint32_t              count = 0;
+        uint32_t              extra[kLayersPerGroup] = {};   // index into ChunkExtra::layers
+    };
+
+    struct ExtraLayer
+    {
+        uint32_t             sidecarIndex = 0;    // index of the layer in the chunk's CLAY list
+        uint32_t             textureId = 0;
+        uint32_t             flags = 0;           // MCLY flags
+        std::vector<uint8_t> alpha;               // 64 x 64
+    };
+
+    struct ChunkExtra
+    {
+        bool                              valid = false;
+        bool                              drawn = false;      // the extra pass has run for this chunk at least once
+        bool                              prepared = false;   // alpha decoded and groups laid out
+        std::vector<ExtraLayer>           layers;
+        std::vector<std::unique_ptr<Group>> groups;
+    };
+
+    // Unknown -> (file missing) Absent | (read queued on the engine's async file thread) Loading -> Ready | Bad
+    enum class FileState { Unknown, Absent, Loading, Ready, Bad };
+
+    struct AreaState;
+
+    // One queued read of a .adx. The buffer is read by the async file thread, so it must outlive a cancelled request.
+    struct LoadRequest
+    {
+        CMapArea*            area = nullptr;
+        CAsyncObject*        object = nullptr;
+        std::vector<uint8_t> data;
+    };
+
+    struct AreaState
+    {
+        std::string                        adxPath;
+        FileState                          file = FileState::Unknown;
+        std::unique_ptr<wxl::adx::TileData> tile;
+        LoadRequest*                       request = nullptr;   // while file == Loading
+        std::unordered_set<uint32_t>       reported;            // DebugMissingTextures: texture ids already logged
+        bool                               tableChecked = false;  // DebugMissingTextures: MTEX / TEXS checked
+        std::chrono::steady_clock::time_point nextPoll{};         // DebugMissingTextures: next "still loading?" scan
+        std::vector<std::chrono::steady_clock::time_point> firstSeen; // per MTEX texture: when its CTexture was first seen
+        uint32_t                           statBuilt = 0;         // DebugMissingTextures: summary counters
+        uint32_t                           statExtraChunks = 0;
+        uint32_t                           statExtraLayers = 0;
+        uint32_t                           statDrawnChunks = 0;
+        std::unique_ptr<ChunkExtra>        chunks[wxl::adx::kChunksPerTile];
+        bool                               built[wxl::adx::kChunksPerTile] = {};
+    };
+
+    std::unordered_map<CMapArea*, std::unique_ptr<AreaState>> g_areas;
+
+    // The texture animation rates of the engine's own multipass code (MapRenderChunk.cpp).
+    const float kTexAnimRate[8] = { 64.0f, 48.0f, 32.0f, 16.0f, 8.0f, 4.0f, 2.0f, 1.0f };
+
+    // Pixel shader constant 0 selects which blend texture channel is the layer's alpha: R, G, B for layers 1, 2, 3.
+    const float kChannel[3][4] = { { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f, 0.0f } };
+
+    // One entry cache: every chunk of a tile asks for the same area many times per frame. Reset when that area is purged.
+    CMapArea*  g_lastKey = nullptr;
+    AreaState* g_lastValue = nullptr;
+
+    AreaState* FindArea(CMapArea* area)
+    {
+        if (area && area == g_lastKey && g_lastValue) return g_lastValue;
+        auto it = g_areas.find(area);
+        if (it == g_areas.end()) return nullptr;
+        g_lastKey = area;
+        g_lastValue = it->second.get();
+        return g_lastValue;
+    }
+
+    CMapArea* AreaOf(CMapChunk* chunk)
+    {
+        auto* link = chunk->m_parentLinkList.Head();
+        return link ? static_cast<CMapArea*>(link->m_ref) : nullptr;
+    }
+
+    void FreeGroup(Group& g)
+    {
+        if (g.texture)
+        {
+            HandleClose(reinterpret_cast<HOBJECT>(g.texture));
+            g.texture = nullptr;
+        }
+    }
+
+    void FreeChunk(ChunkExtra& c)
+    {
+        for (auto& g : c.groups) FreeGroup(*g);
+        c.groups.clear();
+        c.prepared = false;
+    }
+
+    // ---- debug: missing textures -------------------------------------------------------------------------------
+    // Every message is logged once per tile and texture id. Only active with DebugMissingTextures=1.
+    bool DebugOn() { return Cfg().enabled && Cfg().debugMissingTextures; }
+
+    bool ReportOnce(AreaState& st, uint32_t textureId, uint32_t kind)
+    {
+        return st.reported.insert(textureId * 8u + kind).second;
+    }
+
+    bool FileExists(const char* name)
+    {
+        SFileImpl* f = nullptr;
+        if (!name || !*name || !SFileOpenFile(name, &f) || !f) return false;
+        SFileCloseFile(f);
+        return true;
+    }
+
+    std::string Normalized(const char* s)
+    {
+        std::string r = s ? s : "";
+        for (char& c : r)
+        {
+            if (c == '/') c = '\\';
+            c = char(std::tolower(uint8_t(c)));
+        }
+        return r;
+    }
+
+    // When the tile's sidecar arrives: textures the sidecar itself cannot name, and how it agrees with the ADT's MTEX.
+    void DebugCheckTable(AreaState& st, CMapArea* area)
+    {
+        const auto& textures = st.tile->Textures();
+        const uint32_t mtex = area->m_textures.m_data ? area->m_textures.Count() : 0;
+        wxl::LogCat("TERRAIN", "%s [debug] TEXS has %zu textures, the ADT's MTEX has %u", st.adxPath.c_str(), textures.size(), mtex);
+
+        // Every texture the tile names, whichever layer uses it: this is what the green placeholder comes from.
+        uint32_t missing = 0;
+        for (uint32_t i = 0; i < mtex; ++i)
+        {
+            const char* name = area->m_textures.m_data[i].m_textureName;
+            if (!name || !*name)
+            {
+                ++missing;
+                wxl::LogCat("TERRAIN", "%s [debug] MTEX texture %u has an empty name", st.adxPath.c_str(), i);
+            }
+            else if (!FileExists(name))
+            {
+                ++missing;
+                ReportOnce(st, i, 2);   // so the render pass does not repeat it
+                wxl::LogCat("TERRAIN", "%s [debug] MTEX texture %u '%s' is not in any archive or data folder: the engine draws its placeholder",
+                            st.adxPath.c_str(), i, name);
+            }
+        }
+        wxl::LogCat("TERRAIN", "%s [debug] %u of %u MTEX textures are missing", st.adxPath.c_str(), missing, mtex);
+        for (uint32_t i = 0; i < textures.size(); ++i)
+        {
+            const wxl::adx::Texture& t = textures[i];
+            if (t.path.empty() && t.fileDataId != 0)
+                wxl::LogCat("TERRAIN", "%s [debug] texture %u: FileDataID %u is not in the listfile (no path)", st.adxPath.c_str(), i, t.fileDataId);
+            if (t.path.empty() && t.fileDataId == 0)
+                wxl::LogCat("TERRAIN", "%s [debug] texture %u: no FileDataID and no path", st.adxPath.c_str(), i);
+            if (!t.heightPath.empty() && !FileExists(t.heightPath.c_str()))
+                wxl::LogCat("TERRAIN", "%s [debug] texture %u: height texture '%s' is not in any archive or data folder (not used yet)", st.adxPath.c_str(), i, t.heightPath.c_str());
+            if (t.heightPath.empty() && t.heightFileDataId != 0)
+                wxl::LogCat("TERRAIN", "%s [debug] texture %u: height texture FileDataID %u is not in the listfile (no path); height blending is not applied anyway",
+                            st.adxPath.c_str(), i, t.heightFileDataId);
+            if (i < mtex && !t.path.empty())
+            {
+                const char* adtName = area->m_textures.m_data[i].m_textureName;
+                if (Normalized(adtName) != Normalized(t.path.c_str()))
+                    wxl::LogCat("TERRAIN", "%s [debug] texture %u: the ADT's MTEX says '%s' but the sidecar says '%s'", st.adxPath.c_str(), i, adtName ? adtName : "(null)", t.path.c_str());
+            }
+        }
+    }
+
+    // ---- asynchronous loading ----------------------------------------------------------------------------------
+    // Requests the engine could not cancel (the async thread was reading into the buffer at that moment) keep their
+    // buffer until the engine calls back, like CMapArea::FreeAsyncObject does for the ADT itself.
+    std::unordered_map<CAsyncObject*, LoadRequest*> g_orphans;
+
+    void FreeOrphan(CAsyncObject* object)
+    {
+        auto it = g_orphans.find(object);
+        if (it != g_orphans.end())
+        {
+            delete it->second;
+            g_orphans.erase(it);
+        }
+        AsyncFileReadDestroyObject(object);
+    }
+
+    // Runs on the main thread (the engine's poll handler) once the file has been read.
+    void OnLoaded(void* arg)
+    {
+        LoadRequest* req = static_cast<LoadRequest*>(arg);
+        CMapArea* area = req->area;
+        AsyncFileReadDestroyObject(req->object);   // also closes the file
+        req->object = nullptr;
+
+        auto it = g_areas.find(area);
+        AreaState* st = it != g_areas.end() ? it->second.get() : nullptr;
+        if (!st || st->request != req)             // cannot happen (a purge cancels the request); never touch a stranger
+        {
+            delete req;
+            return;
+        }
+        st->request = nullptr;
+
+        std::string error;
+        auto tile = std::make_unique<wxl::adx::TileData>();
+        if (!tile->Load(std::move(req->data), &error))
+        {
+            wxl::LogCat("TERRAIN", "%s: unusable (%s)", st->adxPath.c_str(), error.c_str());
+            st->file = FileState::Bad;
+        }
+        else
+        {
+            wxl::LogCat("TERRAIN", "%s: %zu textures, %zu bytes of alpha", st->adxPath.c_str(), tile->Textures().size(), tile->AlphaBytes());
+            st->tile = std::move(tile);
+            st->file = FileState::Ready;
+        }
+        delete req;
+    }
+
+    // Opens the file (a directory lookup, no data is read) and queues the read. Never blocks on the disk.
+    void StartLoad(AreaState& st, CMapArea* area)
+    {
+        SFileImpl* file = nullptr;
+        if (st.adxPath.empty() || !SFileOpenFile(st.adxPath.c_str(), &file) || !file)
+        {
+            st.file = FileState::Absent;           // a tile converted without "Extract sidecar": the normal case
+            return;
+        }
+
+        const uint32_t size = SFileGetFileSize(file, nullptr);
+        if (size == 0 || size > (256u << 20))
+        {
+            SFileCloseFile(file);
+            wxl::LogCat("TERRAIN", "%s: unusable (size %u)", st.adxPath.c_str(), size);
+            st.file = FileState::Bad;
+            return;
+        }
+
+        auto* req = new LoadRequest();
+        req->area = area;
+        req->data.resize(size);
+        req->object = AsyncFileReadAllocObject();
+        req->object->m_file = file;
+        req->object->m_buffer = req->data.data();
+        req->object->m_size = size;
+        req->object->m_userArg = req;
+        req->object->m_userPostloadCallback = reinterpret_cast<void*>(&OnLoaded);
+        st.request = req;
+        st.file = FileState::Loading;
+        AsyncFileReadObject(req->object, 0);
+    }
+
+    void CancelLoad(AreaState& st)
+    {
+        LoadRequest* req = st.request;
+        if (!req) return;
+        st.request = nullptr;
+        if (AsyncFile::Cancel(req->object, FreeOrphan))
+        {
+            delete req;                            // not being read: file closed, object recycled
+        }
+        else
+        {
+            req->area = nullptr;                   // being read right now: FreeOrphan deletes it when the read ends
+            g_orphans[req->object] = req;
+        }
+    }
+
+    // Works out, once per chunk, which sidecar layers the converted ADT does not have and whether they can be drawn.
+    ChunkExtra* BuildChunk(AreaState& st, CMapArea* area, CMapChunk* chunk)
+    {
+        const uint32_t index = 16u * uint32_t(chunk->m_aIndex.y) + uint32_t(chunk->m_aIndex.x);
+        if (index >= wxl::adx::kChunksPerTile) return nullptr;
+        if (st.built[index]) return st.chunks[index].get();
+
+        if (st.file == FileState::Unknown) StartLoad(st, area);
+        if (st.file != FileState::Ready) return nullptr;   // Loading: ask again next time; Absent / Bad: nothing to do
+        st.built[index] = true;
+
+        if (!chunk->m_header || !area->m_header) return nullptr;
+
+        // The ADT is processed by now (it has chunks), so its MTEX is known.
+        if (DebugOn() && !st.tableChecked)
+        {
+            st.tableChecked = true;
+            DebugCheckTable(st, area);
+        }
+        ++st.statBuilt;
+
+        uint32_t total = 0;
+        const wxl::adx::Layer* layers = st.tile->Layers(index, &total);
+        const uint32_t native = chunk->m_header->m_nLayers;
+        if (!layers || total <= native || native == 0 || native > 4 || !chunk->m_layers) return nullptr;
+
+        // The sidecar's alpha maps are always 64x64.
+        if (area->m_header->m_mampValue != 0) return nullptr;
+
+        // The first layers of the sidecar are the ones in the converted ADT, in the same order: a mismatch means the two
+        // files come from different conversions ("not tied together by any checksum").
+        for (uint32_t i = 0; i < native; ++i)
+        {
+            if (layers[i].textureId != chunk->m_layers[i].m_textureId)
+            {
+                wxl::LogCat("TERRAIN", "%s chunk %u: layer %u uses texture %u in the sidecar but %u in the ADT; sidecar ignored for this chunk",
+                            st.adxPath.c_str(), index, i, layers[i].textureId, chunk->m_layers[i].m_textureId);
+                return nullptr;
+            }
+        }
+
+        auto extra = std::make_unique<ChunkExtra>();
+        const uint32_t textureCount = area->m_textures.Count();
+        const uint32_t cap = uint32_t(Cfg().maxExtraLayers);
+        for (uint32_t i = native; i < total && extra->layers.size() < cap; ++i)
+        {
+            const wxl::adx::Layer& l = layers[i];
+            if (!(l.flags & wxl::adx::kLayerUsesAlpha) || !l.HasAlpha())   // the engine gives such a layer alpha 0
+            {
+                if (DebugOn())
+                    wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u (texture %u) has no alpha map and is skipped", st.adxPath.c_str(), index, i, l.textureId);
+                continue;
+            }
+            if (l.textureId >= textureCount)
+            {
+                if (DebugOn() && ReportOnce(st, l.textureId, 0))
+                    wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u uses texture id %u but the ADT's MTEX has only %u entries; layer skipped",
+                                st.adxPath.c_str(), index, i, l.textureId, textureCount);
+                continue;
+            }
+            ExtraLayer e;
+            e.sidecarIndex = i;
+            e.textureId = l.textureId;
+            e.flags = l.flags;
+            extra->layers.push_back(std::move(e));
+        }
+        extra->valid = !extra->layers.empty();
+        if (extra->valid)
+        {
+            ++st.statExtraChunks;
+            st.statExtraLayers += uint32_t(extra->layers.size());
+        }
+        st.chunks[index] = std::move(extra);
+        return st.chunks[index].get();
+    }
+
+    // True while a tile's sidecar is still being read: its chunks must not be merged yet (see ChunkHasExtraLayers).
+    bool SidecarPending(CMapChunk* chunk)
+    {
+        if (!Cfg().enabled || !chunk) return false;
+        CMapArea* area = AreaOf(chunk);
+        AreaState* st = area ? FindArea(area) : nullptr;
+        return st && st->file == FileState::Loading;
+    }
+
+    ChunkExtra* Lookup(CMapChunk* chunk)
+    {
+        if (!Cfg().enabled || !chunk) return nullptr;
+        CMapArea* area = AreaOf(chunk);
+        if (!area) return nullptr;
+        AreaState* st = FindArea(area);
+        if (!st || st->file == FileState::Absent || st->file == FileState::Bad) return nullptr;
+        // Unknown starts the read, Loading returns null here: nothing is drawn until the data has arrived.
+        ChunkExtra* c = BuildChunk(*st, area, chunk);
+        return (c && c->valid) ? c : nullptr;
+    }
+
+    // Decodes the alpha maps and lays the layers out in blend texture groups. Once per chunk.
+    void Prepare(AreaState& st, CMapChunk* chunk, ChunkExtra& c)
+    {
+        c.prepared = true;
+        const uint32_t index = 16u * uint32_t(chunk->m_aIndex.y) + uint32_t(chunk->m_aIndex.x);
+
+        std::vector<ExtraLayer> usable;
+        for (ExtraLayer& l : c.layers)
+        {
+            l.alpha.resize(wxl::adx::kAlphaTexels);
+            if (st.tile->DecodeAlpha(index, l.sidecarIndex, l.alpha.data()))
+                usable.push_back(std::move(l));
+            else if (DebugOn())
+                wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u: the alpha map cannot be decoded; layer skipped", st.adxPath.c_str(), index, l.sidecarIndex);
+        }
+        c.layers = std::move(usable);
+        if (c.layers.size() > kMaxGroups * kLayersPerGroup) c.layers.resize(kMaxGroups * kLayersPerGroup);
+
+        c.groups.clear();
+        for (uint32_t i = 0; i < c.layers.size(); i += kLayersPerGroup)
+        {
+            auto g = std::make_unique<Group>();
+            g->count = std::min<uint32_t>(kLayersPerGroup, uint32_t(c.layers.size()) - i);
+            for (uint32_t k = 0; k < g->count; ++k) g->extra[k] = i + k;
+            c.groups.push_back(std::move(g));
+        }
+        if (c.layers.empty()) c.valid = false;
+    }
+
+    // ---- blend textures ----------------------------------------------------------------------------------------
+    void LatchGroupTexture(EGxTexCommand cmd, uint32_t w, uint32_t, uint32_t, uint32_t, void* userArg, uint32_t& texelStrideInBytes, const void*& texels)
+    {
+        if (cmd != GxTex_Latch) return;
+        const Group* g = static_cast<const Group*>(userArg);
+        texelStrideInBytes = 4 * w;
+        texels = g->pixels.data();
+    }
+
+    // Builds (or rebuilds, after a mip / shadow switch) the blend texture of one group, with the engine's own unpacker.
+    void BuildGroupTexture(CMapRenderChunk* rc, CMapChunk* chunk, ChunkExtra& c, Group& g)
+    {
+        const bool mip = (rc->m_renderFlags & 0x8) != 0;
+        const uint32_t width = mip ? 32 : 64;
+        const bool shadowOn = (chunk->m_header->m_flags & 0x1) && (CWorld::enables & Enable_Shadow);
+
+        if (g.texture && g.width == width && g.shadowed == shadowOn) return;
+        FreeGroup(g);
+
+        CMapRenderChunk::SLayerAlpha cursors[4];
+        cursors[0].m_flags = 0;
+        cursors[0].m_alphaData = nullptr;
+        for (uint32_t k = 0; k < kLayersPerGroup; ++k)
+        {
+            if (k < g.count)
+            {
+                cursors[k + 1].m_flags = wxl::adx::kLayerUsesAlpha;   // raw 8 bit, not compressed
+                cursors[k + 1].m_alphaData = c.layers[g.extra[k]].alpha.data();
+            }
+            else
+            {
+                cursors[k + 1].m_flags = 0;
+                cursors[k + 1].m_alphaData = nullptr;
+            }
+        }
+
+        uint8_t* shadowMap = shadowOn ? chunk->m_shadowMap : nullptr;
+
+        // Same call as CMapRenderChunk::CreateShaderTexture: generation format 2 (ARGB8888), alpha already 64x64.
+        rc->UnpackAlphaShadowBits(CMapRenderChunk::s_defaultTex, 0, int32_t(width), 64, cursors, 0, shadowMap, 2, 1);
+
+        g.width = width;
+        g.shadowed = shadowOn;
+        g.pixels.assign(CMapRenderChunk::s_defaultTex, CMapRenderChunk::s_defaultTex + width * width);
+
+        g.texture = CMapRenderChunk::AllocTexture(width, width, &g, LatchGroupTexture, GxTex_Argb8888, GxTex_Argb8888);
+        if (g.texture) GxTexUpdate(TextureGetGxTex(g.texture, 1, nullptr), 0, 0, int32_t(width), int32_t(width), 1);
+    }
+
+    // Textures whose CTexture exists but is still not loaded 5 s after it was first seen: the file is there but the engine
+    // cannot use it (undecodable BLP, ...), which also ends in the placeholder. Scans a tile every 2 s.
+    void DebugPoll(CMapArea* area, AreaState& st)
+    {
+        using clock = std::chrono::steady_clock;
+        const auto now = clock::now();
+        if (now < st.nextPoll) return;
+        st.nextPoll = now + std::chrono::seconds(2);
+
+        const uint32_t count = area->m_textures.m_data ? area->m_textures.Count() : 0;
+        if (st.firstSeen.size() != count) st.firstSeen.assign(count, clock::time_point{});
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            CMapAreaTexture& t = area->m_textures.m_data[i];
+            if (!t.m_texture) continue;
+            if (st.firstSeen[i] == clock::time_point{}) { st.firstSeen[i] = now; continue; }
+            if (TextureIsLoaded(t.m_texture) || now - st.firstSeen[i] < std::chrono::seconds(5)) continue;
+            if (ReportOnce(st, i, 3))
+                wxl::LogCat("TERRAIN", "%s [debug] texture %u '%s' exists but is still not loaded 5 s after it was requested: the engine keeps drawing its placeholder",
+                            st.adxPath.c_str(), i, t.m_textureName ? t.m_textureName : "(null)");
+        }
+    }
+
+    void LogOnce(bool& said, const char* what)
+    {
+        if (said) return;
+        said = true;
+        wxl::LogCat("TERRAIN", "extra layers are not drawn: %s", what);
+    }
+}
+
+namespace TerrainSidecar
+{
+    void OnAreaLoad(CMapArea* area, const char* adtFileName)
+    {
+        if (!area) return;
+        OnAreaPurge(area);
+
+        auto st = std::make_unique<AreaState>();
+        if (adtFileName)
+        {
+            st->adxPath = adtFileName;
+            const size_t dot = st->adxPath.find_last_of('.');
+            if (dot == std::string::npos || st->adxPath.size() - dot != 4)
+                st->adxPath.clear();
+            else
+                st->adxPath.replace(dot + 1, 3, "adx");
+        }
+        g_areas[area] = std::move(st);
+    }
+
+    void OnAreaPurge(CMapArea* area)
+    {
+        auto it = g_areas.find(area);
+        if (it == g_areas.end()) return;
+        if (DebugOn() && it->second->statBuilt > 0)
+            wxl::LogCat("TERRAIN", "%s [debug] unloaded: %u chunks examined, %u have extra layers (%u layers), the extra pass ran for %u of them",
+                        it->second->adxPath.c_str(), it->second->statBuilt, it->second->statExtraChunks, it->second->statExtraLayers, it->second->statDrawnChunks);
+        CancelLoad(*it->second);
+        for (auto& c : it->second->chunks)
+            if (c) FreeChunk(*c);
+        if (g_lastKey == area)
+        {
+            g_lastKey = nullptr;
+            g_lastValue = nullptr;
+        }
+        g_areas.erase(it);
+    }
+
+    bool ChunkHasExtraLayers(CMapChunk* chunk)
+    {
+        // Lookup starts the read the first time. While the file is still on its way the answer is "maybe": such chunks are
+        // not merged, so they can still be drawn with their extra layers once the data arrives.
+        return Lookup(chunk) != nullptr || SidecarPending(chunk);
+    }
+
+    void RenderExtraLayers(CMapRenderChunk* rc)
+    {
+        if (!Cfg().enabled || !rc) return;
+        CMapChunk* chunk = rc->m_mapChunks[0];
+        if (DebugOn() && chunk)
+        {
+            CMapArea* a = AreaOf(chunk);
+            AreaState* s = a ? FindArea(a) : nullptr;
+            if (s && s->file == FileState::Ready) DebugPoll(a, *s);
+        }
+        if (rc->m_mapChunks[1]) return; // merged render chunks never carry extras (CanMergeChunkLayers)
+        ChunkExtra* c = Lookup(chunk);
+        if (!c) return;
+
+        if (CMap::header.m_flags & 0x4) { static bool said = false; LogOnce(said, "big alpha terrain (MPHD flag 0x4) is not supported"); return; }
+        if (!CMap::gTerrainPixelShadersValid || !CMapRenderChunk::s_pixelShader[0]) { static bool said = false; LogOnce(said, "terrain pixel shaders are not in use (fixed function path)"); return; }
+
+        CMapArea* area = AreaOf(chunk);
+        AreaState* st = area ? FindArea(area) : nullptr;
+        if (!st) return;
+
+        if (!c->prepared) Prepare(*st, chunk, *c);
+        if (!c->valid) return;
+
+        for (auto& g : c->groups) BuildGroupTexture(rc, chunk, *c, *g);
+        if (!c->drawn)
+        {
+            c->drawn = true;
+            ++st->statDrawnChunks;
+        }
+
+        const bool vertexShader = CMap::enableTerrainShaderVertex != 0;
+        CMapRenderChunk::SVertexShaderConstants& consts = CMapRenderChunk::s_vertexShaderConsts;
+        C4Vector white;
+        white.x = 1.0f;
+        white.y = 1.0f;
+        white.z = 1.0f;
+        white.w = 1.0f;
+        const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+        g_theGxDevicePtr->RsPush();
+
+        // Same state as the engine's multipass shader path for a layer after the first (RenderMultiPass(Vertex)PixelShader).
+        C44Matrix layerMatrix;
+        C44Matrix alphaMatrix;
+        if (!vertexShader)
+        {
+            C3Vector offset = CWorldScene::s_activeWorldView - rc->m_vec1;
+            CMapRenderChunk::ComputeTexMatrices(layerMatrix, alphaMatrix, offset, -CMapChunk::s_geoToTex);
+            GxXformSet(GxXform_Tex0, layerMatrix);
+            GxXformSet(GxXform_Tex1, alphaMatrix);
+        }
+
+        GxRsSet(GxRs_BlendingMode, GxBlend_Alpha);
+        GxUpdateAlphaRef(GxRs_AlphaRef);
+        g_theGxDevicePtr->RsSet(GxRs_PixelShader, CMapRenderChunk::s_pixelShader[0]);
+        if (vertexShader) CMapRenderChunk::SetVertexShader(rc, 2, 0);
+
+        for (auto& gp : c->groups)
+        {
+            Group& g = *gp;
+            if (!g.texture) continue;
+            g_theGxDevicePtr->RsSet(GxRs_Texture1, TextureGetGxTex(g.texture, 1, nullptr));
+
+            for (uint32_t k = 0; k < g.count; ++k)
+            {
+                const ExtraLayer& layer = c->layers[g.extra[k]];
+                if (layer.textureId >= area->m_textures.Count()) continue;
+
+                CMapAreaTexture* areaTexture = &area->m_textures.m_data[layer.textureId];
+                if (!areaTexture->m_texture) area->LoadTerrainTexture(areaTexture, int32_t(layer.textureId));
+                if (!areaTexture->m_texture)
+                {
+                    if (DebugOn() && ReportOnce(*st, layer.textureId, 1))
+                        wxl::LogCat("TERRAIN", "%s [debug] texture %u ('%s') could not be loaded; its layers are skipped", st->adxPath.c_str(), layer.textureId,
+                                    areaTexture->m_textureName ? areaTexture->m_textureName : "(null)");
+                    continue;
+                }
+                if (DebugOn() && ReportOnce(*st, layer.textureId, 2) && !FileExists(areaTexture->m_textureName))
+                    wxl::LogCat("TERRAIN", "%s [debug] texture %u ('%s') is not in any archive or data folder; the engine draws its default texture",
+                                st->adxPath.c_str(), layer.textureId, areaTexture->m_textureName ? areaTexture->m_textureName : "(null)");
+
+                CGxTex* gxTex = TextureGetGxTex(areaTexture->m_texture, 0, nullptr);
+                g_theGxDevicePtr->RsSet(GxRs_Texture0, gxTex);
+                GxTexSetWrap(gxTex, GxTex_Wrap, GxTex_Wrap);
+
+                if (layer.flags & 0x80)                  // not lit
+                {
+                    if (vertexShader) GxShaderConstantsSet(GxSh_Vertex, 25, &white.x, 1);
+                    else GxRsSet(GxRs_Lighting, 0);
+                }
+
+                if (layer.flags & 0x40)                  // animated
+                {
+                    const C4Vector dir = World::texVect[layer.flags & 7];
+                    const float moveScale = 1.0f / CMapChunk::s_geoToTex / kTexAnimRate[(layer.flags >> 3) & 7];
+                    if (vertexShader)
+                    {
+                        consts.m_texOffset[0].x = -(dir.x * moveScale * 0.125f);
+                        consts.m_texOffset[0].y = -(dir.y * moveScale * 0.125f);
+                        GxShaderConstantsSet(GxSh_Vertex, 13, &consts.m_texOffset[0].x, 1);
+                    }
+                    else
+                    {
+                        C3Vector move(dir);
+                        move.x *= moveScale;
+                        move.y *= moveScale;
+                        move.z *= moveScale;
+                        GxXformTranslate(GxXform_Tex0, move);
+                    }
+                }
+
+                GxShaderConstantsSet(GxSh_Pixel, 0, kChannel[k], 1);
+                g_theGxDevicePtr->Draw(&rc->m_batch, 1);
+
+                if (layer.flags & 0x80)
+                {
+                    if (vertexShader) GxShaderConstantsSet(GxSh_Vertex, 25, &consts.m_sunAmbient.x, 1);
+                    else GxRsSet(GxRs_Lighting, 1);
+                }
+
+                if (layer.flags & 0x40)
+                {
+                    if (vertexShader)
+                    {
+                        consts.m_texOffset[0].x = 0.0f;
+                        consts.m_texOffset[0].y = 0.0f;
+                        GxShaderConstantsSet(GxSh_Vertex, 13, &consts.m_texOffset[0].x, 1);
+                    }
+                    else
+                    {
+                        GxXformSet(GxXform_Tex0, layerMatrix);
+                    }
+                }
+            }
+        }
+
+        GxShaderConstantsSet(GxSh_Pixel, 0, zero, 1);
+        g_theGxDevicePtr->RsSet(GxRs_Texture0, static_cast<CGxTex*>(nullptr));
+        g_theGxDevicePtr->RsSet(GxRs_Texture1, static_cast<CGxTex*>(nullptr));
+        g_theGxDevicePtr->RsPop();
+    }
+}

@@ -303,6 +303,24 @@ out on surfaces that curve less than this, 1 / yards, such as flags; 0 = off), `
 `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and it leaves the models to the client
 when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
 
+### Terrain sidecar (`.adx`): texture layers beyond the 4 of a 3.3.5a ADT
+
+The WarcraftXL converter keeps at most 4 layers per terrain chunk in the converted ADT. With its "Extract sidecar" option on it writes `<tile>.adx` beside `<tile>.adt`; this module reads that file and draws the layers the ADT could not carry (the sample map has up to 8 per chunk, 1283 chunks over 4).
+
+```ini
+[TerrainSidecar]
+Enabled=0            ; 1 = look for <tile>.adx next to every loaded tile
+MaxExtraLayers=12    ; 1..12 extra layers per chunk (3 per blend texture)
+DebugMissingTextures=0 ; 1 = log what stops a layer from being drawn (see below)
+```
+
+* After the engine draws a chunk, each extra layer is drawn as one more alpha pass over it, exactly like the engine's own layers 1-3 (same vertex buffers, vertex/pixel shaders, lighting, `MCLY` flags 0x80 / 0x40), with the unreduced 8 bit alpha and the chunk's real shadow channel. Chunks with extras are not merged with neighbours.
+* The `.adx` is read through the engine's async file queue, never on the render path: a tile is drawn as stock until its file arrives, and the extra layers appear then. A read still pending when the tile is purged is cancelled. While a tile's file is pending its chunks are not merged into shared render chunks, so tiles that have a sidecar keep that minor batching optimisation off.
+* `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too.
+* The sidecar is checked against the ADT (same texture ids for the first layers); a mismatch ignores that chunk and logs it (category `TERRAIN`).
+* **Not done:** layers 0-3 keep the 4 bit precision of the converted ADT; height textures / MTXP height blending and the MTXP UV scale are parsed but not applied; the fixed function and big alpha (`MPHD` 0x4) terrain paths are left alone; `.mpx` is not used.
+* Parser: `WoW/Source/WorldClient/AdxFile.*` (no engine dependencies). Test it with `Tools/WxlModuleTest/run_adx_tests.sh <folder with .adt/.adx>`.
+
 ### Modern water (`wxl_water`)
 
 Lakes, rivers, the sea and indoor pools shaded with moving waves, refraction, foam, sun highlights and scene reflections (magma and slime

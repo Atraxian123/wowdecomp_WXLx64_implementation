@@ -102,6 +102,7 @@
 #include "WoW/Source/Game/GameClient/ProjectTex.h"
 #include "Engine/Source/WXL/WaterHooks.h"
 #include "Engine/Source/WXL/Ini.h"
+#include "WoW/Source/WorldClient/TerrainSidecar.h"
 
 // STATIC: 0x00ADEE48
 static const char* s_zonePaths[11] = {
@@ -3676,6 +3677,8 @@ void CWorldScene::RenderChunksSinglePass() {
                     } else {
                         CMapRenderChunk::s_renderLayersFunc(renderChunk);
                     }
+
+                    TerrainSidecar::RenderExtraLayers(renderChunk);
                 }
 
                 renderChunk->m_renderChunkLink.Unlink();

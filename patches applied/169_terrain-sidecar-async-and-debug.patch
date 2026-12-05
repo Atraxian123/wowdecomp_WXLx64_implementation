@@ -1,0 +1,411 @@
+diff -ruN '--exclude=WXL.log' "a/Example config files/WXLSetup.ini "src/Example config files/WXLSetup.ini"
+--- a/Example config files/WXLSetup.ini	2026-12-05 17:20:06.241407891 +0000
++++ b/Example config files/WXLSetup.ini	2026-12-05 17:21:14.786429997 +0000
+@@ -358,3 +358,4 @@
+ [TerrainSidecar]
+ Enabled=0
+ MaxExtraLayers=12
++DebugMissingTextures=0
+diff -ruN '--exclude=WXL.log' a/README.md b/README.md
+--- a/README.md	2026-12-05 17:20:05.796051227 +0000
++++ b/README.md	2026-12-05 17:21:14.786183930 +0000
+@@ -311,9 +311,12 @@
+ [TerrainSidecar]
+ Enabled=0            ; 1 = look for <tile>.adx next to every loaded tile
+ MaxExtraLayers=12    ; 1..12 extra layers per chunk (3 per blend texture)
++DebugMissingTextures=0 ; 1 = log what stops a layer from being drawn (see below)
+ ```
+ 
+ * After the engine draws a chunk, each extra layer is drawn as one more alpha pass over it, exactly like the engine's own layers 1-3 (same vertex buffers, vertex/pixel shaders, lighting, `MCLY` flags 0x80 / 0x40), with the unreduced 8 bit alpha and the chunk's real shadow channel. Chunks with extras are not merged with neighbours.
++* The `.adx` is read through the engine's async file queue, never on the render path: a tile is drawn as stock until its file arrives, and the extra layers appear then. A read still pending when the tile is purged is cancelled. While a tile's file is pending its chunks are not merged into shared render chunks, so tiles that have a sidecar keep that minor batching optimisation off.
++* `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures.
+ * The sidecar is checked against the ADT (same texture ids for the first layers); a mismatch ignores that chunk and logs it (category `TERRAIN`).
+ * **Not done:** layers 0-3 keep the 4 bit precision of the converted ADT; height textures / MTXP height blending and the MTXP UV scale are parsed but not applied; the fixed function and big alpha (`MPHD` 0x4) terrain paths are left alone; `.mpx` is not used.
+ * Parser: `WoW/Source/WorldClient/AdxFile.*` (no engine dependencies). Test it with `Tools/WxlModuleTest/run_adx_tests.sh <folder with .adt/.adx>`.
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.cpp b/WoW/Source/WorldClient/TerrainSidecar.cpp
+--- a/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 17:20:05.791022048 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 17:21:14.780210394 +0000
+@@ -2,11 +2,13 @@
+ #include "WoW/Source/WorldClient/TerrainSidecar.h"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include "Engine/Source/Base/Handle.h"
+@@ -14,6 +16,7 @@
+ #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
+ #include "Engine/Source/Gx/CGxDevice/CGxShader.h"
+ #include "Engine/Source/Gx/Gx.h"
++#include "Engine/Source/Services/AsyncFile.h"
+ #include "Engine/Source/Services/Texture.h"
+ #include "Engine/Source/Tempest/C44Matrix.h"
+ #include "Engine/Source/WXL/Ini.h"
+@@ -33,6 +36,7 @@
+     {
+         bool enabled = false;
+         int  maxExtraLayers = 12;
++        bool debugMissingTextures = false;
+     };
+ 
+     const Config& Cfg()
+@@ -44,6 +48,7 @@
+             seen = wxl::ini::Generation();
+             cfg.enabled = wxl::ini::GetBool("TerrainSidecar", "Enabled", false);
+             cfg.maxExtraLayers = std::clamp(wxl::ini::GetInt("TerrainSidecar", "MaxExtraLayers", 12), 1, 12);
++            cfg.debugMissingTextures = wxl::ini::GetBool("TerrainSidecar", "DebugMissingTextures", false);
+         }
+         return cfg;
+     }
+@@ -79,13 +84,26 @@
+         std::vector<std::unique_ptr<Group>> groups;
+     };
+ 
+-    enum class FileState { Unknown, Absent, Ready, Bad };
++    // Unknown -> (file missing) Absent | (read queued on the engine's async file thread) Loading -> Ready | Bad
++    enum class FileState { Unknown, Absent, Loading, Ready, Bad };
++
++    struct AreaState;
++
++    // One queued read of a .adx. The buffer is read by the async file thread, so it must outlive a cancelled request.
++    struct LoadRequest
++    {
++        CMapArea*            area = nullptr;
++        CAsyncObject*        object = nullptr;
++        std::vector<uint8_t> data;
++    };
+ 
+     struct AreaState
+     {
+         std::string                        adxPath;
+         FileState                          file = FileState::Unknown;
+         std::unique_ptr<wxl::adx::TileData> tile;
++        LoadRequest*                       request = nullptr;   // while file == Loading
++        std::unordered_set<uint32_t>       reported;            // DebugMissingTextures: texture ids already logged
+         std::unique_ptr<ChunkExtra>        chunks[wxl::adx::kChunksPerTile];
+         bool                               built[wxl::adx::kChunksPerTile] = {};
+     };
+@@ -134,42 +152,156 @@
+         c.prepared = false;
+     }
+ 
+-    // Reads and parses <tile>.adx the first time a tile needs it.
+-    bool EnsureTile(AreaState& st)
++    // ---- debug: missing textures -------------------------------------------------------------------------------
++    // Every message is logged once per tile and texture id. Only active with DebugMissingTextures=1.
++    bool DebugOn() { return Cfg().enabled && Cfg().debugMissingTextures; }
++
++    bool ReportOnce(AreaState& st, uint32_t textureId, uint32_t kind)
+     {
+-        if (st.file == FileState::Ready) return true;
+-        if (st.file != FileState::Unknown) return false;
++        return st.reported.insert(textureId * 8u + kind).second;
++    }
+ 
+-        SFileImpl* file = nullptr;
+-        if (st.adxPath.empty() || !SFileOpenFile(st.adxPath.c_str(), &file) || !file)
++    bool FileExists(const char* name)
++    {
++        SFileImpl* f = nullptr;
++        if (!name || !*name || !SFileOpenFile(name, &f) || !f) return false;
++        SFileCloseFile(f);
++        return true;
++    }
++
++    std::string Normalized(const char* s)
++    {
++        std::string r = s ? s : "";
++        for (char& c : r)
+         {
+-            st.file = FileState::Absent;
+-            return false;
++            if (c == '/') c = '\\';
++            c = char(std::tolower(uint8_t(c)));
+         }
++        return r;
++    }
++
++    // When the tile's sidecar arrives: textures the sidecar itself cannot name, and how it agrees with the ADT's MTEX.
++    void DebugCheckTable(AreaState& st, CMapArea* area)
++    {
++        const auto& textures = st.tile->Textures();
++        const uint32_t mtex = area->m_textures.m_data ? area->m_textures.Count() : 0;
++        wxl::LogCat("TERRAIN", "%s [debug] TEXS has %zu textures, the ADT's MTEX has %u", st.adxPath.c_str(), textures.size(), mtex);
++        for (uint32_t i = 0; i < textures.size(); ++i)
++        {
++            const wxl::adx::Texture& t = textures[i];
++            if (t.path.empty() && t.fileDataId != 0)
++                wxl::LogCat("TERRAIN", "%s [debug] texture %u: FileDataID %u is not in the listfile (no path)", st.adxPath.c_str(), i, t.fileDataId);
++            if (t.path.empty() && t.fileDataId == 0)
++                wxl::LogCat("TERRAIN", "%s [debug] texture %u: no FileDataID and no path", st.adxPath.c_str(), i);
++            if (t.heightPath.empty() && t.heightFileDataId != 0)
++                wxl::LogCat("TERRAIN", "%s [debug] texture %u: height texture FileDataID %u is not in the listfile (no path); height blending is not applied anyway",
++                            st.adxPath.c_str(), i, t.heightFileDataId);
++            if (i < mtex && !t.path.empty())
++            {
++                const char* adtName = area->m_textures.m_data[i].m_textureName;
++                if (Normalized(adtName) != Normalized(t.path.c_str()))
++                    wxl::LogCat("TERRAIN", "%s [debug] texture %u: the ADT's MTEX says '%s' but the sidecar says '%s'", st.adxPath.c_str(), i, adtName ? adtName : "(null)", t.path.c_str());
++            }
++        }
++    }
+ 
+-        std::vector<uint8_t> bytes;
+-        const uint32_t size = SFileGetFileSize(file, nullptr);
+-        bool read = size > 0 && size <= (256u << 20);
+-        if (read)
++    // ---- asynchronous loading ----------------------------------------------------------------------------------
++    // Requests the engine could not cancel (the async thread was reading into the buffer at that moment) keep their
++    // buffer until the engine calls back, like CMapArea::FreeAsyncObject does for the ADT itself.
++    std::unordered_map<CAsyncObject*, LoadRequest*> g_orphans;
++
++    void FreeOrphan(CAsyncObject* object)
++    {
++        auto it = g_orphans.find(object);
++        if (it != g_orphans.end())
++        {
++            delete it->second;
++            g_orphans.erase(it);
++        }
++        AsyncFileReadDestroyObject(object);
++    }
++
++    // Runs on the main thread (the engine's poll handler) once the file has been read.
++    void OnLoaded(void* arg)
++    {
++        LoadRequest* req = static_cast<LoadRequest*>(arg);
++        CMapArea* area = req->area;
++        AsyncFileReadDestroyObject(req->object);   // also closes the file
++        req->object = nullptr;
++
++        auto it = g_areas.find(area);
++        AreaState* st = it != g_areas.end() ? it->second.get() : nullptr;
++        if (!st || st->request != req)             // cannot happen (a purge cancels the request); never touch a stranger
+         {
+-            bytes.resize(size);
+-            read = SFileReadFile(file, bytes.data(), size, nullptr, nullptr, 0) != 0;
++            delete req;
++            return;
+         }
+-        SFileCloseFile(file);
++        st->request = nullptr;
+ 
+         std::string error;
+         auto tile = std::make_unique<wxl::adx::TileData>();
+-        if (!read || !tile->Load(std::move(bytes), &error))
++        if (!tile->Load(std::move(req->data), &error))
++        {
++            wxl::LogCat("TERRAIN", "%s: unusable (%s)", st->adxPath.c_str(), error.c_str());
++            st->file = FileState::Bad;
++        }
++        else
+         {
+-            wxl::LogCat("TERRAIN", "%s: unusable (%s)", st.adxPath.c_str(), read ? error.c_str() : "read failed");
++            wxl::LogCat("TERRAIN", "%s: %zu textures, %zu bytes of alpha", st->adxPath.c_str(), tile->Textures().size(), tile->AlphaBytes());
++            st->tile = std::move(tile);
++            st->file = FileState::Ready;
++            if (DebugOn()) DebugCheckTable(*st, area);
++        }
++        delete req;
++    }
++
++    // Opens the file (a directory lookup, no data is read) and queues the read. Never blocks on the disk.
++    void StartLoad(AreaState& st, CMapArea* area)
++    {
++        SFileImpl* file = nullptr;
++        if (st.adxPath.empty() || !SFileOpenFile(st.adxPath.c_str(), &file) || !file)
++        {
++            st.file = FileState::Absent;           // a tile converted without "Extract sidecar": the normal case
++            return;
++        }
++
++        const uint32_t size = SFileGetFileSize(file, nullptr);
++        if (size == 0 || size > (256u << 20))
++        {
++            SFileCloseFile(file);
++            wxl::LogCat("TERRAIN", "%s: unusable (size %u)", st.adxPath.c_str(), size);
+             st.file = FileState::Bad;
+-            return false;
++            return;
+         }
+ 
+-        wxl::LogCat("TERRAIN", "%s: %zu textures, %zu bytes of alpha", st.adxPath.c_str(), tile->Textures().size(), tile->AlphaBytes());
+-        st.tile = std::move(tile);
+-        st.file = FileState::Ready;
+-        return true;
++        auto* req = new LoadRequest();
++        req->area = area;
++        req->data.resize(size);
++        req->object = AsyncFileReadAllocObject();
++        req->object->m_file = file;
++        req->object->m_buffer = req->data.data();
++        req->object->m_size = size;
++        req->object->m_userArg = req;
++        req->object->m_userPostloadCallback = reinterpret_cast<void*>(&OnLoaded);
++        st.request = req;
++        st.file = FileState::Loading;
++        AsyncFileReadObject(req->object, 0);
++    }
++
++    void CancelLoad(AreaState& st)
++    {
++        LoadRequest* req = st.request;
++        if (!req) return;
++        st.request = nullptr;
++        if (AsyncFile::Cancel(req->object, FreeOrphan))
++        {
++            delete req;                            // not being read: file closed, object recycled
++        }
++        else
++        {
++            req->area = nullptr;                   // being read right now: FreeOrphan deletes it when the read ends
++            g_orphans[req->object] = req;
++        }
+     }
+ 
+     // Works out, once per chunk, which sidecar layers the converted ADT does not have and whether they can be drawn.
+@@ -178,9 +310,12 @@
+         const uint32_t index = 16u * uint32_t(chunk->m_aIndex.y) + uint32_t(chunk->m_aIndex.x);
+         if (index >= wxl::adx::kChunksPerTile) return nullptr;
+         if (st.built[index]) return st.chunks[index].get();
++
++        if (st.file == FileState::Unknown) StartLoad(st, area);
++        if (st.file != FileState::Ready) return nullptr;   // Loading: ask again next time; Absent / Bad: nothing to do
+         st.built[index] = true;
+ 
+-        if (!EnsureTile(st) || !chunk->m_header || !area->m_header) return nullptr;
++        if (!chunk->m_header || !area->m_header) return nullptr;
+ 
+         uint32_t total = 0;
+         const wxl::adx::Layer* layers = st.tile->Layers(index, &total);
+@@ -208,8 +343,19 @@
+         for (uint32_t i = native; i < total && extra->layers.size() < cap; ++i)
+         {
+             const wxl::adx::Layer& l = layers[i];
+-            if (!(l.flags & wxl::adx::kLayerUsesAlpha) || !l.HasAlpha()) continue;   // the engine gives such a layer alpha 0
+-            if (l.textureId >= textureCount) continue;
++            if (!(l.flags & wxl::adx::kLayerUsesAlpha) || !l.HasAlpha())   // the engine gives such a layer alpha 0
++            {
++                if (DebugOn())
++                    wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u (texture %u) has no alpha map and is skipped", st.adxPath.c_str(), index, i, l.textureId);
++                continue;
++            }
++            if (l.textureId >= textureCount)
++            {
++                if (DebugOn() && ReportOnce(st, l.textureId, 0))
++                    wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u uses texture id %u but the ADT's MTEX has only %u entries; layer skipped",
++                                st.adxPath.c_str(), index, i, l.textureId, textureCount);
++                continue;
++            }
+             ExtraLayer e;
+             e.sidecarIndex = i;
+             e.textureId = l.textureId;
+@@ -221,6 +367,15 @@
+         return st.chunks[index].get();
+     }
+ 
++    // True while a tile's sidecar is still being read: its chunks must not be merged yet (see ChunkHasExtraLayers).
++    bool SidecarPending(CMapChunk* chunk)
++    {
++        if (!Cfg().enabled || !chunk) return false;
++        CMapArea* area = AreaOf(chunk);
++        AreaState* st = area ? FindArea(area) : nullptr;
++        return st && st->file == FileState::Loading;
++    }
++
+     ChunkExtra* Lookup(CMapChunk* chunk)
+     {
+         if (!Cfg().enabled || !chunk) return nullptr;
+@@ -228,6 +383,7 @@
+         if (!area) return nullptr;
+         AreaState* st = FindArea(area);
+         if (!st || st->file == FileState::Absent || st->file == FileState::Bad) return nullptr;
++        // Unknown starts the read, Loading returns null here: nothing is drawn until the data has arrived.
+         ChunkExtra* c = BuildChunk(*st, area, chunk);
+         return (c && c->valid) ? c : nullptr;
+     }
+@@ -244,6 +400,8 @@
+             l.alpha.resize(wxl::adx::kAlphaTexels);
+             if (st.tile->DecodeAlpha(index, l.sidecarIndex, l.alpha.data()))
+                 usable.push_back(std::move(l));
++            else if (DebugOn())
++                wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u: the alpha map cannot be decoded; layer skipped", st.adxPath.c_str(), index, l.sidecarIndex);
+         }
+         c.layers = std::move(usable);
+         if (c.layers.size() > kMaxGroups * kLayersPerGroup) c.layers.resize(kMaxGroups * kLayersPerGroup);
+@@ -340,6 +498,7 @@
+     {
+         auto it = g_areas.find(area);
+         if (it == g_areas.end()) return;
++        CancelLoad(*it->second);
+         for (auto& c : it->second->chunks)
+             if (c) FreeChunk(*c);
+         if (g_lastKey == area)
+@@ -352,7 +511,9 @@
+ 
+     bool ChunkHasExtraLayers(CMapChunk* chunk)
+     {
+-        return Lookup(chunk) != nullptr;
++        // Lookup starts the read the first time. While the file is still on its way the answer is "maybe": such chunks are
++        // not merged, so they can still be drawn with their extra layers once the data arrives.
++        return Lookup(chunk) != nullptr || SidecarPending(chunk);
+     }
+ 
+     void RenderExtraLayers(CMapRenderChunk* rc)
+@@ -415,7 +576,16 @@
+ 
+                 CMapAreaTexture* areaTexture = &area->m_textures.m_data[layer.textureId];
+                 if (!areaTexture->m_texture) area->LoadTerrainTexture(areaTexture, int32_t(layer.textureId));
+-                if (!areaTexture->m_texture) continue;
++                if (!areaTexture->m_texture)
++                {
++                    if (DebugOn() && ReportOnce(*st, layer.textureId, 1))
++                        wxl::LogCat("TERRAIN", "%s [debug] texture %u ('%s') could not be loaded; its layers are skipped", st->adxPath.c_str(), layer.textureId,
++                                    areaTexture->m_textureName ? areaTexture->m_textureName : "(null)");
++                    continue;
++                }
++                if (DebugOn() && ReportOnce(*st, layer.textureId, 2) && !FileExists(areaTexture->m_textureName))
++                    wxl::LogCat("TERRAIN", "%s [debug] texture %u ('%s') is not in any archive or data folder; the engine draws its default texture",
++                                st->adxPath.c_str(), layer.textureId, areaTexture->m_textureName ? areaTexture->m_textureName : "(null)");
+ 
+                 CGxTex* gxTex = TextureGetGxTex(areaTexture->m_texture, 0, nullptr);
+                 g_theGxDevicePtr->RsSet(GxRs_Texture0, gxTex);
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.h b/WoW/Source/WorldClient/TerrainSidecar.h
+--- a/WoW/Source/WorldClient/TerrainSidecar.h	2026-12-05 17:20:05.791013315 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.h	2026-12-05 17:21:14.780636680 +0000
+@@ -16,6 +16,9 @@
+ //   * 8 bit alpha straight from the sidecar (built with the engine's own CMapRenderChunk::UnpackAlphaShadowBits, so
+ //     the shadow channel is the chunk's real shadow map),
+ //   * the layer's MCLY flags honoured the way the engine does (0x80 no lighting, 0x40 animated).
++// The .adx is read through the engine's async file queue (like the ADT itself), never on the render path. Until it has
++// arrived the tile is drawn as the stock client would, and the extra layers appear when the data is in. A request that is
++// still queued or being read when the tile is purged is cancelled with AsyncFile::Cancel.
+ // Chunks that have extra layers are never merged with a neighbour into one render chunk (CanMergeChunkLayers).
+ //
+ // Not done (see README, "Terrain sidecar")
+@@ -27,6 +30,7 @@
+ //     [TerrainSidecar]
+ //     Enabled=0           ; 1 = look for <tile>.adx beside every loaded tile and draw its extra layers
+ //     MaxExtraLayers=12   ; 1..12, extra layers drawn per chunk (3 per pass)
++//     DebugMissingTextures=0 ; 1 = log, once per tile and texture, everything that stops a layer from being drawn
+ // Log lines (WXL.log, [Log] Enabled=1) are in category TERRAIN.
+ #pragma once
+ 
+@@ -44,8 +48,9 @@
+     /// CMapArea::Purge / destructor: frees everything held for the tile (textures included). Safe to call twice.
+     void OnAreaPurge(CMapArea* area);
+ 
+-    /// True when the sidecar gives this chunk layers the converted ADT does not have. May read the tile's .adx the
+-    /// first time it is asked about that tile. Used to keep such chunks out of merged render chunks.
++    /// True when the sidecar gives this chunk layers the converted ADT does not have, or may still give it some (the
++    /// tile's .adx is queued but not read yet). Starts the asynchronous read the first time it is asked about a tile.
++    /// Used to keep such chunks out of merged render chunks.
+     bool ChunkHasExtraLayers(CMapChunk* chunk);
+ 
+     /// Called right after the engine has drawn the render chunk's own layers (state as left by RenderSetup and the

@@ -44,6 +44,7 @@
 #include "WoW/Source/WorldClient/DayNight__DNInfo.h"
 #include "WoW/Source/WorldClient/DayNight.h"
 #include "Engine/Source/Model2/M2Light.h"
+#include "WoW/Source/WorldClient/TerrainSidecar.h"
 
 // STATIC: 0x00A3FBB8
 static const uint16_t s_bitMask[8] = { 0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80 };
@@ -1382,6 +1383,11 @@ void CMapChunk::RenderPrep() {
 bool CMapChunk::CanMergeChunkLayers(CMapChunk* chunkA, CMapChunk* chunkB) {
     chunkB->m_bLoaded = 1;
     chunkA->m_bLoaded = 1;
+
+    // Chunks that get extra layers from the .adx are drawn on their own: the extra pass is per map chunk.
+    if (TerrainSidecar::ChunkHasExtraLayers(chunkA) || TerrainSidecar::ChunkHasExtraLayers(chunkB)) {
+        return false;
+    }
 
     if (CMap::header.m_flags & 4) {
         uint32_t count = chunkB->m_header->m_nLayers;

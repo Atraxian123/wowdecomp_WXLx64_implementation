@@ -1,0 +1,1455 @@
+diff -ruN '--exclude=WXL.log' "orig/Example config files/WXLSetup.ini" "b/Example config files/WXLSetup.ini"
+--- "orig/Example config files/WXLSetup.ini"	2026-12-05 09:58:36.000000000 +0000
++++ "b/Example config files/WXLSetup.ini"	2026-12-05 15:58:32.105159415 +0000
+@@ -355,3 +355,6 @@
+ DoodadListEarlyOut=0
+ ;put it to 1 if you want the normal early out behavior for doodads lists, to test if it fixes the doodads popping in and out in Eversong Woods
+ 
++[TerrainSidecar]
++Enabled=0
++MaxExtraLayers=12
+diff -ruN '--exclude=WXL.log' orig/README.md b/README.md
+--- a/README.md	2026-12-05 09:58:36.000000000 +0000
++++ b/README.md	2026-12-05 15:58:31.996174695 +0000
+@@ -303,6 +303,21 @@
+ `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and it leaves the models to the client
+ when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
+ 
++### Terrain sidecar (`.adx`): texture layers beyond the 4 of a 3.3.5a ADT
++
++The WarcraftXL converter keeps at most 4 layers per terrain chunk in the converted ADT. With its "Extract sidecar" option on it writes `<tile>.adx` beside `<tile>.adt`; this module reads that file and draws the layers the ADT could not carry (the sample map has up to 8 per chunk, 1283 chunks over 4).
++
++```ini
++[TerrainSidecar]
++Enabled=0            ; 1 = look for <tile>.adx next to every loaded tile
++MaxExtraLayers=12    ; 1..12 extra layers per chunk (3 per blend texture)
++```
++
++* After the engine draws a chunk, each extra layer is drawn as one more alpha pass over it, exactly like the engine's own layers 1-3 (same vertex buffers, vertex/pixel shaders, lighting, `MCLY` flags 0x80 / 0x40), with the unreduced 8 bit alpha and the chunk's real shadow channel. Chunks with extras are not merged with neighbours.
++* The sidecar is checked against the ADT (same texture ids for the first layers); a mismatch ignores that chunk and logs it (category `TERRAIN`).
++* **Not done:** layers 0-3 keep the 4 bit precision of the converted ADT; height textures / MTXP height blending and the MTXP UV scale are parsed but not applied; the fixed function and big alpha (`MPHD` 0x4) terrain paths are left alone; `.mpx` is not used.
++* Parser: `WoW/Source/WorldClient/AdxFile.*` (no engine dependencies). Test it with `Tools/WxlModuleTest/run_adx_tests.sh <folder with .adt/.adx>`.
++
+ ### Modern water (`wxl_water`)
+ 
+ Lakes, rivers, the sea and indoor pools shaded with moving waves, refraction, foam, sun highlights and scene reflections (magma and slime
+diff -ruN '--exclude=WXL.log' orig/Tools/WxlModuleTest/adx_reader_test.cpp b/Tools/WxlModuleTest/adx_reader_test.cpp
+--- a/Tools/WxlModuleTest/adx_reader_test.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/Tools/WxlModuleTest/adx_reader_test.cpp	2026-12-05 11:03:24.007916241 +0000
+@@ -0,0 +1,272 @@
++// Test of the .adx sidecar reader (WoW/Source/WorldClient/AdxFile.cpp) against real converter output.
++//
++//   Tools/WxlModuleTest/run_adx_tests.sh <folder with 2805.mpx, 2805_*_*.adt, 2805_*_*.adx>
++//
++// Checks, for every .adx in the folder: it parses; TEXS has as many entries as the converted ADT's MTEX and the same
++// paths; every chunk has at least as many layers as the converted ADT's MCNK and the first ones use the same texture
++// ids; every layer flagged "uses alpha" decodes to 4096 texels. Then synthetic blobs for the three alpha encodings,
++// malformed input, and a bit-flip fuzz over a real file (run it under ASan / UBSan: nothing may read out of bounds).
++#include "WoW/Source/WorldClient/AdxFile.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <map>
++#include <random>
++#include <string>
++#include <vector>
++
++namespace fs = std::filesystem;
++using namespace wxl::adx;
++
++namespace
++{
++    int g_failed = 0;
++    void Check(bool ok, const char* what)
++    {
++        std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what);
++        if (!ok) ++g_failed;
++    }
++
++    std::vector<uint8_t> ReadAll(const fs::path& p)
++    {
++        std::ifstream f(p, std::ios::binary);
++        return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++    }
++
++    uint32_t Rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
++
++    // Chunk names are stored reversed on disk (MTEX appears as the bytes XETM).
++    constexpr uint32_t DiskTag(char a, char b, char c, char d) { return uint32_t(uint8_t(a)) << 24 | uint32_t(uint8_t(b)) << 16 | uint32_t(uint8_t(c)) << 8 | uint32_t(uint8_t(d)); }
++
++    // What the converted (3.3.5a) ADT says about a tile.
++    struct Converted
++    {
++        std::vector<std::string> mtex;
++        struct Chunk { uint32_t nLayers = 0; std::vector<uint32_t> textureIds; };
++        std::vector<Chunk> chunks;
++    };
++
++    bool ParseConverted(const std::vector<uint8_t>& d, Converted& out)
++    {
++        size_t o = 0;
++        while (o + 8 <= d.size())
++        {
++            const uint32_t tag = Rd32(&d[o]), size = Rd32(&d[o + 4]);
++            if (o + 8 + size > d.size()) return false;
++            const uint8_t* data = &d[o + 8];
++            if (tag == DiskTag('M', 'T', 'E', 'X'))
++            {
++                size_t s = 0;
++                while (s < size)
++                {
++                    std::string str(reinterpret_cast<const char*>(data + s));
++                    if (!str.empty()) out.mtex.push_back(str);
++                    s += str.size() + 1;
++                }
++            }
++            else if (tag == DiskTag('M', 'C', 'N', 'K'))
++            {
++                Converted::Chunk c;
++                c.nLayers = Rd32(data + 12);
++                const uint32_t ofsLayer = Rd32(data + 0x1C); // from the start of the chunk including its 8 byte header
++                if (ofsLayer && ofsLayer + 8 + uint64_t(c.nLayers) * 16 <= size + 8)
++                    for (uint32_t i = 0; i < c.nLayers; ++i)
++                        c.textureIds.push_back(Rd32(data - 8 + ofsLayer + 8 + i * 16));
++                out.chunks.push_back(c);
++            }
++            o += 8 + size;
++        }
++        return true;
++    }
++
++    std::string Lower(std::string s) { for (char& c : s) c = char(std::tolower(uint8_t(c))); return s; }
++    std::string Slash(std::string s) { for (char& c : s) if (c == '\\') c = '/'; return s; }
++}
++
++int main(int argc, char** argv)
++{
++    if (argc < 2) { std::printf("usage: adx_reader_test <folder>\n"); return 2; }
++    const fs::path dir = argv[1];
++
++    // ---- synthetic alpha blobs ----
++    std::printf("alpha encodings\n");
++    {
++        uint8_t out[kAlphaTexels];
++
++        std::vector<uint8_t> raw8(4096);
++        for (int i = 0; i < 4096; ++i) raw8[i] = uint8_t(i * 7);
++        Check(DecodeAlphaBlob(raw8.data(), 4096, AlphaEncoding::Raw8, out) && !std::memcmp(out, raw8.data(), 4096), "raw 8 bit is copied");
++        Check(!DecodeAlphaBlob(raw8.data(), 4095, AlphaEncoding::Raw8, out), "raw 8 bit: short blob rejected");
++
++        std::vector<uint8_t> raw4(2048);
++        for (int i = 0; i < 2048; ++i) raw4[i] = uint8_t(((i & 15) << 4) | ((i + 1) & 15));
++        Check(DecodeAlphaBlob(raw4.data(), 2048, AlphaEncoding::Raw4, out), "raw 4 bit decodes");
++        Check(out[0] == (raw4[0] & 15) * 17 && out[1] == (raw4[0] >> 4) * 17, "raw 4 bit: first texel is the LOW nibble, value = nibble * 17");
++        Check(out[4094] == (raw4[2047] & 15) * 17 && out[4095] == (raw4[2047] >> 4) * 17, "raw 4 bit: last texel");
++
++        // 4096 texels = 32 fills of 128 (0x80|0x00 count is 0..127, so use 127 + 1 runs): 32 * 128 -> 4096 via 127 + 1 pairs
++        std::vector<uint8_t> rle;
++        for (int i = 0; i < 32; ++i) { rle.push_back(0x80 | 127); rle.push_back(uint8_t(i)); rle.push_back(0x80 | 1); rle.push_back(uint8_t(i)); }
++        Check(DecodeAlphaBlob(rle.data(), uint32_t(rle.size()), AlphaEncoding::Rle, out), "rle fill runs decode");
++        Check(out[0] == 0 && out[127] == 0 && out[128] == 1 && out[4095] == 31, "rle fill values land in the right place");
++
++        std::vector<uint8_t> copy;
++        for (int i = 0; i < 4096 / 64; ++i) { copy.push_back(64); for (int k = 0; k < 64; ++k) copy.push_back(uint8_t(i + k)); }
++        Check(DecodeAlphaBlob(copy.data(), uint32_t(copy.size()), AlphaEncoding::Rle, out) && out[64] == 1 && out[4095] == 63 + 63, "rle copy runs decode");
++
++        std::vector<uint8_t> over = {0x80 | 127, 5};
++        for (int i = 0; i < 40; ++i) { over.push_back(0x80 | 127); over.push_back(9); }
++        Check(!DecodeAlphaBlob(over.data(), uint32_t(over.size()), AlphaEncoding::Rle, out), "rle: a run that overshoots 4096 is rejected");
++        std::vector<uint8_t> trunc = {0x80 | 127, 5};
++        Check(!DecodeAlphaBlob(trunc.data(), uint32_t(trunc.size()), AlphaEncoding::Rle, out), "rle: a stream that ends early is rejected");
++        std::vector<uint8_t> shortCopy = {64, 1, 2, 3};
++        Check(!DecodeAlphaBlob(shortCopy.data(), uint32_t(shortCopy.size()), AlphaEncoding::Rle, out), "rle: a copy run past the end is rejected");
++
++        uint8_t a[kAlphaTexels];
++        for (int i = 0; i < 4096; ++i) a[i] = uint8_t(i);
++        FixAlphaEdges(a);
++        Check(a[63] == a[62] && a[64 * 10 + 63] == a[64 * 10 + 62] && a[64 * 63 + 5] == a[64 * 62 + 5] && a[4095] == a[64 * 62 + 63], "edge fix copies column 62 / row 62");
++    }
++
++    std::printf("malformed input\n");
++    {
++        Container c; TileData t; std::string err;
++        Check(!c.Load({}, &err), "empty file rejected");
++        std::vector<uint8_t> bad(64, 0);
++        Check(!c.Load(std::vector<uint8_t>(bad), &err), "bad magic rejected");
++        std::vector<uint8_t> hdr(32, 0);
++        uint32_t v[8] = { kMagic, 2, kKindTile, 0, 32, 32, 0, 0 };
++        std::memcpy(hdr.data(), v, 32);
++        Check(!c.Load(std::vector<uint8_t>(hdr), &err), "unknown version rejected");
++        v[1] = 1; v[3] = 1000000;
++        std::memcpy(hdr.data(), v, 32);
++        Check(!c.Load(std::vector<uint8_t>(hdr), &err), "section count past the file rejected");
++        v[3] = 0;
++        std::memcpy(hdr.data(), v, 32);
++        Check(t.Load(std::vector<uint8_t>(hdr), &err) && t.LayerCount(0) == 0, "a tile with no sections loads, with no layers");
++        v[2] = kKindMap;
++        std::memcpy(hdr.data(), v, 32);
++        Check(!t.Load(std::vector<uint8_t>(hdr), &err), "a map file is not a tile");
++    }
++
++    // ---- real data ----
++    std::printf("real tiles in %s\n", dir.string().c_str());
++    std::vector<fs::path> adx;
++    for (auto& e : fs::directory_iterator(dir))
++        if (e.path().extension() == ".adx") adx.push_back(e.path());
++    Check(!adx.empty(), "found .adx files");
++
++    uint64_t totalLayers = 0, extraLayers = 0, chunksWithExtras = 0, alphaMaps = 0, maxLayers = 0;
++    uint64_t enc[3] = {};
++    bool sawReference = false;
++    uint64_t referenceSum = 0, referenceCount = 0;
++    std::vector<uint8_t> fuzzSource;
++
++    for (const fs::path& path : adx)
++    {
++        fs::path adtPath = path; adtPath.replace_extension(".adt");
++        TileData tile; std::string err;
++        std::vector<uint8_t> bytes = ReadAll(path);
++        if (fuzzSource.empty()) fuzzSource = bytes;
++        if (!tile.Load(std::move(bytes), &err)) { std::printf("  [FAIL] %s: %s\n", path.filename().string().c_str(), err.c_str()); ++g_failed; continue; }
++
++        Converted conv;
++        const bool haveAdt = fs::exists(adtPath) && ParseConverted(ReadAll(adtPath), conv);
++        bool ok = haveAdt && conv.chunks.size() == 256;
++        if (!ok) std::printf("    converted ADT: parsed=%d chunks=%zu mtex=%zu\n", int(haveAdt), conv.chunks.size(), conv.mtex.size());
++        if (ok)
++        {
++            ok = conv.mtex.size() == tile.Textures().size();
++            for (size_t i = 0; ok && i < conv.mtex.size(); ++i)
++                ok = Lower(Slash(conv.mtex[i])) == Lower(Slash(tile.Textures()[i].path));
++            if (!ok) std::printf("    texture table differs: ADT MTEX %zu, TEXS %zu\n", conv.mtex.size(), tile.Textures().size());
++        }
++        bool layersOk = ok, alphaOk = true;
++        uint64_t tileSum = 0, tileMaps = 0;
++        for (uint32_t ch = 0; ok && ch < 256; ++ch)
++        {
++            uint32_t n = 0;
++            const Layer* layers = tile.Layers(ch, &n);
++            const Converted::Chunk& cc = conv.chunks[ch];
++            if (n < cc.nLayers) { layersOk = false; std::printf("    chunk %u: sidecar has %u layers, ADT has %u\n", ch, n, cc.nLayers); }
++            for (uint32_t i = 0; layersOk && i < cc.textureIds.size() && i < n; ++i)
++                if (layers[i].textureId != cc.textureIds[i]) { layersOk = false; std::printf("    chunk %u layer %u: texture id %u vs ADT %u\n", ch, i, layers[i].textureId, cc.textureIds[i]); }
++            totalLayers += n;
++            if (n > maxLayers) maxLayers = n;
++            if (n > cc.nLayers) { ++chunksWithExtras; extraLayers += n - cc.nLayers; }
++            for (uint32_t i = 0; i < n; ++i)
++            {
++                if (layers[i].textureId >= tile.Textures().size()) { layersOk = false; std::printf("    chunk %u layer %u: texture id out of range\n", ch, i); }
++                if (layers[i].alphaEncoding < 3) ++enc[layers[i].alphaEncoding];
++                const bool wants = (layers[i].flags & kLayerUsesAlpha) != 0;
++                uint8_t a[kAlphaTexels];
++                const bool decoded = tile.DecodeAlpha(ch, i, a);
++                if (wants != decoded) { alphaOk = false; std::printf("    chunk %u layer %u: flag says alpha=%d, decode=%d\n", ch, i, wants, decoded); }
++                if (decoded) { ++alphaMaps; ++tileMaps; for (uint32_t k = 0; k < kAlphaTexels; ++k) tileSum += a[k]; }
++            }
++        }
++        std::printf("  %s: %zu textures, %llu alpha maps\n", path.filename().string().c_str(), tile.Textures().size(), (unsigned long long)tileMaps);
++        Check(ok && layersOk, "  layers and textures agree with the converted ADT");
++        Check(alphaOk, "  every layer flagged 'uses alpha' decodes, no other layer does");
++        if (path.filename() == "2805_36_20.adx") { sawReference = true; referenceSum = tileSum; referenceCount = tileMaps; }
++    }
++
++    std::printf("summary: %llu layers, up to %llu per chunk, %llu chunks carry layers the stock client cannot draw (%llu layers), %llu alpha maps (raw8 %llu, rle %llu, raw4 %llu)\n",
++                (unsigned long long)totalLayers, (unsigned long long)maxLayers, (unsigned long long)chunksWithExtras, (unsigned long long)extraLayers,
++                (unsigned long long)alphaMaps, (unsigned long long)enc[0], (unsigned long long)enc[1], (unsigned long long)enc[2]);
++    Check(chunksWithExtras > 0, "the sample contains chunks with more layers than the converted ADT");
++
++    if (sawReference) // computed by an independent Python decoder over the same file
++        Check(referenceSum == 168525360ull && referenceCount == 498, "2805_36_20: alpha checksum equals the independent Python decoder");
++
++    // ---- the map file ----
++    {
++        fs::path mpx;
++        for (auto& e : fs::directory_iterator(dir)) if (e.path().extension() == ".mpx") mpx = e.path();
++        if (!mpx.empty())
++        {
++            std::printf("map file %s\n", mpx.filename().string().c_str());
++            Container c;
++            Check(c.Load(ReadAll(mpx)) && c.Kind() == kKindMap, "kind is map");
++        }
++    }
++
++    // ---- fuzz: flip bytes of a real file, nothing may crash or read out of bounds ----
++    if (!fuzzSource.empty())
++    {
++        std::printf("fuzz\n");
++        std::mt19937 rng(12345);
++        int loaded = 0, rejected = 0;
++        for (int iter = 0; iter < 400; ++iter)
++        {
++            std::vector<uint8_t> f = fuzzSource;
++            const int flips = 1 + int(rng() % 24);
++            for (int k = 0; k < flips; ++k)
++            {
++                // half of the flips hit the first 64 KB (header, directory, tables), the rest anywhere
++                const size_t span = (rng() & 1) ? std::min<size_t>(f.size(), 65536) : f.size();
++                f[rng() % span] = uint8_t(rng());
++            }
++            if (iter % 7 == 0) f.resize(rng() % f.size()); // truncation
++            TileData t;
++            if (!t.Load(std::move(f))) { ++rejected; continue; }
++            ++loaded;
++            uint8_t a[kAlphaTexels];
++            for (uint32_t ch = 0; ch < 256; ++ch)
++            {
++                uint32_t n = 0;
++                const Layer* layers = t.Layers(ch, &n);
++                for (uint32_t i = 0; layers && i < n; ++i) t.DecodeAlpha(ch, i, a);
++            }
++        }
++        std::printf("  %d files loaded, %d rejected, no crash\n", loaded, rejected);
++        Check(true, "fuzzed files handled");
++    }
++
++    std::printf(g_failed ? "FAILED (%d)\n" : "all passed\n", g_failed);
++    return g_failed ? 1 : 0;
++}
+diff -ruN '--exclude=WXL.log' orig/Tools/WxlModuleTest/run_adx_tests.sh b/Tools/WxlModuleTest/run_adx_tests.sh
+--- a/Tools/WxlModuleTest/run_adx_tests.sh	1970-01-01 00:00:00.000000000 +0000
++++ b/Tools/WxlModuleTest/run_adx_tests.sh	2026-12-05 11:02:28.952685824 +0000
+@@ -0,0 +1,9 @@
++#!/bin/sh
++# Builds and runs the .adx reader test from the repository root: run_adx_tests.sh <folder with the .adx/.adt/.mpx files>
++set -e
++ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
++OUT="${TMPDIR:-/tmp}/adx_reader_test"
++mkdir -p "$OUT"
++g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -Wextra -I "$ROOT" \
++    "$ROOT/Tools/WxlModuleTest/adx_reader_test.cpp" "$ROOT/WoW/Source/WorldClient/AdxFile.cpp" -o "$OUT/adx_reader_test"
++"$OUT/adx_reader_test" "${1:?usage: run_adx_tests.sh <folder>}"
+diff -ruN '--exclude=WXL.log' orig/WoW/Source/WorldClient/AdxFile.cpp b/WoW/Source/WorldClient/AdxFile.cpp
+--- a/WoW/Source/WorldClient/AdxFile.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/WoW/Source/WorldClient/AdxFile.cpp	2026-12-05 11:01:39.126502245 +0000
+@@ -0,0 +1,323 @@
++// See AdxFile.h. Standard library only.
++#include "WoW/Source/WorldClient/AdxFile.h"
++
++#include <cstring>
++
++namespace wxl::adx
++{
++    namespace
++    {
++        constexpr uint32_t kHeaderSize  = 32;
++        constexpr uint32_t kSectionSize = 16;
++        constexpr uint32_t kMaxSections = 4096;
++        constexpr uint32_t kTextureSize = 32;
++        constexpr uint32_t kLayerSize   = 32;
++        constexpr uint32_t kChdrEntry   = 128;
++        constexpr uint32_t kMaxTextures = 65536;
++        constexpr uint32_t kMaxLayers   = kChunksPerTile * 64; // far above anything real (a chunk has at most a few dozen)
++
++        inline uint32_t Rd32(const uint8_t* p)
++        {
++            uint32_t v;
++            std::memcpy(&v, p, 4); // the format is little endian; the client is x86
++            return v;
++        }
++
++        inline float RdF(const uint8_t* p)
++        {
++            float v;
++            std::memcpy(&v, p, 4);
++            return v;
++        }
++
++        // a + b <= limit without overflow
++        inline bool Fits(uint64_t offset, uint64_t size, uint64_t limit) { return offset + size <= limit; }
++
++        void SetError(std::string* e, const char* msg)
++        {
++            if (e) *e = msg;
++        }
++    }
++
++    // ------------------------------------------------------------------------------------------------------------
++    // Container
++    // ------------------------------------------------------------------------------------------------------------
++
++    bool Container::Load(std::vector<uint8_t>&& file, std::string* error)
++    {
++        m_file = std::move(file);
++        m_sections.clear();
++        m_kind = m_stringsOffset = m_stringsSize = 0;
++
++        const uint64_t size = m_file.size();
++        if (size < kHeaderSize) { SetError(error, "file shorter than the header"); return false; }
++
++        const uint8_t* h = m_file.data();
++        if (Rd32(h + 0) != kMagic)   { SetError(error, "bad magic (not an .adx / .mpx)"); return false; }
++        if (Rd32(h + 4) != kVersion) { SetError(error, "unsupported version"); return false; }
++
++        m_kind                 = Rd32(h + 8);
++        const uint32_t count   = Rd32(h + 12);
++        const uint32_t dirOff  = Rd32(h + 16);
++        m_stringsOffset        = Rd32(h + 20);
++        m_stringsSize          = Rd32(h + 24);
++
++        if (count > kMaxSections)                                  { SetError(error, "too many sections"); return false; }
++        if (!Fits(dirOff, uint64_t(count) * kSectionSize, size))   { SetError(error, "section directory outside the file"); return false; }
++        if (!Fits(m_stringsOffset, m_stringsSize, size))           { SetError(error, "string blob outside the file"); return false; }
++
++        m_sections.reserve(count);
++        for (uint32_t i = 0; i < count; ++i)
++        {
++            const uint8_t* e = h + dirOff + uint64_t(i) * kSectionSize;
++            SectionInfo s;
++            s.id = Rd32(e + 0);
++            s.flags = Rd32(e + 4);
++            s.offset = Rd32(e + 8);
++            s.size = Rd32(e + 12);
++
++            // A bad section is skipped, not fatal: new / unknown sections must never break an old reader.
++            if (!Fits(s.offset, s.size, size)) continue;
++            m_sections.push_back(s);
++        }
++        return true;
++    }
++
++    const SectionInfo* Container::Find(uint32_t sectionId, uint8_t source) const
++    {
++        for (const SectionInfo& s : m_sections)
++            if (s.id == sectionId && (source == SrcAny || s.Source() == source))
++                return &s;
++        return nullptr;
++    }
++
++    const uint8_t* Container::Payload(const SectionInfo& s) const
++    {
++        if (!Fits(s.offset, s.size, m_file.size())) return nullptr;
++        return m_file.data() + s.offset;
++    }
++
++    bool Container::TableEntry(const SectionInfo& s, uint16_t index, const uint8_t** data, uint32_t* size) const
++    {
++        if (!s.IsTable() || s.size < 4) return false;
++        const uint8_t* p = Payload(s);
++        if (!p) return false;
++        const uint32_t count = Rd32(p);
++        if (!Fits(4, uint64_t(count) * 12, s.size)) return false;
++        for (uint32_t i = 0; i < count; ++i)
++        {
++            const uint8_t* e = p + 4 + uint64_t(i) * 12;
++            uint16_t idx;
++            std::memcpy(&idx, e, 2);
++            if (idx != index) continue;
++            const uint32_t off = Rd32(e + 4), len = Rd32(e + 8);
++            if (!Fits(off, len, s.size)) return false;
++            if (data) *data = p + off;
++            if (size) *size = len;
++            return true;
++        }
++        return false;
++    }
++
++    std::string Container::String(uint32_t offset) const
++    {
++        if (offset == kNoOffset || offset >= m_stringsSize) return std::string();
++        const char* base = reinterpret_cast<const char*>(m_file.data()) + m_stringsOffset;
++        const uint32_t avail = m_stringsSize - offset;
++        const void* nul = std::memchr(base + offset, 0, avail);
++        const uint32_t len = nul ? uint32_t(static_cast<const char*>(nul) - (base + offset)) : avail;
++        return std::string(base + offset, len);
++    }
++
++    // ------------------------------------------------------------------------------------------------------------
++    // Alpha decoding
++    // ------------------------------------------------------------------------------------------------------------
++
++    bool DecodeAlphaBlob(const uint8_t* blob, uint32_t size, AlphaEncoding enc, uint8_t* out)
++    {
++        if (!blob || !out) return false;
++
++        switch (enc)
++        {
++        case AlphaEncoding::Raw8:
++            if (size < kAlphaTexels) return false;
++            std::memcpy(out, blob, kAlphaTexels);
++            return true;
++
++        case AlphaEncoding::Raw4:
++            if (size < kAlphaTexels / 2) return false;
++            for (uint32_t i = 0; i < kAlphaTexels / 2; ++i)
++            {
++                out[2 * i]     = uint8_t((blob[i] & 0x0F) * 17); // first texel: LOW nibble
++                out[2 * i + 1] = uint8_t((blob[i] >> 4) * 17);
++            }
++            return true;
++
++        case AlphaEncoding::Rle:
++        {
++            // Retail compressed alpha: a control byte, bit 7 = fill (one value byte follows) else copy (n bytes follow),
++            // low 7 bits = run length. Decodes to exactly 4096 texels; a run that overshoots is malformed.
++            uint32_t in = 0, o = 0;
++            while (o < kAlphaTexels)
++            {
++                if (in >= size) return false;
++                const uint8_t control = blob[in++];
++                const uint32_t n = control & 0x7F;
++                if (control & 0x80)
++                {
++                    if (in >= size) return false;
++                    const uint8_t v = blob[in++];
++                    if (o + n > kAlphaTexels) return false;
++                    std::memset(out + o, v, n);
++                    o += n;
++                }
++                else
++                {
++                    if (!Fits(in, n, size) || o + n > kAlphaTexels) return false;
++                    std::memcpy(out + o, blob + in, n);
++                    in += n;
++                    o += n;
++                }
++            }
++            return true;
++        }
++        }
++        return false;
++    }
++
++    void FixAlphaEdges(uint8_t* a)
++    {
++        for (uint32_t y = 0; y < kAlphaSide - 1; ++y)
++            a[y * kAlphaSide + 63] = a[y * kAlphaSide + 62];
++        std::memcpy(a + 63 * kAlphaSide, a + 62 * kAlphaSide, kAlphaSide);
++    }
++
++    // ------------------------------------------------------------------------------------------------------------
++    // TileData
++    // ------------------------------------------------------------------------------------------------------------
++
++    bool TileData::Load(std::vector<uint8_t>&& file, std::string* error)
++    {
++        m_textures.clear();
++        m_layers.clear();
++        m_alpha.clear();
++        std::memset(m_first, 0, sizeof(m_first));
++        std::memset(m_count, 0, sizeof(m_count));
++        std::memset(m_chunkFlags, 0, sizeof(m_chunkFlags));
++
++        Container c;
++        if (!c.Load(std::move(file), error)) return false;
++        if (c.Kind() != kKindTile) { SetError(error, "not a tile sidecar (.adx)"); return false; }
++
++        // ---- TEXS: optional (a tile without textures has none, and then has no layers either) ----
++        if (const SectionInfo* t = c.Find(id::TEXS, SrcTex0))
++        {
++            const uint8_t* p = c.Payload(*t);
++            if (t->size < 8) { SetError(error, "TEXS too short"); return false; }
++            const uint32_t n = Rd32(p);
++            if (n > kMaxTextures || !Fits(8, uint64_t(n) * kTextureSize, t->size)) { SetError(error, "TEXS table outside the section"); return false; }
++            m_textures.resize(n);
++            for (uint32_t i = 0; i < n; ++i)
++            {
++                const uint8_t* e = p + 8 + uint64_t(i) * kTextureSize;
++                Texture& tx = m_textures[i];
++                tx.fileDataId       = Rd32(e + 0);
++                tx.path             = c.String(Rd32(e + 4));
++                tx.heightFileDataId = Rd32(e + 8);
++                tx.heightPath       = c.String(Rd32(e + 12));
++                tx.mtxpFlags        = Rd32(e + 16);
++                tx.heightScale      = RdF(e + 20);
++                tx.heightOffset     = RdF(e + 24);
++                tx.mtxpUnknown      = Rd32(e + 28);
++            }
++        }
++
++        // ---- CHDR: only the flags are kept ----
++        if (const SectionInfo* h = c.Find(id::CHDR))
++        {
++            if (h->size >= uint64_t(kChunksPerTile) * kChdrEntry)
++            {
++                const uint8_t* p = c.Payload(*h);
++                for (uint32_t i = 0; i < kChunksPerTile; ++i)
++                    m_chunkFlags[i] = Rd32(p + uint64_t(i) * kChdrEntry);
++            }
++        }
++
++        // ---- CLAY + ALPH ----
++        const SectionInfo* cl = c.Find(id::CLAY, SrcTex0);
++        const SectionInfo* al = c.Find(id::ALPH, SrcTex0);
++        if (!cl) return true;                    // no textures on this tile: nothing to draw, but not an error
++        if (!al) { SetError(error, "CLAY without ALPH"); return false; }
++
++        const uint8_t* p = c.Payload(*cl);
++        const uint64_t tableBytes = 8 + uint64_t(kChunksPerTile) * 8;
++        if (cl->size < tableBytes) { SetError(error, "CLAY too short"); return false; }
++        const uint32_t total = Rd32(p);
++        if (total > kMaxLayers || !Fits(tableBytes, uint64_t(total) * kLayerSize, cl->size)) { SetError(error, "CLAY layer table outside the section"); return false; }
++
++        m_layers.resize(total);
++        for (uint32_t i = 0; i < total; ++i)
++        {
++            const uint8_t* e = p + tableBytes + uint64_t(i) * kLayerSize;
++            Layer& l = m_layers[i];
++            l.textureId     = Rd32(e + 0);
++            l.flags         = Rd32(e + 4);
++            l.effectId      = Rd32(e + 8);
++            l.alphaOffset   = Rd32(e + 12);
++            l.alphaSize     = Rd32(e + 16);
++            l.alphaEncoding = Rd32(e + 20);
++        }
++
++        for (uint32_t i = 0; i < kChunksPerTile; ++i)
++        {
++            const uint32_t first = Rd32(p + 8 + uint64_t(i) * 8), n = Rd32(p + 12 + uint64_t(i) * 8);
++            if (!Fits(first, n, total)) continue; // leaves count 0: this chunk is simply not extended
++            m_first[i] = first;
++            m_count[i] = n;
++        }
++
++        // The alpha blobs are kept as one compressed block (a copy: the file buffer is released).
++        const uint8_t* ap = c.Payload(*al);
++        m_alpha.assign(ap, ap + al->size);
++
++        // A layer pointing outside ALPH loses its alpha instead of failing the whole tile.
++        for (Layer& l : m_layers)
++            if (l.alphaOffset != kNoOffset && !Fits(l.alphaOffset, l.alphaSize, m_alpha.size()))
++            {
++                l.alphaOffset = kNoOffset;
++                l.alphaSize = 0;
++            }
++        return true;
++    }
++
++    const Layer* TileData::Layers(uint32_t chunk, uint32_t* count) const
++    {
++        if (chunk >= kChunksPerTile || m_count[chunk] == 0)
++        {
++            if (count) *count = 0;
++            return nullptr;
++        }
++        if (count) *count = m_count[chunk];
++        return m_layers.data() + m_first[chunk];
++    }
++
++    uint32_t TileData::LayerCount(uint32_t chunk) const
++    {
++        return chunk < kChunksPerTile ? m_count[chunk] : 0;
++    }
++
++    bool TileData::DecodeAlpha(uint32_t chunk, uint32_t layerIndex, uint8_t* out) const
++    {
++        uint32_t n = 0;
++        const Layer* layers = Layers(chunk, &n);
++        if (!layers || layerIndex >= n || !out) return false;
++
++        const Layer& l = layers[layerIndex];
++        if (!l.HasAlpha() || l.alphaEncoding > uint32_t(AlphaEncoding::Raw4)) return false;
++        if (!DecodeAlphaBlob(m_alpha.data() + l.alphaOffset, l.alphaSize, AlphaEncoding(l.alphaEncoding), out)) return false;
++
++        if (!(m_chunkFlags[chunk] & kChunkAlphaIsFull))
++            FixAlphaEdges(out);
++        return true;
++    }
++}
+diff -ruN '--exclude=WXL.log' orig/WoW/Source/WorldClient/AdxFile.h b/WoW/Source/WorldClient/AdxFile.h
+--- a/WoW/Source/WorldClient/AdxFile.h	1970-01-01 00:00:00.000000000 +0000
++++ b/WoW/Source/WorldClient/AdxFile.h	2026-12-05 11:01:11.978500632 +0000
+@@ -0,0 +1,178 @@
++// Reader for the .adx (tile) / .mpx (map) sidecar files written by the WarcraftXL retail -> 3.3.5a converter.
++// Format reference: adx_format_reference.md (WarcraftXL converter, AdtSidecarFormat.h).
++//
++// This file has NO engine dependencies (standard library only), so it can be unit tested outside the client:
++// see Tools/WxlModuleTest/adx_reader_test.cpp and run_adx_tests.sh.
++//
++// Everything read from a file is bounds checked: a truncated or hostile file makes Load() fail (or makes one
++// chunk / layer unusable), it never reads outside the buffer.
++//
++// What a TileData keeps, and what it throws away
++// ----------------------------------------------
++// A tile .adx is 1.5 - 2.7 MB, mostly _lod data and alpha maps. The terrain renderer needs only:
++//   TEXS  the texture table (paths, height textures, MTXP data)
++//   CLAY  every MCLY layer of every chunk (no 4 / 8 layer cap)
++//   ALPH  the unreduced alpha maps (kept compressed, decoded one layer at a time on request)
++//   CHDR  only the 32-bit MCNK flags of each chunk (bit 0x8000 = alpha map is already the full 64x64)
++// Every other section is dropped after parsing; use Container directly when you need one of them.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace wxl::adx
++{
++    constexpr uint32_t kMagic       = 0x58415857; // "WXAX" read as a little endian u32
++    constexpr uint32_t kVersion     = 1;
++    constexpr uint32_t kKindTile    = 1;
++    constexpr uint32_t kKindMap     = 2;
++    constexpr uint32_t kChunksPerTile = 256;
++    constexpr uint32_t kAlphaSide   = 64;
++    constexpr uint32_t kAlphaTexels = kAlphaSide * kAlphaSide; // 4096
++    constexpr uint32_t kNoOffset    = 0xFFFFFFFFu;
++
++    /// Section ids are the chunk name packed like the converter's FourCC: 'abcd' -> (a<<24)|(b<<16)|(c<<8)|d.
++    constexpr uint32_t FourCC(char a, char b, char c, char d)
++    {
++        return (uint32_t(uint8_t(a)) << 24) | (uint32_t(uint8_t(b)) << 16) | (uint32_t(uint8_t(c)) << 8) | uint32_t(uint8_t(d));
++    }
++
++    namespace id
++    {
++        constexpr uint32_t TEXS = FourCC('T', 'E', 'X', 'S');
++        constexpr uint32_t CHDR = FourCC('C', 'H', 'D', 'R');
++        constexpr uint32_t CLAY = FourCC('C', 'L', 'A', 'Y');
++        constexpr uint32_t ALPH = FourCC('A', 'L', 'P', 'H');
++        constexpr uint32_t MH2O = FourCC('M', 'H', '2', 'O');
++        constexpr uint32_t MPHD = FourCC('M', 'P', 'H', 'D');
++    }
++
++    /// ADXSection::flags bits 0-3.
++    enum Source : uint8_t
++    {
++        SrcRoot = 0, SrcTex0 = 1, SrcObj0 = 2, SrcObj1 = 3, SrcLod = 4, SrcWdt = 5,
++        SrcWdl = 6, SrcLgt = 7, SrcFogs = 8, SrcMpv = 9, SrcOcc = 10, SrcTex = 11,
++        SrcAny = 0xFF, // Find(): do not filter on the source file
++    };
++
++    struct SectionInfo
++    {
++        uint32_t id = 0;
++        uint32_t flags = 0;
++        uint32_t offset = 0;
++        uint32_t size = 0;
++        uint8_t  Source() const { return uint8_t(flags & 0xF); }
++        bool     IsTable() const { return (flags & 0x10) != 0; }
++    };
++
++    /// The common container: header, section directory, string blob. Used for .adx and .mpx alike.
++    class Container
++    {
++    public:
++        /// Takes ownership of the file contents. False (and *error filled) when the magic / version / directory is bad.
++        bool Load(std::vector<uint8_t>&& file, std::string* error = nullptr);
++
++        uint32_t Kind() const { return m_kind; }
++        const std::vector<SectionInfo>& Sections() const { return m_sections; }
++
++        /// First section with this id (and source, unless SrcAny). nullptr when absent.
++        const SectionInfo* Find(uint32_t id, uint8_t source = SrcAny) const;
++
++        /// Payload of a section; nullptr only if the section is not from this container.
++        const uint8_t* Payload(const SectionInfo& s) const;
++
++        /// Entry `index` of an indexed blob table section (flag 0x10); false if absent or malformed.
++        bool TableEntry(const SectionInfo& s, uint16_t index, const uint8_t** data, uint32_t* size) const;
++
++        /// NUL terminated string from the string blob; "" for kNoOffset or an offset outside the blob.
++        std::string String(uint32_t offset) const;
++
++        const std::vector<uint8_t>& Bytes() const { return m_file; }
++
++    private:
++        std::vector<uint8_t>     m_file;
++        std::vector<SectionInfo> m_sections;
++        uint32_t                 m_kind = 0;
++        uint32_t                 m_stringsOffset = 0;
++        uint32_t                 m_stringsSize = 0;
++    };
++
++    /// One entry of TEXS. Entry i is the texture of textureId i in every layer, in the .adx and in the converted ADT's MTEX.
++    struct Texture
++    {
++        uint32_t    fileDataId = 0;       // MDID (0 when the tile names the texture through MTEX)
++        std::string path;                 // "" when the FileDataID is not in the listfile
++        uint32_t    heightFileDataId = 0; // MHID, 0 = none
++        std::string heightPath;
++        uint32_t    mtxpFlags = 0;        // unmasked MTXP flags
++        float       heightScale = 0.0f;
++        float       heightOffset = 1.0f;
++        uint32_t    mtxpUnknown = 0;
++
++        /// MTXP bits 4-7. In the retail data this is log2(texture size / 256): 512 px = 1, 1024 px = 2, 2048 px = 3.
++        /// The renderer does not apply it yet (see TerrainSidecar.cpp).
++        uint32_t UvScaleExponent() const { return (mtxpFlags >> 4) & 0xF; }
++    };
++
++    enum class AlphaEncoding : uint32_t
++    {
++        Raw8 = 0,   // 4096 bytes, 64x64 row major
++        Rle = 1,    // retail compressed stream, verbatim; decodes to 4096 bytes
++        Raw4 = 2,   // 2048 bytes, first texel in the LOW nibble, texel = nibble * 17
++    };
++
++    constexpr uint32_t kLayerUsesAlpha   = 0x100;
++    constexpr uint32_t kLayerCompressed  = 0x200;
++    constexpr uint32_t kChunkAlphaIsFull = 0x8000; // MCNK flag do_not_fix_alpha_map
++
++    struct Layer
++    {
++        uint32_t textureId = 0;
++        uint32_t flags = 0;        // MCLY flags, all 32 bits
++        uint32_t effectId = 0;     // ground effect id, not clamped
++        uint32_t alphaOffset = kNoOffset;
++        uint32_t alphaSize = 0;
++        uint32_t alphaEncoding = 0;
++        bool     HasAlpha() const { return alphaOffset != kNoOffset && alphaSize != 0; }
++    };
++
++    class TileData
++    {
++    public:
++        /// Parses a tile .adx. Fails for a map (.mpx) file, or when TEXS / CLAY / ALPH is missing or malformed.
++        bool Load(std::vector<uint8_t>&& file, std::string* error = nullptr);
++
++        const std::vector<Texture>& Textures() const { return m_textures; }
++
++        /// Layers of chunk n (0..255, order of appearance, IndexX = n % 16, IndexY = n / 16), in MCLY order.
++        /// Count is 0 for a chunk whose layer range did not validate.
++        const Layer* Layers(uint32_t chunk, uint32_t* count) const;
++        uint32_t     LayerCount(uint32_t chunk) const;
++
++        /// MCNK flags of the retail chunk header (0 when CHDR is missing).
++        uint32_t ChunkFlags(uint32_t chunk) const { return chunk < kChunksPerTile ? m_chunkFlags[chunk] : 0; }
++
++        /// Decodes the alpha of one layer to 64x64 8 bit (out must hold kAlphaTexels bytes). Layer 0 of a chunk has no
++        /// alpha map normally; for any layer without one this returns false. When the chunk's MCNK flag 0x8000 is clear
++        /// the retail data is the old 63x63 layout and the usual edge fix is applied.
++        bool DecodeAlpha(uint32_t chunk, uint32_t layerIndex, uint8_t* out) const;
++
++        size_t AlphaBytes() const { return m_alpha.size(); }
++
++    private:
++        std::vector<Texture>  m_textures;
++        std::vector<Layer>    m_layers;
++        uint32_t              m_first[kChunksPerTile] = {};
++        uint32_t              m_count[kChunksPerTile] = {};
++        uint32_t              m_chunkFlags[kChunksPerTile] = {};
++        std::vector<uint8_t>  m_alpha;
++    };
++
++    /// Decodes one alpha blob (any encoding) to 4096 bytes without the edge fix. Exposed for tests.
++    bool DecodeAlphaBlob(const uint8_t* blob, uint32_t size, AlphaEncoding enc, uint8_t* out);
++
++    /// The "old 63x63 layout" fix: copies column 62 into 63 and row 62 into 63.
++    void FixAlphaEdges(uint8_t* alpha4096);
++}
+diff -ruN '--exclude=WXL.log' orig/WoW/Source/WorldClient/MapArea.cpp b/WoW/Source/WorldClient/MapArea.cpp
+--- a/WoW/Source/WorldClient/MapArea.cpp	2026-10-19 20:29:38.000000000 +0000
++++ b/WoW/Source/WorldClient/MapArea.cpp	2026-12-05 11:05:38.618625288 +0000
+@@ -10,6 +10,7 @@
+ #include "WoW/Source/WorldClient/Map.h"
+ #include "WoW/Source/WorldClient/MapChunk.h"
+ #include "WoW/Source/WorldClient/MapRenderChunk.h"
++#include "WoW/Source/WorldClient/TerrainSidecar.h"
+ #include "WoW/Source/WorldClient/Types.h"
+ #include "WoW/Source/WorldClient/World.h"
+ #include <cmath>
+@@ -43,6 +44,8 @@
+ // VERIFY: 3489b6fa manual
+ // OFFSET: 0x007C35F0
+ void CMapArea::Purge() {
++    TerrainSidecar::OnAreaPurge(this);
++
+     if (this->m_asyncObject) {
+         if (!AsyncFile::Cancel(this->m_asyncObject, CMapArea::FreeAsyncObject)) {
+             this->m_fileBuffer = nullptr;
+@@ -380,6 +383,7 @@
+ // VERIFY: 09d8cf56 auto
+ // OFFSET: 0x007D7150
+ void CMapArea::Load(const char* fileName) {
++    TerrainSidecar::OnAreaLoad(this, fileName);
+     CMap::SafeOpen(fileName, &this->m_file);
+     this->m_fileSize = SFileGetFileSize(this->m_file, nullptr);
+     this->m_fileBuffer = CMapArea::AllocAsyncLoadBuffer(this->m_fileSize);
+@@ -597,6 +601,8 @@
+ // VERIFY: e54d69d6 manual
+ // OFFSET: [0x007D6E10, 0x007D7120]
+ CMapArea::~CMapArea() {
++    TerrainSidecar::OnAreaPurge(this);
++
+     if (this->m_liquid) {
+         SMemFree(this->m_liquid, __FILE__, __LINE__, 0);
+         this->m_liquid = nullptr;
+diff -ruN '--exclude=WXL.log' orig/WoW/Source/WorldClient/MapChunk.cpp b/WoW/Source/WorldClient/MapChunk.cpp
+--- a/WoW/Source/WorldClient/MapChunk.cpp	2026-10-19 20:29:38.000000000 +0000
++++ b/WoW/Source/WorldClient/MapChunk.cpp	2026-12-05 11:05:41.786286634 +0000
+@@ -44,6 +44,7 @@
+ #include "WoW/Source/WorldClient/DayNight__DNInfo.h"
+ #include "WoW/Source/WorldClient/DayNight.h"
+ #include "Engine/Source/Model2/M2Light.h"
++#include "WoW/Source/WorldClient/TerrainSidecar.h"
+ 
+ // STATIC: 0x00A3FBB8
+ static const uint16_t s_bitMask[8] = { 0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80 };
+@@ -1383,6 +1384,11 @@
+     chunkB->m_bLoaded = 1;
+     chunkA->m_bLoaded = 1;
+ 
++    // Chunks that get extra layers from the .adx are drawn on their own: the extra pass is per map chunk.
++    if (TerrainSidecar::ChunkHasExtraLayers(chunkA) || TerrainSidecar::ChunkHasExtraLayers(chunkB)) {
++        return false;
++    }
++
+     if (CMap::header.m_flags & 4) {
+         uint32_t count = chunkB->m_header->m_nLayers;
+         SMLayer* layerA = chunkA->m_layers;
+diff -ruN '--exclude=WXL.log' orig/WoW/Source/WorldClient/TerrainSidecar.cpp b/WoW/Source/WorldClient/TerrainSidecar.cpp
+--- a/WoW/Source/WorldClient/TerrainSidecar.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 11:05:29.356379909 +0000
+@@ -0,0 +1,480 @@
++// See TerrainSidecar.h.
++#include "WoW/Source/WorldClient/TerrainSidecar.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "Engine/Source/Base/Handle.h"
++#include "Engine/Source/BlizzardCore/SFile2-Core.h"
++#include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
++#include "Engine/Source/Gx/CGxDevice/CGxShader.h"
++#include "Engine/Source/Gx/Gx.h"
++#include "Engine/Source/Services/Texture.h"
++#include "Engine/Source/Tempest/C44Matrix.h"
++#include "Engine/Source/WXL/Ini.h"
++#include "Engine/Source/WXL/Log.h"
++#include "WoW/Source/WorldClient/AdxFile.h"
++#include "WoW/Source/WorldClient/Map.h"
++#include "WoW/Source/WorldClient/MapArea.h"
++#include "WoW/Source/WorldClient/MapChunk.h"
++#include "WoW/Source/WorldClient/MapRenderChunk.h"
++#include "WoW/Source/WorldClient/Types.h"
++#include "WoW/Source/WorldClient/World.h"
++
++namespace
++{
++    // ---- settings ----------------------------------------------------------------------------------------------
++    struct Config
++    {
++        bool enabled = false;
++        int  maxExtraLayers = 12;
++    };
++
++    const Config& Cfg()
++    {
++        static uint32_t seen = ~0u;
++        static Config cfg;
++        if (wxl::ini::Generation() != seen)
++        {
++            seen = wxl::ini::Generation();
++            cfg.enabled = wxl::ini::GetBool("TerrainSidecar", "Enabled", false);
++            cfg.maxExtraLayers = std::clamp(wxl::ini::GetInt("TerrainSidecar", "MaxExtraLayers", 12), 1, 12);
++        }
++        return cfg;
++    }
++
++    // ---- per-tile state ----------------------------------------------------------------------------------------
++    constexpr uint32_t kLayersPerGroup = 3;       // R, G, B of a blend texture (A is the shadow)
++    constexpr uint32_t kMaxGroups = 4;            // MaxExtraLayers / 3
++
++    // One blend texture: up to three extra layers.
++    struct Group
++    {
++        CTexture*             texture = nullptr;
++        std::vector<uint32_t> pixels;             // ARGB8888, what the texture latches from
++        uint32_t              width = 0;          // 64, or 32 for the half size mip the engine uses far away
++        bool                  shadowed = false;   // the shadow map was in the pixels
++        uint32_t              count = 0;
++        uint32_t              extra[kLayersPerGroup] = {};   // index into ChunkExtra::layers
++    };
++
++    struct ExtraLayer
++    {
++        uint32_t             sidecarIndex = 0;    // index of the layer in the chunk's CLAY list
++        uint32_t             textureId = 0;
++        uint32_t             flags = 0;           // MCLY flags
++        std::vector<uint8_t> alpha;               // 64 x 64
++    };
++
++    struct ChunkExtra
++    {
++        bool                              valid = false;
++        bool                              prepared = false;   // alpha decoded and groups laid out
++        std::vector<ExtraLayer>           layers;
++        std::vector<std::unique_ptr<Group>> groups;
++    };
++
++    enum class FileState { Unknown, Absent, Ready, Bad };
++
++    struct AreaState
++    {
++        std::string                        adxPath;
++        FileState                          file = FileState::Unknown;
++        std::unique_ptr<wxl::adx::TileData> tile;
++        std::unique_ptr<ChunkExtra>        chunks[wxl::adx::kChunksPerTile];
++        bool                               built[wxl::adx::kChunksPerTile] = {};
++    };
++
++    std::unordered_map<CMapArea*, std::unique_ptr<AreaState>> g_areas;
++
++    // The texture animation rates of the engine's own multipass code (MapRenderChunk.cpp).
++    const float kTexAnimRate[8] = { 64.0f, 48.0f, 32.0f, 16.0f, 8.0f, 4.0f, 2.0f, 1.0f };
++
++    // Pixel shader constant 0 selects which blend texture channel is the layer's alpha: R, G, B for layers 1, 2, 3.
++    const float kChannel[3][4] = { { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f, 0.0f } };
++
++    // One entry cache: every chunk of a tile asks for the same area many times per frame. Reset when that area is purged.
++    CMapArea*  g_lastKey = nullptr;
++    AreaState* g_lastValue = nullptr;
++
++    AreaState* FindArea(CMapArea* area)
++    {
++        if (area && area == g_lastKey && g_lastValue) return g_lastValue;
++        auto it = g_areas.find(area);
++        if (it == g_areas.end()) return nullptr;
++        g_lastKey = area;
++        g_lastValue = it->second.get();
++        return g_lastValue;
++    }
++
++    CMapArea* AreaOf(CMapChunk* chunk)
++    {
++        auto* link = chunk->m_parentLinkList.Head();
++        return link ? static_cast<CMapArea*>(link->m_ref) : nullptr;
++    }
++
++    void FreeGroup(Group& g)
++    {
++        if (g.texture)
++        {
++            HandleClose(reinterpret_cast<HOBJECT>(g.texture));
++            g.texture = nullptr;
++        }
++    }
++
++    void FreeChunk(ChunkExtra& c)
++    {
++        for (auto& g : c.groups) FreeGroup(*g);
++        c.groups.clear();
++        c.prepared = false;
++    }
++
++    // Reads and parses <tile>.adx the first time a tile needs it.
++    bool EnsureTile(AreaState& st)
++    {
++        if (st.file == FileState::Ready) return true;
++        if (st.file != FileState::Unknown) return false;
++
++        SFileImpl* file = nullptr;
++        if (st.adxPath.empty() || !SFileOpenFile(st.adxPath.c_str(), &file) || !file)
++        {
++            st.file = FileState::Absent;
++            return false;
++        }
++
++        std::vector<uint8_t> bytes;
++        const uint32_t size = SFileGetFileSize(file, nullptr);
++        bool read = size > 0 && size <= (256u << 20);
++        if (read)
++        {
++            bytes.resize(size);
++            read = SFileReadFile(file, bytes.data(), size, nullptr, nullptr, 0) != 0;
++        }
++        SFileCloseFile(file);
++
++        std::string error;
++        auto tile = std::make_unique<wxl::adx::TileData>();
++        if (!read || !tile->Load(std::move(bytes), &error))
++        {
++            wxl::LogCat("TERRAIN", "%s: unusable (%s)", st.adxPath.c_str(), read ? error.c_str() : "read failed");
++            st.file = FileState::Bad;
++            return false;
++        }
++
++        wxl::LogCat("TERRAIN", "%s: %zu textures, %zu bytes of alpha", st.adxPath.c_str(), tile->Textures().size(), tile->AlphaBytes());
++        st.tile = std::move(tile);
++        st.file = FileState::Ready;
++        return true;
++    }
++
++    // Works out, once per chunk, which sidecar layers the converted ADT does not have and whether they can be drawn.
++    ChunkExtra* BuildChunk(AreaState& st, CMapArea* area, CMapChunk* chunk)
++    {
++        const uint32_t index = 16u * uint32_t(chunk->m_aIndex.y) + uint32_t(chunk->m_aIndex.x);
++        if (index >= wxl::adx::kChunksPerTile) return nullptr;
++        if (st.built[index]) return st.chunks[index].get();
++        st.built[index] = true;
++
++        if (!EnsureTile(st) || !chunk->m_header || !area->m_header) return nullptr;
++
++        uint32_t total = 0;
++        const wxl::adx::Layer* layers = st.tile->Layers(index, &total);
++        const uint32_t native = chunk->m_header->m_nLayers;
++        if (!layers || total <= native || native == 0 || native > 4 || !chunk->m_layers) return nullptr;
++
++        // The sidecar's alpha maps are always 64x64.
++        if (area->m_header->m_mampValue != 0) return nullptr;
++
++        // The first layers of the sidecar are the ones in the converted ADT, in the same order: a mismatch means the two
++        // files come from different conversions ("not tied together by any checksum").
++        for (uint32_t i = 0; i < native; ++i)
++        {
++            if (layers[i].textureId != chunk->m_layers[i].m_textureId)
++            {
++                wxl::LogCat("TERRAIN", "%s chunk %u: layer %u uses texture %u in the sidecar but %u in the ADT; sidecar ignored for this chunk",
++                            st.adxPath.c_str(), index, i, layers[i].textureId, chunk->m_layers[i].m_textureId);
++                return nullptr;
++            }
++        }
++
++        auto extra = std::make_unique<ChunkExtra>();
++        const uint32_t textureCount = area->m_textures.Count();
++        const uint32_t cap = uint32_t(Cfg().maxExtraLayers);
++        for (uint32_t i = native; i < total && extra->layers.size() < cap; ++i)
++        {
++            const wxl::adx::Layer& l = layers[i];
++            if (!(l.flags & wxl::adx::kLayerUsesAlpha) || !l.HasAlpha()) continue;   // the engine gives such a layer alpha 0
++            if (l.textureId >= textureCount) continue;
++            ExtraLayer e;
++            e.sidecarIndex = i;
++            e.textureId = l.textureId;
++            e.flags = l.flags;
++            extra->layers.push_back(std::move(e));
++        }
++        extra->valid = !extra->layers.empty();
++        st.chunks[index] = std::move(extra);
++        return st.chunks[index].get();
++    }
++
++    ChunkExtra* Lookup(CMapChunk* chunk)
++    {
++        if (!Cfg().enabled || !chunk) return nullptr;
++        CMapArea* area = AreaOf(chunk);
++        if (!area) return nullptr;
++        AreaState* st = FindArea(area);
++        if (!st || st->file == FileState::Absent || st->file == FileState::Bad) return nullptr;
++        ChunkExtra* c = BuildChunk(*st, area, chunk);
++        return (c && c->valid) ? c : nullptr;
++    }
++
++    // Decodes the alpha maps and lays the layers out in blend texture groups. Once per chunk.
++    void Prepare(AreaState& st, CMapChunk* chunk, ChunkExtra& c)
++    {
++        c.prepared = true;
++        const uint32_t index = 16u * uint32_t(chunk->m_aIndex.y) + uint32_t(chunk->m_aIndex.x);
++
++        std::vector<ExtraLayer> usable;
++        for (ExtraLayer& l : c.layers)
++        {
++            l.alpha.resize(wxl::adx::kAlphaTexels);
++            if (st.tile->DecodeAlpha(index, l.sidecarIndex, l.alpha.data()))
++                usable.push_back(std::move(l));
++        }
++        c.layers = std::move(usable);
++        if (c.layers.size() > kMaxGroups * kLayersPerGroup) c.layers.resize(kMaxGroups * kLayersPerGroup);
++
++        c.groups.clear();
++        for (uint32_t i = 0; i < c.layers.size(); i += kLayersPerGroup)
++        {
++            auto g = std::make_unique<Group>();
++            g->count = std::min<uint32_t>(kLayersPerGroup, uint32_t(c.layers.size()) - i);
++            for (uint32_t k = 0; k < g->count; ++k) g->extra[k] = i + k;
++            c.groups.push_back(std::move(g));
++        }
++        if (c.layers.empty()) c.valid = false;
++    }
++
++    // ---- blend textures ----------------------------------------------------------------------------------------
++    void LatchGroupTexture(EGxTexCommand cmd, uint32_t w, uint32_t, uint32_t, uint32_t, void* userArg, uint32_t& texelStrideInBytes, const void*& texels)
++    {
++        if (cmd != GxTex_Latch) return;
++        const Group* g = static_cast<const Group*>(userArg);
++        texelStrideInBytes = 4 * w;
++        texels = g->pixels.data();
++    }
++
++    // Builds (or rebuilds, after a mip / shadow switch) the blend texture of one group, with the engine's own unpacker.
++    void BuildGroupTexture(CMapRenderChunk* rc, CMapChunk* chunk, ChunkExtra& c, Group& g)
++    {
++        const bool mip = (rc->m_renderFlags & 0x8) != 0;
++        const uint32_t width = mip ? 32 : 64;
++        const bool shadowOn = (chunk->m_header->m_flags & 0x1) && (CWorld::enables & Enable_Shadow);
++
++        if (g.texture && g.width == width && g.shadowed == shadowOn) return;
++        FreeGroup(g);
++
++        CMapRenderChunk::SLayerAlpha cursors[4];
++        cursors[0].m_flags = 0;
++        cursors[0].m_alphaData = nullptr;
++        for (uint32_t k = 0; k < kLayersPerGroup; ++k)
++        {
++            if (k < g.count)
++            {
++                cursors[k + 1].m_flags = wxl::adx::kLayerUsesAlpha;   // raw 8 bit, not compressed
++                cursors[k + 1].m_alphaData = c.layers[g.extra[k]].alpha.data();
++            }
++            else
++            {
++                cursors[k + 1].m_flags = 0;
++                cursors[k + 1].m_alphaData = nullptr;
++            }
++        }
++
++        uint8_t* shadowMap = shadowOn ? chunk->m_shadowMap : nullptr;
++
++        // Same call as CMapRenderChunk::CreateShaderTexture: generation format 2 (ARGB8888), alpha already 64x64.
++        rc->UnpackAlphaShadowBits(CMapRenderChunk::s_defaultTex, 0, int32_t(width), 64, cursors, 0, shadowMap, 2, 1);
++
++        g.width = width;
++        g.shadowed = shadowOn;
++        g.pixels.assign(CMapRenderChunk::s_defaultTex, CMapRenderChunk::s_defaultTex + width * width);
++
++        g.texture = CMapRenderChunk::AllocTexture(width, width, &g, LatchGroupTexture, GxTex_Argb8888, GxTex_Argb8888);
++        if (g.texture) GxTexUpdate(TextureGetGxTex(g.texture, 1, nullptr), 0, 0, int32_t(width), int32_t(width), 1);
++    }
++
++    void LogOnce(bool& said, const char* what)
++    {
++        if (said) return;
++        said = true;
++        wxl::LogCat("TERRAIN", "extra layers are not drawn: %s", what);
++    }
++}
++
++namespace TerrainSidecar
++{
++    void OnAreaLoad(CMapArea* area, const char* adtFileName)
++    {
++        if (!area) return;
++        OnAreaPurge(area);
++
++        auto st = std::make_unique<AreaState>();
++        if (adtFileName)
++        {
++            st->adxPath = adtFileName;
++            const size_t dot = st->adxPath.find_last_of('.');
++            if (dot == std::string::npos || st->adxPath.size() - dot != 4)
++                st->adxPath.clear();
++            else
++                st->adxPath.replace(dot + 1, 3, "adx");
++        }
++        g_areas[area] = std::move(st);
++    }
++
++    void OnAreaPurge(CMapArea* area)
++    {
++        auto it = g_areas.find(area);
++        if (it == g_areas.end()) return;
++        for (auto& c : it->second->chunks)
++            if (c) FreeChunk(*c);
++        if (g_lastKey == area)
++        {
++            g_lastKey = nullptr;
++            g_lastValue = nullptr;
++        }
++        g_areas.erase(it);
++    }
++
++    bool ChunkHasExtraLayers(CMapChunk* chunk)
++    {
++        return Lookup(chunk) != nullptr;
++    }
++
++    void RenderExtraLayers(CMapRenderChunk* rc)
++    {
++        if (!Cfg().enabled || !rc) return;
++        if (rc->m_mapChunks[1]) return; // merged render chunks never carry extras (CanMergeChunkLayers)
++        CMapChunk* chunk = rc->m_mapChunks[0];
++        ChunkExtra* c = Lookup(chunk);
++        if (!c) return;
++
++        if (CMap::header.m_flags & 0x4) { static bool said = false; LogOnce(said, "big alpha terrain (MPHD flag 0x4) is not supported"); return; }
++        if (!CMap::gTerrainPixelShadersValid || !CMapRenderChunk::s_pixelShader[0]) { static bool said = false; LogOnce(said, "terrain pixel shaders are not in use (fixed function path)"); return; }
++
++        CMapArea* area = AreaOf(chunk);
++        AreaState* st = area ? FindArea(area) : nullptr;
++        if (!st) return;
++
++        if (!c->prepared) Prepare(*st, chunk, *c);
++        if (!c->valid) return;
++
++        for (auto& g : c->groups) BuildGroupTexture(rc, chunk, *c, *g);
++
++        const bool vertexShader = CMap::enableTerrainShaderVertex != 0;
++        CMapRenderChunk::SVertexShaderConstants& consts = CMapRenderChunk::s_vertexShaderConsts;
++        C4Vector white;
++        white.x = 1.0f;
++        white.y = 1.0f;
++        white.z = 1.0f;
++        white.w = 1.0f;
++        const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++
++        g_theGxDevicePtr->RsPush();
++
++        // Same state as the engine's multipass shader path for a layer after the first (RenderMultiPass(Vertex)PixelShader).
++        C44Matrix layerMatrix;
++        C44Matrix alphaMatrix;
++        if (!vertexShader)
++        {
++            C3Vector offset = CWorldScene::s_activeWorldView - rc->m_vec1;
++            CMapRenderChunk::ComputeTexMatrices(layerMatrix, alphaMatrix, offset, -CMapChunk::s_geoToTex);
++            GxXformSet(GxXform_Tex0, layerMatrix);
++            GxXformSet(GxXform_Tex1, alphaMatrix);
++        }
++
++        GxRsSet(GxRs_BlendingMode, GxBlend_Alpha);
++        GxUpdateAlphaRef(GxRs_AlphaRef);
++        g_theGxDevicePtr->RsSet(GxRs_PixelShader, CMapRenderChunk::s_pixelShader[0]);
++        if (vertexShader) CMapRenderChunk::SetVertexShader(rc, 2, 0);
++
++        for (auto& gp : c->groups)
++        {
++            Group& g = *gp;
++            if (!g.texture) continue;
++            g_theGxDevicePtr->RsSet(GxRs_Texture1, TextureGetGxTex(g.texture, 1, nullptr));
++
++            for (uint32_t k = 0; k < g.count; ++k)
++            {
++                const ExtraLayer& layer = c->layers[g.extra[k]];
++                if (layer.textureId >= area->m_textures.Count()) continue;
++
++                CMapAreaTexture* areaTexture = &area->m_textures.m_data[layer.textureId];
++                if (!areaTexture->m_texture) area->LoadTerrainTexture(areaTexture, int32_t(layer.textureId));
++                if (!areaTexture->m_texture) continue;
++
++                CGxTex* gxTex = TextureGetGxTex(areaTexture->m_texture, 0, nullptr);
++                g_theGxDevicePtr->RsSet(GxRs_Texture0, gxTex);
++                GxTexSetWrap(gxTex, GxTex_Wrap, GxTex_Wrap);
++
++                if (layer.flags & 0x80)                  // not lit
++                {
++                    if (vertexShader) GxShaderConstantsSet(GxSh_Vertex, 25, &white.x, 1);
++                    else GxRsSet(GxRs_Lighting, 0);
++                }
++
++                if (layer.flags & 0x40)                  // animated
++                {
++                    const C4Vector dir = World::texVect[layer.flags & 7];
++                    const float moveScale = 1.0f / CMapChunk::s_geoToTex / kTexAnimRate[(layer.flags >> 3) & 7];
++                    if (vertexShader)
++                    {
++                        consts.m_texOffset[0].x = -(dir.x * moveScale * 0.125f);
++                        consts.m_texOffset[0].y = -(dir.y * moveScale * 0.125f);
++                        GxShaderConstantsSet(GxSh_Vertex, 13, &consts.m_texOffset[0].x, 1);
++                    }
++                    else
++                    {
++                        C3Vector move(dir);
++                        move.x *= moveScale;
++                        move.y *= moveScale;
++                        move.z *= moveScale;
++                        GxXformTranslate(GxXform_Tex0, move);
++                    }
++                }
++
++                GxShaderConstantsSet(GxSh_Pixel, 0, kChannel[k], 1);
++                g_theGxDevicePtr->Draw(&rc->m_batch, 1);
++
++                if (layer.flags & 0x80)
++                {
++                    if (vertexShader) GxShaderConstantsSet(GxSh_Vertex, 25, &consts.m_sunAmbient.x, 1);
++                    else GxRsSet(GxRs_Lighting, 1);
++                }
++
++                if (layer.flags & 0x40)
++                {
++                    if (vertexShader)
++                    {
++                        consts.m_texOffset[0].x = 0.0f;
++                        consts.m_texOffset[0].y = 0.0f;
++                        GxShaderConstantsSet(GxSh_Vertex, 13, &consts.m_texOffset[0].x, 1);
++                    }
++                    else
++                    {
++                        GxXformSet(GxXform_Tex0, layerMatrix);
++                    }
++                }
++            }
++        }
++
++        GxShaderConstantsSet(GxSh_Pixel, 0, zero, 1);
++        g_theGxDevicePtr->RsSet(GxRs_Texture0, static_cast<CGxTex*>(nullptr));
++        g_theGxDevicePtr->RsSet(GxRs_Texture1, static_cast<CGxTex*>(nullptr));
++        g_theGxDevicePtr->RsPop();
++    }
++}
+diff -ruN '--exclude=WXL.log' orig/WoW/Source/WorldClient/TerrainSidecar.h b/WoW/Source/WorldClient/TerrainSidecar.h
+--- a/WoW/Source/WorldClient/TerrainSidecar.h	1970-01-01 00:00:00.000000000 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.h	2026-12-05 11:04:30.706512445 +0000
+@@ -0,0 +1,54 @@
++// Terrain sidecar (.adx): draws the texture layers the 3.3.5a ADT cannot carry.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++//
++// The retail -> 3.3.5a converter keeps at most 4 layers per terrain chunk in the MCLY / MCAL of the converted ADT, so a
++// chunk that has 5 to 8 layers in the retail data (the sample has up to 8, and the format has no cap) loses the rest.
++// With the converter's "Extract sidecar" option on it writes <tile>.adx next to <tile>.adt with every layer and its
++// unreduced 8 bit alpha map. This module reads that file and draws the layers beyond the ones the ADT carries.
++//
++// How it draws
++// ------------
++// The stock terrain pass draws layer 0 opaque and layers 1..3 as alpha blended passes over it (the "multipass" shader
++// path: terrain pixel shader 0, one blend texture whose R / G / B hold the alphas of layers 1 / 2 / 3 and whose A holds
++// the shadow). A layer N > 3 is exactly one more such pass over the result, so after the engine has drawn a chunk this
++// module draws the extra layers the same way, three per blend texture, with:
++//   * the same vertex buffers, the same vertex shader (or fixed function lighting) and the same pixel shader,
++//   * 8 bit alpha straight from the sidecar (built with the engine's own CMapRenderChunk::UnpackAlphaShadowBits, so
++//     the shadow channel is the chunk's real shadow map),
++//   * the layer's MCLY flags honoured the way the engine does (0x80 no lighting, 0x40 animated).
++// Chunks that have extra layers are never merged with a neighbour into one render chunk (CanMergeChunkLayers).
++//
++// Not done (see README, "Terrain sidecar")
++//   * layers 0..3 stay at the 4 bit precision of the converted ADT (the shaders take them from the 4444 blend texture),
++//   * height textures / MTXP height blending and the MTXP UV scale are parsed (AdxFile.h) but not applied,
++//   * the fixed function (no pixel shader) and the big alpha (MPHD flag 0x4) terrain paths are left alone.
++//
++// Settings, WXL\WXLSetup.ini:
++//     [TerrainSidecar]
++//     Enabled=0           ; 1 = look for <tile>.adx beside every loaded tile and draw its extra layers
++//     MaxExtraLayers=12   ; 1..12, extra layers drawn per chunk (3 per pass)
++// Log lines (WXL.log, [Log] Enabled=1) are in category TERRAIN.
++#pragma once
++
++#include <cstdint>
++
++class CMapArea;
++class CMapChunk;
++class CMapRenderChunk;
++
++namespace TerrainSidecar
++{
++    /// CMapArea::Load: remembers which file the tile came from. No file access here.
++    void OnAreaLoad(CMapArea* area, const char* adtFileName);
++
++    /// CMapArea::Purge / destructor: frees everything held for the tile (textures included). Safe to call twice.
++    void OnAreaPurge(CMapArea* area);
++
++    /// True when the sidecar gives this chunk layers the converted ADT does not have. May read the tile's .adx the
++    /// first time it is asked about that tile. Used to keep such chunks out of merged render chunks.
++    bool ChunkHasExtraLayers(CMapChunk* chunk);
++
++    /// Called right after the engine has drawn the render chunk's own layers (state as left by RenderSetup and the
++    /// single pass / multipass draw). Draws the extra layers; does nothing when there are none.
++    void RenderExtraLayers(CMapRenderChunk* renderChunk);
++}
+diff -ruN '--exclude=WXL.log' orig/WoW/Source/WorldClient/World.cpp b/WoW/Source/WorldClient/World.cpp
+--- a/WoW/Source/WorldClient/World.cpp	2026-11-28 08:57:32.000000000 +0000
++++ b/WoW/Source/WorldClient/World.cpp	2026-12-05 11:05:41.787640470 +0000
+@@ -102,6 +102,7 @@
+ #include "WoW/Source/Game/GameClient/ProjectTex.h"
+ #include "Engine/Source/WXL/WaterHooks.h"
+ #include "Engine/Source/WXL/Ini.h"
++#include "WoW/Source/WorldClient/TerrainSidecar.h"
+ 
+ // STATIC: 0x00ADEE48
+ static const char* s_zonePaths[11] = {
+@@ -3676,6 +3677,8 @@
+                     } else {
+                         CMapRenderChunk::s_renderLayersFunc(renderChunk);
+                     }
++
++                    TerrainSidecar::RenderExtraLayers(renderChunk);
+                 }
+ 
+                 renderChunk->m_renderChunkLink.Unlink();
