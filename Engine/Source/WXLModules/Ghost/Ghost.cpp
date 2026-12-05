@@ -131,7 +131,7 @@ namespace wxl::ghost
         // With GHOST_ENV defined (a second compile of the same source, used for the batches that have an environment map and an effect texture):
         //   c18 = x: 1 when unit 0 is an environment map (s0 is then the effect's texture, read by the normal instead of the batch's coordinates),
         //         y, z: the texture's scroll offsets, w: 1 when unit 1 is an environment map (s1 is the effect's texture, added to the color)
-        //   c19.x = the intensity (brightness of the texture)
+        //   c19.x = the intensity (brightness of the texture), y = 1 when the texture is the additive layer of OverlayMode=1: its own alpha multiplies what it adds
         //   c10 = tint (rgb) and opacity (a)   c11 = Fresnel power, Fresnel intensity, ramp fraction (0 = none), alpha reference
         //   c12 = brightness of the grayscale, z of the bottom of the model, 1 / height of the model (both 0 when unknown), w = 1 when the effect has no color:
         //         the batch's texture is kept as it is (no grayscale, no tint); the sheen, the opacity and the ramp are the effect's all the same
@@ -183,7 +183,8 @@ namespace wxl::ghost
             "    float3 rc = lerp(lerp(cTint.rgb, float3(1.0, 1.0, 1.0), 0.5), cR.rgb, cR.w);\n"
             "    col += rc * r;\n"
             "#ifdef GHOST_ENV\n"
-            "    col += tex2D(s1, ev).rgb * (cS.x * cE.w);\n"
+            "    float4 o = tex2D(s1, ev);\n"
+            "    col += o.rgb * lerp(1.0, o.a, cS.y) * (cS.x * cE.w);\n"
             "#endif\n"
             "    float a = saturate((cTint.a + r) * ramp);\n"
             "    float ta = lerp(1.0, t.a, cB.x);\n"
@@ -916,7 +917,7 @@ namespace wxl::ghost
                 }
                 if (useEnvShader)
                 {
-                    const float ce[2][4] = { { envFirst ? 1.0f : 0.0f, st.overlayU, st.overlayV, envSecond ? 1.0f : 0.0f }, { st.overlayIntensity, 0.0f, 0.0f, 0.0f } };
+                    const float ce[2][4] = { { envFirst ? 1.0f : 0.0f, st.overlayU, st.overlayV, envSecond ? 1.0f : 0.0f }, { st.overlayIntensity, addLayer ? 1.0f : 0.0f, 0.0f, 0.0f } };
                     dev->SetPixelShaderConstantF(18, &ce[0][0], 2);
                 }
                 const bool sheen = st.type == WXL_GHOST_TYPE_FRESNEL && pendingVs_->shape.normal;
