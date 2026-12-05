@@ -1,0 +1,91 @@
+diff -ruN '--exclude=WXL.log' a/README.md b/README.md
+--- a/README.md	2026-12-05 21:35:02.097675211 +0000
++++ b/README.md	2026-12-05 21:35:17.289992658 +0000
+@@ -316,7 +316,7 @@
+ 
+ * After the engine draws a chunk, each extra layer is drawn as one more alpha pass over it, exactly like the engine's own layers 1-3 (same vertex buffers, vertex/pixel shaders, lighting, `MCLY` flags 0x80 / 0x40), with the unreduced 8 bit alpha and the chunk's real shadow channel. Chunks with extras are not merged with neighbours.
+ * The `.adx` is read through the engine's async file queue, never on the render path: a tile is drawn as stock until its file arrives, and the extra layers appear then. A read still pending when the tile is purged is cancelled. While a tile's file is pending its chunks are not merged into shared render chunks, so tiles that have a sidecar keep that minor batching optimisation off.
+-* `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too. Three seconds after a tile is first drawn it also writes a **full listing of the tile's ground textures**, one line each: file found or not, BLP header (format, size, mips, truncation / unknown encoding flagged with `**`), how many ADT layers and sidecar-only layers use it, and the engine's state (loaded / NOT LOADED / no texture object), followed by a totals line.
++* `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too. Three seconds after a tile is first drawn it also writes a **full listing of the tile's ground textures**, one line each: file found or not, BLP header (format, size, mips, truncation / unknown encoding flagged with `**`), the mean colour of the texture file itself (DXT only, from the smallest mip), how many ADT layers and sidecar-only layers use it, and the engine's state (loaded / NOT LOADED / no texture object), followed by a totals line.
+ * `DebugTintExtra=1` draws every extra layer as a flat colour (layer 4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan) instead of its texture. Ground that keeps its look (or stays green) with it on is drawn by the engine's own layers 0-3; ground that turns into those colours is the extra pass.
+ * The sidecar is checked against the ADT (same texture ids for the first layers); a mismatch ignores that chunk and logs it (category `TERRAIN`).
+ * **Not done:** layers 0-3 keep the 4 bit precision of the converted ADT; height textures / MTXP height blending and the MTXP UV scale are parsed but not applied; the fixed function and big alpha (`MPHD` 0x4) terrain paths are left alone; `.mpx` is not used.
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.cpp b/WoW/Source/WorldClient/TerrainSidecar.cpp
+--- a/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 21:35:02.093805433 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 21:35:02.437933209 +0000
+@@ -244,6 +244,41 @@
+         }
+     }
+ 
++    // Mean colour of a DXT texture, from its smallest mip (one 4x4 block, already the average of the whole image).
++    // Reads 16 bytes at the given offset. Returns false for anything it cannot decode. rgb = 0xRRGGBB.
++    bool DxtMeanColor(SFileImpl* f, uint32_t offset, uint32_t size, bool dxt1, uint32_t* rgb)
++    {
++        const uint32_t blockSize = dxt1 ? 8 : 16;
++        if (size < blockSize) return false;
++        if (SFileImpl::SetFilePointer(f, int32_t(offset), nullptr, 0) == -1) return false;
++        uint8_t block[16] = {};
++        if (!SFileReadFile(f, block, blockSize, nullptr, nullptr, 0)) return false;
++
++        const uint8_t* c = block + (dxt1 ? 0 : 8);   // DXT3 / DXT5: 8 bytes of alpha first
++        const uint32_t c0 = c[0] | (c[1] << 8), c1 = c[2] | (c[3] << 8);
++        auto expand = [](uint32_t v, uint32_t out[3]) {
++            out[0] = ((v >> 11) & 31) * 255 / 31;
++            out[1] = ((v >> 5) & 63) * 255 / 63;
++            out[2] = (v & 31) * 255 / 31;
++        };
++        uint32_t pal[4][3];
++        expand(c0, pal[0]);
++        expand(c1, pal[1]);
++        const bool fourColour = !dxt1 || c0 > c1;
++        for (int k = 0; k < 3; ++k)
++        {
++            if (fourColour) { pal[2][k] = (2 * pal[0][k] + pal[1][k]) / 3; pal[3][k] = (pal[0][k] + 2 * pal[1][k]) / 3; }
++            else            { pal[2][k] = (pal[0][k] + pal[1][k]) / 2;     pal[3][k] = 0; }
++        }
++        uint32_t bits;
++        std::memcpy(&bits, c + 4, 4);
++        uint32_t sum[3] = {};
++        for (int t = 0; t < 16; ++t)
++            for (int k = 0; k < 3; ++k) sum[k] += pal[(bits >> (2 * t)) & 3][k];
++        *rgb = ((sum[0] / 16) << 16) | ((sum[1] / 16) << 8) | (sum[2] / 16);
++        return true;
++    }
++
+     // Reads the BLP header of a texture file and says what is wrong with it, if anything. "" in *problem = looks fine.
+     std::string InspectTextureFile(const char* name, std::string* problem)
+     {
+@@ -257,9 +292,9 @@
+         const uint32_t size = SFileGetFileSize(f, nullptr);
+         uint8_t h[148] = {};
+         const bool read = size >= sizeof(h) && SFileReadFile(f, h, sizeof(h), nullptr, nullptr, 0) != 0;
+-        SFileCloseFile(f);
++        if (!read) SFileCloseFile(f);
+ 
+-        char buf[200];
++        char buf[240];
+         if (!read)
+         {
+             *problem = "FILE TOO SHORT FOR A BLP HEADER";
+@@ -289,8 +324,20 @@
+         }
+         if (mips == 0 && problem->empty()) *problem = "NO MIP DATA";
+ 
++        // Mean colour of the file itself (DXT only): tells a texture that is really green from one that only renders green.
++        char mean[40] = "";
++        if (read && encoding == 2 && problem->empty())
++        {
++            uint32_t last = 0;
++            for (uint32_t i = 0; i < 16; ++i) if (sizes[i]) last = i;
++            uint32_t rgb = 0;
++            if (DxtMeanColor(f, offsets[last], sizes[last], alphaEncoding == 0, &rgb))
++                std::snprintf(mean, sizeof(mean), ", mean colour #%06X", rgb);
++        }
++        SFileCloseFile(f);
++
+         const char* enc = encoding == 1 ? "palette" : encoding == 2 ? (alphaEncoding == 7 ? "DXT5" : alphaEncoding == 1 ? "DXT3" : "DXT1") : encoding == 3 ? "ARGB8888" : "?";
+-        std::snprintf(buf, sizeof(buf), "%u bytes, %.4s %s %ux%u, %u mip(s)%s, alpha %u bit", size, reinterpret_cast<const char*>(h), enc, width, height, mips, hasMips ? "" : " (hasMips=0)", alphaDepth);
++        std::snprintf(buf, sizeof(buf), "%u bytes, %.4s %s %ux%u, %u mip(s)%s, alpha %u bit%s", size, reinterpret_cast<const char*>(h), enc, width, height, mips, hasMips ? "" : " (hasMips=0)", alphaDepth, mean);
+         return buf;
+     }
+ 

@@ -1,0 +1,38 @@
+diff -ruN '--exclude=WXL.log' a/README.md b/README.md
+--- a/README.md	2026-12-05 21:22:28.373480378 +0000
++++ b/README.md	2026-12-05 21:22:28.637733202 +0000
+@@ -316,7 +316,7 @@
+ 
+ * After the engine draws a chunk, each extra layer is drawn as one more alpha pass over it, exactly like the engine's own layers 1-3 (same vertex buffers, vertex/pixel shaders, lighting, `MCLY` flags 0x80 / 0x40), with the unreduced 8 bit alpha and the chunk's real shadow channel. Chunks with extras are not merged with neighbours.
+ * The `.adx` is read through the engine's async file queue, never on the render path: a tile is drawn as stock until its file arrives, and the extra layers appear then. A read still pending when the tile is purged is cancelled. While a tile's file is pending its chunks are not merged into shared render chunks, so tiles that have a sidecar keep that minor batching optimisation off.
+-* `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too. Three seconds after a tile is first drawn (and again at unload if that never happened) it also writes a **full listing of the tile's ground textures**, one line each: file found or not, BLP header (format, size, mips, truncation / unknown encoding flagged with `**`), how many ADT layers and sidecar-only layers use it, and the engine's state (loaded / NOT LOADED / no texture object), followed by a totals line.
++* `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too. Three seconds after a tile is first drawn it also writes a **full listing of the tile's ground textures**, one line each: file found or not, BLP header (format, size, mips, truncation / unknown encoding flagged with `**`), how many ADT layers and sidecar-only layers use it, and the engine's state (loaded / NOT LOADED / no texture object), followed by a totals line.
+ * `DebugTintExtra=1` draws every extra layer as a flat colour (layer 4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan) instead of its texture. Ground that keeps its look (or stays green) with it on is drawn by the engine's own layers 0-3; ground that turns into those colours is the extra pass.
+ * The sidecar is checked against the ADT (same texture ids for the first layers); a mismatch ignores that chunk and logs it (category `TERRAIN`).
+ * **Not done:** layers 0-3 keep the 4 bit precision of the converted ADT; height textures / MTXP height blending and the MTXP UV scale are parsed but not applied; the fixed function and big alpha (`MPHD` 0x4) terrain paths are left alone; `.mpx` is not used.
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.cpp b/WoW/Source/WorldClient/TerrainSidecar.cpp
+--- a/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 21:22:28.371463409 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 21:22:28.624345533 +0000
+@@ -699,8 +699,8 @@
+     {
+         auto it = g_areas.find(area);
+         if (it == g_areas.end()) return;
+-        if (DebugOn() && it->second->statBuilt > 0 && !it->second->dumped && it->second->file == FileState::Ready)
+-            DebugDumpTextures(*it->second, area, "at unload");
++        // No texture or file access here: a tile is purged during map unload / shutdown, when the texture and file
++        // systems may already be gone. The listing is written while the tile is on screen (DebugPoll) instead.
+         if (DebugOn() && it->second->statBuilt > 0)
+             wxl::LogCat("TERRAIN", "%s [debug] unloaded: %u chunks examined, %u have extra layers (%u layers), the extra pass ran for %u of them",
+                         it->second->adxPath.c_str(), it->second->statBuilt, it->second->statExtraChunks, it->second->statExtraLayers, it->second->statDrawnChunks);
+@@ -769,6 +769,11 @@
+         white.w = 1.0f;
+         const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+ 
++        // The tint textures are allocated here, outside the pushed render state, like the engine allocates its own
++        // blend textures in RenderSetup and never in the middle of a pass.
++        if (Cfg().debugTintExtra)
++            for (uint32_t i = 4; i < 9; ++i) TintTexture(i);
++
+         g_theGxDevicePtr->RsPush();
+ 
+         // Same state as the engine's multipass shader path for a layer after the first (RenderMultiPass(Vertex)PixelShader).

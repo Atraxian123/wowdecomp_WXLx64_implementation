@@ -1,0 +1,107 @@
+diff -ruN '--exclude=WXL.log' "a/Example config files/WXLSetup.ini" "src/Example config files/WXLSetup.ini"
+--- a/Example config files/WXLSetup.ini	2026-12-05 21:14:28.912574292 +0000
++++ b/Example config files/WXLSetup.ini	2026-12-05 21:14:29.095207364 +0000
+@@ -359,3 +359,4 @@
+ Enabled=0
+ MaxExtraLayers=12
+ DebugMissingTextures=0
++DebugTintExtra=0
+diff -ruN '--exclude=WXL.log' a/README.md b/README.md
+--- a/README.md	2026-12-05 21:14:28.670219396 +0000
++++ b/README.md	2026-12-05 21:14:29.090890605 +0000
+@@ -317,6 +317,7 @@
+ * After the engine draws a chunk, each extra layer is drawn as one more alpha pass over it, exactly like the engine's own layers 1-3 (same vertex buffers, vertex/pixel shaders, lighting, `MCLY` flags 0x80 / 0x40), with the unreduced 8 bit alpha and the chunk's real shadow channel. Chunks with extras are not merged with neighbours.
+ * The `.adx` is read through the engine's async file queue, never on the render path: a tile is drawn as stock until its file arrives, and the extra layers appear then. A read still pending when the tile is purged is cancelled. While a tile's file is pending its chunks are not merged into shared render chunks, so tiles that have a sidecar keep that minor batching optimisation off.
+ * `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too. Three seconds after a tile is first drawn (and again at unload if that never happened) it also writes a **full listing of the tile's ground textures**, one line each: file found or not, BLP header (format, size, mips, truncation / unknown encoding flagged with `**`), how many ADT layers and sidecar-only layers use it, and the engine's state (loaded / NOT LOADED / no texture object), followed by a totals line.
++* `DebugTintExtra=1` draws every extra layer as a flat colour (layer 4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan) instead of its texture. Ground that keeps its look (or stays green) with it on is drawn by the engine's own layers 0-3; ground that turns into those colours is the extra pass.
+ * The sidecar is checked against the ADT (same texture ids for the first layers); a mismatch ignores that chunk and logs it (category `TERRAIN`).
+ * **Not done:** layers 0-3 keep the 4 bit precision of the converted ADT; height textures / MTXP height blending and the MTXP UV scale are parsed but not applied; the fixed function and big alpha (`MPHD` 0x4) terrain paths are left alone; `.mpx` is not used.
+ * Parser: `WoW/Source/WorldClient/AdxFile.*` (no engine dependencies). Test it with `Tools/WxlModuleTest/run_adx_tests.sh <folder with .adt/.adx>`.
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.cpp b/WoW/Source/WorldClient/TerrainSidecar.cpp
+--- a/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 21:14:28.662174883 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 21:14:29.077122893 +0000
+@@ -39,6 +39,7 @@
+         bool enabled = false;
+         int  maxExtraLayers = 12;
+         bool debugMissingTextures = false;
++        bool debugTintExtra = false;
+     };
+ 
+     const Config& Cfg()
+@@ -51,6 +52,7 @@
+             cfg.enabled = wxl::ini::GetBool("TerrainSidecar", "Enabled", false);
+             cfg.maxExtraLayers = std::clamp(wxl::ini::GetInt("TerrainSidecar", "MaxExtraLayers", 12), 1, 12);
+             cfg.debugMissingTextures = wxl::ini::GetBool("TerrainSidecar", "DebugMissingTextures", false);
++            cfg.debugTintExtra = wxl::ini::GetBool("TerrainSidecar", "DebugTintExtra", false);
+         }
+         return cfg;
+     }
+@@ -640,6 +642,31 @@
+         }
+     }
+ 
++    // DebugTintExtra: a flat colour texture per layer number, so the extra pass can be told apart from the engine's own.
++    //   layer 4 red, 5 blue, 6 yellow, 7 magenta, 8 and up cyan. Created once, kept for the life of the process.
++    const uint32_t kTintColors[5] = { 0xFFFF0000u, 0xFF0000FFu, 0xFFFFFF00u, 0xFFFF00FFu, 0xFF00FFFFu };
++    uint32_t g_tintPixels[5][16];
++    CTexture* g_tintTexture[5] = {};
++
++    void LatchTint(EGxTexCommand cmd, uint32_t, uint32_t, uint32_t, uint32_t, void* userArg, uint32_t& texelStrideInBytes, const void*& texels)
++    {
++        if (cmd != GxTex_Latch) return;
++        texelStrideInBytes = 16;   // 4 texels of 4 bytes
++        texels = static_cast<const uint32_t*>(userArg);
++    }
++
++    CTexture* TintTexture(uint32_t layerIndex)
++    {
++        const uint32_t slot = std::min<uint32_t>(layerIndex < 4 ? 0 : layerIndex - 4, 4);
++        if (!g_tintTexture[slot])
++        {
++            for (uint32_t& px : g_tintPixels[slot]) px = kTintColors[slot];
++            g_tintTexture[slot] = CMapRenderChunk::AllocTexture(4, 4, g_tintPixels[slot], LatchTint, GxTex_Argb8888, GxTex_Argb8888);
++            if (g_tintTexture[slot]) GxTexUpdate(TextureGetGxTex(g_tintTexture[slot], 1, nullptr), 0, 0, 4, 4, 1);
++        }
++        return g_tintTexture[slot];
++    }
++
+     void LogOnce(bool& said, const char* what)
+     {
+         if (said) return;
+@@ -724,6 +751,13 @@
+         {
+             c->drawn = true;
+             ++st->statDrawnChunks;
++            static bool legend = false;
++            if (Cfg().debugTintExtra && !legend)
++            {
++                legend = true;
++                wxl::LogCat("TERRAIN", "[debug] DebugTintExtra: extra layers are drawn as flat colours: layer 4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan. "
++                                       "Ground that is still green is drawn by the engine's own layers 0-3, not by this module.");
++            }
+         }
+ 
+         const bool vertexShader = CMap::enableTerrainShaderVertex != 0;
+@@ -777,7 +811,10 @@
+                     wxl::LogCat("TERRAIN", "%s [debug] texture %u ('%s') is not in any archive or data folder; the engine draws its default texture",
+                                 st->adxPath.c_str(), layer.textureId, areaTexture->m_textureName ? areaTexture->m_textureName : "(null)");
+ 
+-                CGxTex* gxTex = TextureGetGxTex(areaTexture->m_texture, 0, nullptr);
++                CTexture* drawTexture = areaTexture->m_texture;
++                if (Cfg().debugTintExtra)
++                    if (CTexture* tint = TintTexture(layer.sidecarIndex)) drawTexture = tint;
++                CGxTex* gxTex = TextureGetGxTex(drawTexture, 0, nullptr);
+                 g_theGxDevicePtr->RsSet(GxRs_Texture0, gxTex);
+                 GxTexSetWrap(gxTex, GxTex_Wrap, GxTex_Wrap);
+ 
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.h b/WoW/Source/WorldClient/TerrainSidecar.h
+--- a/WoW/Source/WorldClient/TerrainSidecar.h	2026-12-05 21:14:28.661949298 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.h	2026-12-05 21:14:29.077743642 +0000
+@@ -31,6 +31,7 @@
+ //     Enabled=0           ; 1 = look for <tile>.adx beside every loaded tile and draw its extra layers
+ //     MaxExtraLayers=12   ; 1..12, extra layers drawn per chunk (3 per pass)
+ //     DebugMissingTextures=0 ; 1 = log missing / unloadable textures and a per-tile summary
++//     DebugTintExtra=0    ; 1 = draw the extra layers as flat colours (4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan)
+ // Log lines (WXL.log, [Log] Enabled=1) are in category TERRAIN.
+ #pragma once
+ 

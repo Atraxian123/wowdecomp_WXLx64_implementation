@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -20,6 +21,7 @@
 #include "Engine/Source/Services/AsyncFile.h"
 #include "Engine/Source/Services/Texture.h"
 #include "Engine/Source/Tempest/C44Matrix.h"
+#include "Engine/Source/Tempest/CImVector.h"
 #include "Engine/Source/WXL/Ini.h"
 #include "Engine/Source/WXL/Log.h"
 #include "WoW/Source/WorldClient/AdxFile.h"
@@ -38,6 +40,7 @@ namespace
         bool enabled = false;
         int  maxExtraLayers = 12;
         bool debugMissingTextures = false;
+        bool debugTintExtra = false;
     };
 
     const Config& Cfg()
@@ -50,6 +53,7 @@ namespace
             cfg.enabled = wxl::ini::GetBool("TerrainSidecar", "Enabled", false);
             cfg.maxExtraLayers = std::clamp(wxl::ini::GetInt("TerrainSidecar", "MaxExtraLayers", 12), 1, 12);
             cfg.debugMissingTextures = wxl::ini::GetBool("TerrainSidecar", "DebugMissingTextures", false);
+            cfg.debugTintExtra = wxl::ini::GetBool("TerrainSidecar", "DebugTintExtra", false);
         }
         return cfg;
     }
@@ -113,6 +117,10 @@ namespace
         uint32_t                           statExtraChunks = 0;
         uint32_t                           statExtraLayers = 0;
         uint32_t                           statDrawnChunks = 0;
+        std::vector<uint32_t>              nativeUse;             // per MTEX texture: layers of the converted ADT that use it
+        std::vector<uint32_t>              extraUse;              // per MTEX texture: extra (sidecar only) layers that use it
+        bool                               dumped = false;        // the full texture listing has been written
+        std::chrono::steady_clock::time_point firstRender{};      // first time the tile was seen by the render pass
         std::unique_ptr<ChunkExtra>        chunks[wxl::adx::kChunksPerTile];
         bool                               built[wxl::adx::kChunksPerTile] = {};
     };
@@ -236,6 +244,91 @@ namespace
         }
     }
 
+    // Reads the BLP header of a texture file and says what is wrong with it, if anything. "" in *problem = looks fine.
+    std::string InspectTextureFile(const char* name, std::string* problem)
+    {
+        problem->clear();
+        SFileImpl* f = nullptr;
+        if (!name || !*name || !SFileOpenFile(name, &f) || !f)
+        {
+            *problem = "FILE NOT FOUND";
+            return "not found in any archive or data folder";
+        }
+        const uint32_t size = SFileGetFileSize(f, nullptr);
+        uint8_t h[148] = {};
+        const bool read = size >= sizeof(h) && SFileReadFile(f, h, sizeof(h), nullptr, nullptr, 0) != 0;
+        SFileCloseFile(f);
+
+        char buf[200];
+        if (!read)
+        {
+            *problem = "FILE TOO SHORT FOR A BLP HEADER";
+            std::snprintf(buf, sizeof(buf), "%u bytes, too short for a BLP header", size);
+            return buf;
+        }
+        uint32_t type, width, height, offsets[16], sizes[16];
+        std::memcpy(&type, h + 4, 4);
+        std::memcpy(&width, h + 12, 4);
+        std::memcpy(&height, h + 16, 4);
+        std::memcpy(offsets, h + 20, 64);
+        std::memcpy(sizes, h + 84, 64);
+        const uint8_t encoding = h[8], alphaDepth = h[9], alphaEncoding = h[10], hasMips = h[11];
+
+        if (std::memcmp(h, "BLP2", 4) != 0) *problem = "NOT A BLP2 FILE";
+        else if (type != 1)                 *problem = "UNKNOWN BLP TYPE";
+        else if (encoding < 1 || encoding > 3) *problem = "UNKNOWN BLP ENCODING";
+        else if (!width || !height || width > 8192 || height > 8192) *problem = "BAD DIMENSIONS";
+        else if (encoding == 2 && alphaEncoding != 0 && alphaEncoding != 1 && alphaEncoding != 7) *problem = "UNKNOWN DXT ALPHA ENCODING";
+
+        uint32_t mips = 0;
+        for (uint32_t i = 0; i < 16; ++i)
+        {
+            if (!sizes[i]) continue;
+            ++mips;
+            if (uint64_t(offsets[i]) + sizes[i] > size && problem->empty()) *problem = "TRUNCATED (a mip level lies past the end of the file)";
+        }
+        if (mips == 0 && problem->empty()) *problem = "NO MIP DATA";
+
+        const char* enc = encoding == 1 ? "palette" : encoding == 2 ? (alphaEncoding == 7 ? "DXT5" : alphaEncoding == 1 ? "DXT3" : "DXT1") : encoding == 3 ? "ARGB8888" : "?";
+        std::snprintf(buf, sizeof(buf), "%u bytes, %.4s %s %ux%u, %u mip(s)%s, alpha %u bit", size, reinterpret_cast<const char*>(h), enc, width, height, mips, hasMips ? "" : " (hasMips=0)", alphaDepth);
+        return buf;
+    }
+
+    // One line per texture of the tile: everything that decides whether the ground shows it or the green placeholder.
+    void DebugDumpTextures(AreaState& st, CMapArea* area, const char* when)
+    {
+        st.dumped = true;
+        const uint32_t count = area->m_textures.m_data ? area->m_textures.Count() : 0;
+        const auto& sidecar = st.tile ? st.tile->Textures() : std::vector<wxl::adx::Texture>();
+        wxl::LogCat("TERRAIN", "%s [debug] ---- ground textures of this tile (%s): %u in MTEX ----", st.adxPath.c_str(), when, count);
+
+        uint32_t missing = 0, suspicious = 0, notLoaded = 0, noObject = 0, unused = 0;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            CMapAreaTexture& t = area->m_textures.m_data[i];
+            std::string problem;
+            const std::string file = InspectTextureFile(t.m_textureName, &problem);
+            const uint32_t nat = i < st.nativeUse.size() ? st.nativeUse[i] : 0;
+            const uint32_t ext = i < st.extraUse.size() ? st.extraUse[i] : 0;
+
+            const char* state;
+            if (!t.m_texture)                     { state = "NO TEXTURE OBJECT (never requested, or the load failed)"; ++noObject; }
+            else if (TextureIsLoaded(t.m_texture)) state = "loaded";
+            else                                   { state = "NOT LOADED"; ++notLoaded; }
+
+            if (problem == "FILE NOT FOUND") ++missing; else if (!problem.empty()) ++suspicious;
+            if (!nat && !ext) ++unused;
+
+            wxl::LogCat("TERRAIN", "%s [debug] tex %2u %s'%s' | file: %s%s%s | used by %u ADT layer(s) + %u sidecar-only layer(s) | engine: %s",
+                        st.adxPath.c_str(), i, problem.empty() ? "" : "** ", t.m_textureName ? t.m_textureName : "(null)", file.c_str(),
+                        problem.empty() ? "" : " ** ", problem.c_str(), nat, ext, state);
+            if (i < sidecar.size() && !sidecar[i].path.empty() && Normalized(sidecar[i].path.c_str()) != Normalized(t.m_textureName))
+                wxl::LogCat("TERRAIN", "%s [debug] tex %2u: the sidecar names it '%s'", st.adxPath.c_str(), i, sidecar[i].path.c_str());
+        }
+        wxl::LogCat("TERRAIN", "%s [debug] ---- %u textures: %u file(s) missing, %u with a suspicious BLP, %u not loaded, %u without a texture object, %u not used by any examined chunk ----",
+                    st.adxPath.c_str(), count, missing, suspicious, notLoaded, noObject, unused);
+    }
+
     // ---- asynchronous loading ----------------------------------------------------------------------------------
     // Requests the engine could not cancel (the async thread was reading into the buffer at that moment) keep their
     // buffer until the engine calls back, like CMapArea::FreeAsyncObject does for the ADT itself.
@@ -355,6 +448,19 @@ namespace
         }
         ++st.statBuilt;
 
+        if (DebugOn())
+        {
+            const uint32_t tc = area->m_textures.Count();
+            if (st.nativeUse.size() != tc)
+            {
+                st.nativeUse.assign(tc, 0);
+                st.extraUse.assign(tc, 0);
+            }
+            const uint32_t nl = std::min<uint32_t>(chunk->m_header->m_nLayers, 4);
+            for (uint32_t i = 0; chunk->m_layers && i < nl; ++i)
+                if (chunk->m_layers[i].m_textureId < tc) ++st.nativeUse[chunk->m_layers[i].m_textureId];
+        }
+
         uint32_t total = 0;
         const wxl::adx::Layer* layers = st.tile->Layers(index, &total);
         const uint32_t native = chunk->m_header->m_nLayers;
@@ -405,6 +511,9 @@ namespace
         {
             ++st.statExtraChunks;
             st.statExtraLayers += uint32_t(extra->layers.size());
+            if (DebugOn())
+                for (const ExtraLayer& e : extra->layers)
+                    if (e.textureId < st.extraUse.size()) ++st.extraUse[e.textureId];
         }
         st.chunks[index] = std::move(extra);
         return st.chunks[index].get();
@@ -506,7 +615,11 @@ namespace
         g.pixels.assign(CMapRenderChunk::s_defaultTex, CMapRenderChunk::s_defaultTex + width * width);
 
         g.texture = CMapRenderChunk::AllocTexture(width, width, &g, LatchGroupTexture, GxTex_Argb8888, GxTex_Argb8888);
-        if (g.texture) GxTexUpdate(TextureGetGxTex(g.texture, 1, nullptr), 0, 0, int32_t(width), int32_t(width), 1);
+        if (g.texture)
+        {
+            // GxTexCreate can refuse (and leave no GPU texture); never hand a null CGxTex to GxTexUpdate.
+            if (CGxTex* gx = TextureGetGxTex(g.texture, 1, nullptr)) GxTexUpdate(gx, 0, 0, int32_t(width), int32_t(width), 1);
+        }
     }
 
     // Textures whose CTexture exists but is still not loaded 5 s after it was first seen: the file is there but the engine
@@ -515,6 +628,8 @@ namespace
     {
         using clock = std::chrono::steady_clock;
         const auto now = clock::now();
+        if (st.firstRender == clock::time_point{}) st.firstRender = now;
+        if (!st.dumped && now - st.firstRender >= std::chrono::seconds(3)) DebugDumpTextures(st, area, "3 s after the tile was first drawn");
         if (now < st.nextPoll) return;
         st.nextPoll = now + std::chrono::seconds(2);
 
@@ -530,6 +645,29 @@ namespace
                 wxl::LogCat("TERRAIN", "%s [debug] texture %u '%s' exists but is still not loaded 5 s after it was requested: the engine keeps drawing its placeholder",
                             st.adxPath.c_str(), i, t.m_textureName ? t.m_textureName : "(null)");
         }
+    }
+
+    // DebugTintExtra: a flat colour texture per layer number, so the extra pass can be told apart from the engine's own.
+    //   layer 4 red, 5 blue, 6 yellow, 7 magenta, 8 and up cyan.
+    // Made with the engine's TextureCreateSolid (cached, 8x8): GxTexCreate refuses anything smaller than 8x8 and returns no
+    // GPU texture, which is what crashed the first version of this (a hand made 4x4 texture).
+    CTexture* g_tintTexture[5] = {};
+
+    CTexture* TintTexture(uint32_t layerIndex)
+    {
+        const uint32_t slot = std::min<uint32_t>(layerIndex < 4 ? 0 : layerIndex - 4, 4);
+        if (!g_tintTexture[slot])
+        {
+            static const CImVector colors[5] = {
+                CImVector(0x00, 0x00, 0xFF, 0xFF),   // red      (b, g, r, a)
+                CImVector(0xFF, 0x00, 0x00, 0xFF),   // blue
+                CImVector(0x00, 0xFF, 0xFF, 0xFF),   // yellow
+                CImVector(0xFF, 0x00, 0xFF, 0xFF),   // magenta
+                CImVector(0xFF, 0xFF, 0x00, 0xFF),   // cyan
+            };
+            g_tintTexture[slot] = TextureCreateSolid(colors[slot]);
+        }
+        return g_tintTexture[slot];
     }
 
     void LogOnce(bool& said, const char* what)
@@ -564,6 +702,8 @@ namespace TerrainSidecar
     {
         auto it = g_areas.find(area);
         if (it == g_areas.end()) return;
+        // No texture or file access here: a tile is purged during map unload / shutdown, when the texture and file
+        // systems may already be gone. The listing is written while the tile is on screen (DebugPoll) instead.
         if (DebugOn() && it->second->statBuilt > 0)
             wxl::LogCat("TERRAIN", "%s [debug] unloaded: %u chunks examined, %u have extra layers (%u layers), the extra pass ran for %u of them",
                         it->second->adxPath.c_str(), it->second->statBuilt, it->second->statExtraChunks, it->second->statExtraLayers, it->second->statDrawnChunks);
@@ -614,6 +754,13 @@ namespace TerrainSidecar
         {
             c->drawn = true;
             ++st->statDrawnChunks;
+            static bool legend = false;
+            if (Cfg().debugTintExtra && !legend)
+            {
+                legend = true;
+                wxl::LogCat("TERRAIN", "[debug] DebugTintExtra: extra layers are drawn as flat colours: layer 4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan. "
+                                       "Ground that is still green is drawn by the engine's own layers 0-3, not by this module.");
+            }
         }
 
         const bool vertexShader = CMap::enableTerrainShaderVertex != 0;
@@ -624,6 +771,11 @@ namespace TerrainSidecar
         white.z = 1.0f;
         white.w = 1.0f;
         const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+        // The tint textures are allocated here, outside the pushed render state, like the engine allocates its own
+        // blend textures in RenderSetup and never in the middle of a pass.
+        if (Cfg().debugTintExtra)
+            for (uint32_t i = 4; i < 9; ++i) TintTexture(i);
 
         g_theGxDevicePtr->RsPush();
 
@@ -647,7 +799,9 @@ namespace TerrainSidecar
         {
             Group& g = *gp;
             if (!g.texture) continue;
-            g_theGxDevicePtr->RsSet(GxRs_Texture1, TextureGetGxTex(g.texture, 1, nullptr));
+            CGxTex* blendTex = TextureGetGxTex(g.texture, 1, nullptr);
+            if (!blendTex) continue;
+            g_theGxDevicePtr->RsSet(GxRs_Texture1, blendTex);
 
             for (uint32_t k = 0; k < g.count; ++k)
             {
@@ -667,7 +821,14 @@ namespace TerrainSidecar
                     wxl::LogCat("TERRAIN", "%s [debug] texture %u ('%s') is not in any archive or data folder; the engine draws its default texture",
                                 st->adxPath.c_str(), layer.textureId, areaTexture->m_textureName ? areaTexture->m_textureName : "(null)");
 
-                CGxTex* gxTex = TextureGetGxTex(areaTexture->m_texture, 0, nullptr);
+                CTexture* drawTexture = areaTexture->m_texture;
+                if (Cfg().debugTintExtra)
+                    if (CTexture* tint = TintTexture(layer.sidecarIndex)) drawTexture = tint;
+                // TextureGetGxTex returns nullptr while the texture is still loading (a texture used only by the extra layers is
+                // first requested right here), and CGxDevice::TexSetWrap does not check for null: skip the layer until it is ready.
+                // The debug tint textures are procedural and must exist now, so those wait (wait = 1) like the group textures do.
+                CGxTex* gxTex = TextureGetGxTex(drawTexture, drawTexture == areaTexture->m_texture ? 0 : 1, nullptr);
+                if (!gxTex) continue;
                 g_theGxDevicePtr->RsSet(GxRs_Texture0, gxTex);
                 GxTexSetWrap(gxTex, GxTex_Wrap, GxTex_Wrap);
 

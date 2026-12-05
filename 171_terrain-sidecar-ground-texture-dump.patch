@@ -1,0 +1,174 @@
+diff -ruN '--exclude=WXL.log' a/README.md b/README.md
+--- a/README.md	2026-12-05 18:02:32.802778997 +0000
++++ b/README.md	2026-12-05 21:06:46.057993457 +0000
+@@ -316,7 +316,7 @@
+ 
+ * After the engine draws a chunk, each extra layer is drawn as one more alpha pass over it, exactly like the engine's own layers 1-3 (same vertex buffers, vertex/pixel shaders, lighting, `MCLY` flags 0x80 / 0x40), with the unreduced 8 bit alpha and the chunk's real shadow channel. Chunks with extras are not merged with neighbours.
+ * The `.adx` is read through the engine's async file queue, never on the render path: a tile is drawn as stock until its file arrives, and the extra layers appear then. A read still pending when the tile is purged is cancelled. While a tile's file is pending its chunks are not merged into shared render chunks, so tiles that have a sidecar keep that minor batching optimisation off.
+-* `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too.
++* `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too. Three seconds after a tile is first drawn (and again at unload if that never happened) it also writes a **full listing of the tile's ground textures**, one line each: file found or not, BLP header (format, size, mips, truncation / unknown encoding flagged with `**`), how many ADT layers and sidecar-only layers use it, and the engine's state (loaded / NOT LOADED / no texture object), followed by a totals line.
+ * The sidecar is checked against the ADT (same texture ids for the first layers); a mismatch ignores that chunk and logs it (category `TERRAIN`).
+ * **Not done:** layers 0-3 keep the 4 bit precision of the converted ADT; height textures / MTXP height blending and the MTXP UV scale are parsed but not applied; the fixed function and big alpha (`MPHD` 0x4) terrain paths are left alone; `.mpx` is not used.
+ * Parser: `WoW/Source/WorldClient/AdxFile.*` (no engine dependencies). Test it with `Tools/WxlModuleTest/run_adx_tests.sh <folder with .adt/.adx>`.
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.cpp b/WoW/Source/WorldClient/TerrainSidecar.cpp
+--- a/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 18:02:32.798143585 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 18:02:33.088268552 +0000
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cctype>
++#include <cstdio>
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
+@@ -113,6 +114,10 @@
+         uint32_t                           statExtraChunks = 0;
+         uint32_t                           statExtraLayers = 0;
+         uint32_t                           statDrawnChunks = 0;
++        std::vector<uint32_t>              nativeUse;             // per MTEX texture: layers of the converted ADT that use it
++        std::vector<uint32_t>              extraUse;              // per MTEX texture: extra (sidecar only) layers that use it
++        bool                               dumped = false;        // the full texture listing has been written
++        std::chrono::steady_clock::time_point firstRender{};      // first time the tile was seen by the render pass
+         std::unique_ptr<ChunkExtra>        chunks[wxl::adx::kChunksPerTile];
+         bool                               built[wxl::adx::kChunksPerTile] = {};
+     };
+@@ -236,6 +241,91 @@
+         }
+     }
+ 
++    // Reads the BLP header of a texture file and says what is wrong with it, if anything. "" in *problem = looks fine.
++    std::string InspectTextureFile(const char* name, std::string* problem)
++    {
++        problem->clear();
++        SFileImpl* f = nullptr;
++        if (!name || !*name || !SFileOpenFile(name, &f) || !f)
++        {
++            *problem = "FILE NOT FOUND";
++            return "not found in any archive or data folder";
++        }
++        const uint32_t size = SFileGetFileSize(f, nullptr);
++        uint8_t h[148] = {};
++        const bool read = size >= sizeof(h) && SFileReadFile(f, h, sizeof(h), nullptr, nullptr, 0) != 0;
++        SFileCloseFile(f);
++
++        char buf[200];
++        if (!read)
++        {
++            *problem = "FILE TOO SHORT FOR A BLP HEADER";
++            std::snprintf(buf, sizeof(buf), "%u bytes, too short for a BLP header", size);
++            return buf;
++        }
++        uint32_t type, width, height, offsets[16], sizes[16];
++        std::memcpy(&type, h + 4, 4);
++        std::memcpy(&width, h + 12, 4);
++        std::memcpy(&height, h + 16, 4);
++        std::memcpy(offsets, h + 20, 64);
++        std::memcpy(sizes, h + 84, 64);
++        const uint8_t encoding = h[8], alphaDepth = h[9], alphaEncoding = h[10], hasMips = h[11];
++
++        if (std::memcmp(h, "BLP2", 4) != 0) *problem = "NOT A BLP2 FILE";
++        else if (type != 1)                 *problem = "UNKNOWN BLP TYPE";
++        else if (encoding < 1 || encoding > 3) *problem = "UNKNOWN BLP ENCODING";
++        else if (!width || !height || width > 8192 || height > 8192) *problem = "BAD DIMENSIONS";
++        else if (encoding == 2 && alphaEncoding != 0 && alphaEncoding != 1 && alphaEncoding != 7) *problem = "UNKNOWN DXT ALPHA ENCODING";
++
++        uint32_t mips = 0;
++        for (uint32_t i = 0; i < 16; ++i)
++        {
++            if (!sizes[i]) continue;
++            ++mips;
++            if (uint64_t(offsets[i]) + sizes[i] > size && problem->empty()) *problem = "TRUNCATED (a mip level lies past the end of the file)";
++        }
++        if (mips == 0 && problem->empty()) *problem = "NO MIP DATA";
++
++        const char* enc = encoding == 1 ? "palette" : encoding == 2 ? (alphaEncoding == 7 ? "DXT5" : alphaEncoding == 1 ? "DXT3" : "DXT1") : encoding == 3 ? "ARGB8888" : "?";
++        std::snprintf(buf, sizeof(buf), "%u bytes, %.4s %s %ux%u, %u mip(s)%s, alpha %u bit", size, reinterpret_cast<const char*>(h), enc, width, height, mips, hasMips ? "" : " (hasMips=0)", alphaDepth);
++        return buf;
++    }
++
++    // One line per texture of the tile: everything that decides whether the ground shows it or the green placeholder.
++    void DebugDumpTextures(AreaState& st, CMapArea* area, const char* when)
++    {
++        st.dumped = true;
++        const uint32_t count = area->m_textures.m_data ? area->m_textures.Count() : 0;
++        const auto& sidecar = st.tile ? st.tile->Textures() : std::vector<wxl::adx::Texture>();
++        wxl::LogCat("TERRAIN", "%s [debug] ---- ground textures of this tile (%s): %u in MTEX ----", st.adxPath.c_str(), when, count);
++
++        uint32_t missing = 0, suspicious = 0, notLoaded = 0, noObject = 0, unused = 0;
++        for (uint32_t i = 0; i < count; ++i)
++        {
++            CMapAreaTexture& t = area->m_textures.m_data[i];
++            std::string problem;
++            const std::string file = InspectTextureFile(t.m_textureName, &problem);
++            const uint32_t nat = i < st.nativeUse.size() ? st.nativeUse[i] : 0;
++            const uint32_t ext = i < st.extraUse.size() ? st.extraUse[i] : 0;
++
++            const char* state;
++            if (!t.m_texture)                     { state = "NO TEXTURE OBJECT (never requested, or the load failed)"; ++noObject; }
++            else if (TextureIsLoaded(t.m_texture)) state = "loaded";
++            else                                   { state = "NOT LOADED"; ++notLoaded; }
++
++            if (problem == "FILE NOT FOUND") ++missing; else if (!problem.empty()) ++suspicious;
++            if (!nat && !ext) ++unused;
++
++            wxl::LogCat("TERRAIN", "%s [debug] tex %2u %s'%s' | file: %s%s%s | used by %u ADT layer(s) + %u sidecar-only layer(s) | engine: %s",
++                        st.adxPath.c_str(), i, problem.empty() ? "" : "** ", t.m_textureName ? t.m_textureName : "(null)", file.c_str(),
++                        problem.empty() ? "" : " ** ", problem.c_str(), nat, ext, state);
++            if (i < sidecar.size() && !sidecar[i].path.empty() && Normalized(sidecar[i].path.c_str()) != Normalized(t.m_textureName))
++                wxl::LogCat("TERRAIN", "%s [debug] tex %2u: the sidecar names it '%s'", st.adxPath.c_str(), i, sidecar[i].path.c_str());
++        }
++        wxl::LogCat("TERRAIN", "%s [debug] ---- %u textures: %u file(s) missing, %u with a suspicious BLP, %u not loaded, %u without a texture object, %u not used by any examined chunk ----",
++                    st.adxPath.c_str(), count, missing, suspicious, notLoaded, noObject, unused);
++    }
++
+     // ---- asynchronous loading ----------------------------------------------------------------------------------
+     // Requests the engine could not cancel (the async thread was reading into the buffer at that moment) keep their
+     // buffer until the engine calls back, like CMapArea::FreeAsyncObject does for the ADT itself.
+@@ -355,6 +445,19 @@
+         }
+         ++st.statBuilt;
+ 
++        if (DebugOn())
++        {
++            const uint32_t tc = area->m_textures.Count();
++            if (st.nativeUse.size() != tc)
++            {
++                st.nativeUse.assign(tc, 0);
++                st.extraUse.assign(tc, 0);
++            }
++            const uint32_t nl = std::min<uint32_t>(chunk->m_header->m_nLayers, 4);
++            for (uint32_t i = 0; chunk->m_layers && i < nl; ++i)
++                if (chunk->m_layers[i].m_textureId < tc) ++st.nativeUse[chunk->m_layers[i].m_textureId];
++        }
++
+         uint32_t total = 0;
+         const wxl::adx::Layer* layers = st.tile->Layers(index, &total);
+         const uint32_t native = chunk->m_header->m_nLayers;
+@@ -405,6 +508,9 @@
+         {
+             ++st.statExtraChunks;
+             st.statExtraLayers += uint32_t(extra->layers.size());
++            if (DebugOn())
++                for (const ExtraLayer& e : extra->layers)
++                    if (e.textureId < st.extraUse.size()) ++st.extraUse[e.textureId];
+         }
+         st.chunks[index] = std::move(extra);
+         return st.chunks[index].get();
+@@ -515,6 +621,8 @@
+     {
+         using clock = std::chrono::steady_clock;
+         const auto now = clock::now();
++        if (st.firstRender == clock::time_point{}) st.firstRender = now;
++        if (!st.dumped && now - st.firstRender >= std::chrono::seconds(3)) DebugDumpTextures(st, area, "3 s after the tile was first drawn");
+         if (now < st.nextPoll) return;
+         st.nextPoll = now + std::chrono::seconds(2);
+ 
+@@ -564,6 +672,8 @@
+     {
+         auto it = g_areas.find(area);
+         if (it == g_areas.end()) return;
++        if (DebugOn() && it->second->statBuilt > 0 && !it->second->dumped && it->second->file == FileState::Ready)
++            DebugDumpTextures(*it->second, area, "at unload");
+         if (DebugOn() && it->second->statBuilt > 0)
+             wxl::LogCat("TERRAIN", "%s [debug] unloaded: %u chunks examined, %u have extra layers (%u layers), the extra pass ran for %u of them",
+                         it->second->adxPath.c_str(), it->second->statBuilt, it->second->statExtraChunks, it->second->statExtraLayers, it->second->statDrawnChunks);

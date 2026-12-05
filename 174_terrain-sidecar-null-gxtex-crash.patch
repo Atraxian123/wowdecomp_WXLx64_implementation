@@ -1,0 +1,27 @@
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.cpp b/WoW/Source/WorldClient/TerrainSidecar.cpp
+--- a/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 21:26:27.755181548 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-05 21:26:29.084519048 +0000
+@@ -796,7 +796,9 @@
+         {
+             Group& g = *gp;
+             if (!g.texture) continue;
+-            g_theGxDevicePtr->RsSet(GxRs_Texture1, TextureGetGxTex(g.texture, 1, nullptr));
++            CGxTex* blendTex = TextureGetGxTex(g.texture, 1, nullptr);
++            if (!blendTex) continue;
++            g_theGxDevicePtr->RsSet(GxRs_Texture1, blendTex);
+ 
+             for (uint32_t k = 0; k < g.count; ++k)
+             {
+@@ -819,7 +821,11 @@
+                 CTexture* drawTexture = areaTexture->m_texture;
+                 if (Cfg().debugTintExtra)
+                     if (CTexture* tint = TintTexture(layer.sidecarIndex)) drawTexture = tint;
+-                CGxTex* gxTex = TextureGetGxTex(drawTexture, 0, nullptr);
++                // TextureGetGxTex returns nullptr while the texture is still loading (a texture used only by the extra layers is
++                // first requested right here), and CGxDevice::TexSetWrap does not check for null: skip the layer until it is ready.
++                // The debug tint textures are procedural and must exist now, so those wait (wait = 1) like the group textures do.
++                CGxTex* gxTex = TextureGetGxTex(drawTexture, drawTexture == areaTexture->m_texture ? 0 : 1, nullptr);
++                if (!gxTex) continue;
+                 g_theGxDevicePtr->RsSet(GxRs_Texture0, gxTex);
+                 GxTexSetWrap(gxTex, GxTex_Wrap, GxTex_Wrap);
+ 

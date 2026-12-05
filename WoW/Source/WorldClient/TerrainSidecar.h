@@ -31,6 +31,7 @@
 //     Enabled=0           ; 1 = look for <tile>.adx beside every loaded tile and draw its extra layers
 //     MaxExtraLayers=12   ; 1..12, extra layers drawn per chunk (3 per pass)
 //     DebugMissingTextures=0 ; 1 = log missing / unloadable textures and a per-tile summary
+//     DebugTintExtra=0    ; 1 = draw the extra layers as flat colours (4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan)
 // Log lines (WXL.log, [Log] Enabled=1) are in category TERRAIN.
 #pragma once
 
