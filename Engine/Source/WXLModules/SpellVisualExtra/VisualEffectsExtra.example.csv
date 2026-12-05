@@ -36,20 +36,22 @@
 # OverlayIntensity   how bright the swapped texture is: 1 or empty = as in the file; 0.5 half; 2 twice (it follows the effect's fade in and out). Up to 100.
 # OverlayScrollX/Y   the texture moves over the surface, in texture lengths per second: 0.25 = a quarter of the texture each second, -0.5 = half a texture per second the
 #                    other way. Empty = still. Either sign, up to +-100. The movement starts when the effect does.
+# TextureMode        what the overlay texture does: 0 or empty = an ADDITIVE LAYER of the effect on every surface batch (read by the surface's direction, the texture's own alpha
+#                    multiplies what it adds); 1 = it takes the place of the model's own ENVIRONMENT MAPS (a batch with none shows no texture).
 #
 # Examples (the color ids are placeholders, replace them), written out in full, one cell for every column below:
-#   1;45;60;9001;1;;;1;3;1.5;400;;;;;;;;;;;
+#   1;45;60;9001;1;;;1;3;1.5;400;;;;;;;;;;;;
 #       a spirit: 45% opaque above, fading out over the lower 60% of the model, the middle color of ParticleColor 9001, with the sheen
-#   2;30;0;9002;0;;;0;;;250;;;;;;;;;;;
+#   2;30;0;9002;0;;;0;;;250;;;;;;;;;;;;
 #       a plain translucent tint, no ramp, no sheen
-#   3;60;80;9003;2;;;1;2;2;300;1500;;;;;;;;;;
+#   3;60;80;9003;2;;;1;2;2;300;1500;;;;;;;;;;;
 #       a flash of 1.5 seconds (as a Cast effect), the end color of ParticleColor 9003
-#   4;45;60;9004;-1;;6000;1;3;1.5;400;;;9005;-1;;3000;;;;;
+#   4;45;60;9004;-1;;6000;1;3;1.5;400;;;9005;-1;;3000;;;;;;
 #       a spirit whose tint shifts start -> middle -> end -> start of ParticleColor 9004 over 6 seconds, the sheen over 3 seconds through ParticleColor 9005
-#   5;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;;;;;
+#   5;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;;;;;;
 #       only the sheen shifts: a steady tint with a sheen that goes round the three colors of ParticleColor 9006 every 2 seconds
-#   6;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;1;;;;
+#   6;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;1;;;;;
 #       the same look, but only on the mount: a mounted unit's mount gets it (ahead of its other effects), the rider and the gear keep theirs
-#   7;50;40;9002;0;;;1;3;1.8;300;;;;;;;;Spells\EnvironmentFx\Shine.blp;1.2;0.1;-0.3
+#   7;50;40;9002;0;;;1;3;1.8;300;;;;;;;;Spells\EnvironmentFx\Shine.blp;1.2;0.1;-0.3;
 #       a swapped environment texture at 1.2 times its brightness, moving a tenth of a texture right and 0.3 down each second
-ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;ColorShiftTime;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot;FresnelColorShiftTime;MountOnly;OverlayTexture;OverlayIntensity;OverlayScrollX;OverlayScrollY
+ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;ColorShiftTime;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot;FresnelColorShiftTime;MountOnly;OverlayTexture;OverlayIntensity;OverlayScrollX;OverlayScrollY;TextureMode

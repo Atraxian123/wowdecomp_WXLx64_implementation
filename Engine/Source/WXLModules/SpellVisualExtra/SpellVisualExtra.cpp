@@ -406,6 +406,7 @@ namespace wxl::spellvisualextra
                     e.overlayScrollX = r.overlayScrollX;
                     e.overlayScrollY = r.overlayScrollY;
                     e.keepColors = r.color == 0 ? 1u : 0u;       // no Color: the model keeps its own colors
+                    e.textureMode = r.textureMode ? 1u : 0u;
                     out.push_back(e);
                 }
             Api()->ghostSetEffects(out.empty() ? nullptr : out.data(), static_cast<uint32_t>(out.size()));

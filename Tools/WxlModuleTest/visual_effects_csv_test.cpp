@@ -84,6 +84,14 @@ int main()
     n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1;Env.blp;2;0.1;0.2\n", t, prob);
     Check(n == 1 && t[1].overlayTexture == "Env.blp" && t[1].overlayIntensity == 2.0f && t[1].overlayScrollX == 0.1f && t[1].overlayScrollY == 0.2f && t[1].mountOnly == 1, "no header: the overlay cells follow MountOnly");
 
+    std::printf("TextureMode\n");
+    n = ParseEffects("ID;StateTransparency;TextureMode\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n", t, prob);
+    Check(n == 5 && t[1].textureMode == 1 && t[2].textureMode == 0 && t[3].textureMode == 0, "TextureMode 1 is the environment swap, 0 and empty the additive layer");
+    Check(t[4].textureMode == 0 && prob.find("TextureMode 2 is not 0 or 1") != std::string::npos, "2 is not a mode: read as empty, and said");
+    Check(t[5].textureMode == 0 && prob.find("TextureMode 'x'") != std::string::npos, "text is read as empty, and named");
+    n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1;Env.blp;2;0.1;0.2;1\n", t, prob);
+    Check(n == 1 && t[1].overlayScrollY == 0.2f && t[1].textureMode == 1, "no header: TextureMode follows OverlayScrollY, as the last column");
+
     std::printf("MountOnly\n");
     n = ParseEffects("ID;StateTransparency;MountOnly\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n", t, prob);
     Check(n == 5 && t[1].mountOnly == 1 && t[2].mountOnly == 0 && t[3].mountOnly == 0, "MountOnly 1 is mount-only, 0 and empty are the whole unit");

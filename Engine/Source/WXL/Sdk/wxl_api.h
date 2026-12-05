@@ -519,6 +519,9 @@ typedef struct WxlGhostEffect
     float    overlayScrollX, overlayScrollY;   /* the texture moves over the surface: texture lengths per second, either sign */
     /* Appended: 1 = the effect has no color (the Color cell is empty): the shell keeps the model's own colors, not the grayscale tinted by the color. 0 = as before. */
     uint32_t keepColors;
+    /* Appended: what the overlay texture does. 0 = an additive layer of the effect on every surface batch (read by the direction the surface faces, its own alpha
+       multiplies what it adds); 1 = it takes the place of the model's own environment maps (a batch with none shows no texture). */
+    uint32_t textureMode;
 } WxlGhostEffect;
 /* One layer of the effect of a unit right now, as ghostStates reports it (fade, and the share the layer has while one effect hands over to another,
  * already folded into alpha). A unit has one entry, or two or more while it hands over; they come oldest first, which is the order to draw them in. `model` is the root of the unit's model
@@ -543,6 +546,7 @@ typedef struct WxlGhostState
     float       overlayIntensity;
     float       overlayU, overlayV;
     uint32_t    keepColors;         /* the effect's keepColors. Appended: read it only from a core that has it */
+    uint32_t    textureMode;        /* the effect's textureMode. Appended: read it only from a core that has it */
 } WxlGhostState;
 /* A visible unit that carries an aura of one of the asked spells. */
 typedef struct WxlGhostAuraHolder

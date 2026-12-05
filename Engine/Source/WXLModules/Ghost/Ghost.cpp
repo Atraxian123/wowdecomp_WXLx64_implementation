@@ -40,7 +40,7 @@
 // core names the texture units of each batch that are environment-mapped (ghostBatchEnvUnits, read off the batch's shader id). On such a unit the effect's
 // texture is read by the direction the surface faces (the view-space normal, as a sphere map is) and moved by the scroll offsets: in the layers, a unit 0
 // environment map is the batch's texture (grayscale and tint as always, at the intensity), a unit 1 one is added to the layer's color; in the model underneath
-// (KeepModel 3), the unit 0 one is its texture; and in the client's own draw (KeepModel 1, [Ghost] EnvSwapModel=1) the texture on that stage is the
+// (KeepModel 3), the unit 0 one is its texture; and in the client's own draw (KeepModel 1, TextureMode 1) the texture on that stage is the
 // effect's for the draw, the scroll put on its texture matrix, everything put back after it. A batch with no environment map is left as it is.
 // Everything the draw changes is put back from a state block. If the client is not drawing M2 models with its vertex shaders, or anything
 // the module needs cannot be made, it does nothing and the models draw as they always did.
@@ -131,7 +131,7 @@ namespace wxl::ghost
         // With GHOST_ENV defined (a second compile of the same source, used for the batches that have an environment map and an effect texture):
         //   c18 = x: 1 when unit 0 is an environment map (s0 is then the effect's texture, read by the normal instead of the batch's coordinates),
         //         y, z: the texture's scroll offsets, w: 1 when unit 1 is an environment map (s1 is the effect's texture, added to the color)
-        //   c19.x = the intensity (brightness of the texture), y = 1 when the texture is the additive layer of OverlayMode=1: its own alpha multiplies what it adds
+        //   c19.x = the intensity (brightness of the texture), y = 1 when the texture is the additive layer of TextureMode 0: its own alpha multiplies what it adds
         //   c10 = tint (rgb) and opacity (a)   c11 = Fresnel power, Fresnel intensity, ramp fraction (0 = none), alpha reference
         //   c12 = brightness of the grayscale, z of the bottom of the model, 1 / height of the model (both 0 when unknown), w = 1 when the effect has no color:
         //         the batch's texture is kept as it is (no grayscale, no tint); the sheen, the opacity and the ramp are the effect's all the same
@@ -331,8 +331,6 @@ namespace wxl::ghost
         struct Options
         {
             bool  prepass = true;       // [Ghost] DepthPrepass
-            bool  overlayAdd = false;   // [Ghost] OverlayMode=1: the effect's texture is an additive layer of the effect (fresnel included) instead of replacing the environment maps
-            bool  envSwapModel = true;  // [Ghost] EnvSwapModel: the client's own draw of a batch gets the effect's texture on its environment-mapped units too
             bool  blendModes = true;    // [Ghost] BlendModes: a batch the client blends is drawn blended the same way (additive stays additive)
             bool  meshAlpha = true;     // [Ghost] MeshAlpha (needs BlendModes): alpha is judged as the client uses it, across all the materials of a mesh
             bool  debug = false;        // [Ghost] Debug
@@ -359,8 +357,6 @@ namespace wxl::ghost
         {
             o_.prepass    = IniInt("DepthPrepass", 1) != 0;
             o_.blendModes = IniInt("BlendModes", 1) != 0;
-            o_.envSwapModel = IniInt("EnvSwapModel", 1) != 0;
-            o_.overlayAdd   = IniInt("OverlayMode", 0) == 1;
             o_.meshAlpha  = IniInt("MeshAlpha", 1) != 0;
             o_.debug      = IniInt("Debug", 0) != 0;
             o_.alphaRef   = IniFloat("AlphaRef", 0.35f);
@@ -541,7 +537,7 @@ namespace wxl::ghost
             for (int i : layers)
             {
                 const WxlGhostState& st = states_[i];
-                if (!st.overlayTexture || !(st.overlayIntensity > 0.0f) || !(st.fade > 0.0f)) continue;
+                if (st.textureMode != 1 || !st.overlayTexture || !(st.overlayIntensity > 0.0f) || !(st.fade > 0.0f)) continue;      // only TextureMode 1 swaps environment maps
                 if (!best || st.fade >= best->fade) best = &st;
             }
             return best;
@@ -739,7 +735,7 @@ namespace wxl::ghost
             // the batch's environment maps (the core reads them off its shader id). The client's own draw, where it is not stopped, is given the effect's texture on them
             const WxlApi* api = wxl::module::Api();
             pendingEnv_ = WXL_API_HAS(api, ghostBatchEnvUnits) && api->ghostBatchEnvUnits ? api->ghostBatchEnvUnits() : 0;
-            if (pendingEnv_ && !replaces && o_.envSwapModel && !o_.overlayAdd)
+            if (pendingEnv_ && !replaces)
                 if (const WxlGhostState* src = EnvSource(layers)) SwapNativeEnv(dev, pendingEnv_, *src);
             pendingModel_ = a.model;
             pendingLayers_ = &layers;
@@ -771,9 +767,10 @@ namespace wxl::ghost
 
             // the environment maps of this batch: what stages 0 and 1 hold (and how they wrap) as the client set them, so a layer that has no effect texture for a stage
             // puts them back after one that had
-            // OverlayMode=1: no environment map is swapped; the effect's texture is added to the color of every surface batch (not an additive one: that is light) instead
-            uint32_t envUnits = o_.overlayAdd ? 0u : pendingEnv_;
-            bool addTex = o_.overlayAdd && pendingBlend_ != Blend::Additive && pendingVs_->shape.normal;
+            // TextureMode 0: no environment map is swapped; the effect's texture is added to the color of every surface batch (not an additive one: that is light) instead
+            // (per effect, TextureMode: 1 = its texture takes the place of the environment maps, 0 = it is a layer added on every surface batch)
+            uint32_t envUnits = pendingEnv_;
+            bool addTex = pendingBlend_ != Blend::Additive && pendingVs_->shape.normal;
             struct StageHold
             {
                 IDirect3DBaseTexture9* tex = nullptr;
@@ -901,11 +898,11 @@ namespace wxl::ghost
                 const WxlGhostState& st = states_[layers[layer]];
                 // the effect's texture on the batch's environment maps: unit 0 is read by the normal in place of the model's own texture, unit 1's is added to the color.
                 // Needs the surface's normals; a layer with no texture draws the batch as it is
-                const bool envLayer = envUnits && st.overlayTexture && st.overlayIntensity > 0.0f && pendingVs_->shape.normal && EnsureEnvShader(dev);
+                const bool envLayer = envUnits && st.textureMode == 1 && st.overlayTexture && st.overlayIntensity > 0.0f && pendingVs_->shape.normal && EnsureEnvShader(dev);
                 const bool envFirst = envLayer && (envUnits & kEnvUnit0) != 0;
-                // OverlayMode=1: the texture is a layer of its own, added to the color on stage 1 (the pixel shader's second-unit term); its brightness goes through the layer's alpha,
+                // TextureMode 0: the texture is a layer of its own, added to the color on stage 1 (the pixel shader's second-unit term); its brightness goes through the layer's alpha,
                 // which carries the fresnel sheen, so the rim brightens it as it does the rest of the effect
-                const bool addLayer = addTex && st.overlayTexture && st.overlayIntensity > 0.0f && EnsureEnvShader(dev);
+                const bool addLayer = addTex && st.textureMode == 0 && st.overlayTexture && st.overlayIntensity > 0.0f && EnsureEnvShader(dev);
                 const bool envSecond = (envLayer && (envUnits & kEnvUnit1) != 0) || addLayer;
                 const bool useEnvShader = envLayer || addLayer;
                 IDirect3DBaseTexture9* envTex = useEnvShader ? static_cast<IDirect3DBaseTexture9*>(st.overlayTexture) : nullptr;

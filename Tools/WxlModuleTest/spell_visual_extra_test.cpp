@@ -803,6 +803,10 @@ int main(int argc, char** argv)
         Check(keepOf(31) == 1, "an empty Color: the effect keeps the model's colors");
         Check(keepOf(32) == 0, "a Color: the grayscale tinted by it, as before");
         Check(keepOf(33) == 1, "a sheen color alone does not give the shell a color");
+        writeFx("ID;StateTransparency;TextureMode\n34;50;1\n35;50;0\n36;50;\n");
+        Tick(1200);
+        auto modeOf = [&](uint32_t id) -> int { for (const auto& e : g_ghostLib) if (e.id == id) return static_cast<int>(e.textureMode); return -1; };
+        Check(modeOf(34) == 1 && modeOf(35) == 0 && modeOf(36) == 0, "TextureMode reaches the core: 1 swaps the environment maps, 0 and empty add a layer");
         std::remove("WXL/VisualEffectsExtra.csv");
         Tick(1200);
     }

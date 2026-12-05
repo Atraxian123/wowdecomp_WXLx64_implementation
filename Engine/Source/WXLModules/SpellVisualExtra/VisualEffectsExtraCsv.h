@@ -36,6 +36,7 @@ namespace wxl::spellvisualextra
         float overlayIntensity = 1.0f;       // OverlayIntensity: how bright it is (1 = as in the file)
         float overlayScrollX = 0.0f;         // OverlayScrollX / Y: the texture moves over the surface, in texture lengths per second (either sign)
         float overlayScrollY = 0.0f;
+        uint32_t textureMode = 0;            // TextureMode: 0 or empty = the overlay texture is an additive layer of the effect; 1 = it replaces the model's environment maps
         uint32_t mountOnly    = 0;       // MountOnly: 0 = the effect is on the whole unit; 1 = only on its mount, ahead of the unit's other effects there (the rider and the gear are not touched)
     };
 
@@ -89,11 +90,11 @@ namespace wxl::spellvisualextra
 
         // the cells in the order of a file with no header; the two ...ShiftTime columns come right after the ...ColorSlot ones
         enum Cell { kId, kTransparency, kRampUp, kColor, kColorLevel, kColorSlot, kColorShift, kType, kFresnelPower, kFresnelIntensity, kFade, kDuration, kKeep,
-                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kMountOnly, kOverlayTexture, kOverlayIntensity, kOverlayScrollX, kOverlayScrollY, kCellCount };
+                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kMountOnly, kOverlayTexture, kOverlayIntensity, kOverlayScrollX, kOverlayScrollY, kTextureMode, kCellCount };
         static const char* const kNames[kCellCount] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "ColorShiftTime", "EffectType",
                                                         "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel",
                                                         "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime", "MountOnly",
-                                                        "OverlayTexture", "OverlayIntensity", "OverlayScrollX", "OverlayScrollY" };
+                                                        "OverlayTexture", "OverlayIntensity", "OverlayScrollX", "OverlayScrollY", "TextureMode" };
         int col[kCellCount];                                                     // the cell each is in, -1 = no column
         for (int i = 0; i < kCellCount; ++i) col[i] = i;
         char delim = 0;
@@ -211,6 +212,16 @@ namespace wxl::spellvisualextra
             if (row.overlayIntensity > 100.0f) { problem(lineNo, "OverlayIntensity above 100: read as 100"); row.overlayIntensity = 100.0f; }
             readSignedFloat(kOverlayScrollX, row.overlayScrollX);
             readSignedFloat(kOverlayScrollY, row.overlayScrollY);
+            {
+                const std::string c = cell(col[kTextureMode]);
+                if (!c.empty())
+                {
+                    uint32_t v = 0;
+                    if (!csv::ParseUInt(c, v)) problem(lineNo, "TextureMode '" + c + "' is not a whole number: read as empty");
+                    else if (v > 1) problem(lineNo, "TextureMode " + std::to_string(v) + " is not 0 or 1: read as empty");
+                    else row.textureMode = v;
+                }
+            }
             {
                 const std::string c = cell(col[kMountOnly]);
                 if (!c.empty())
