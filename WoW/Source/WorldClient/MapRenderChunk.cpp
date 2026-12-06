@@ -16,6 +16,9 @@
 #include "Engine/Source/ShaderEffect/ShadowCache.h"
 #include "Engine/Source/Tempest/C33Matrix.h"
 #include "Engine/Source/Tempest/C44Matrix.h"
+#include "Engine/Source/WXL/Ini.h"
+#include "Engine/Source/WXL/Log.h"
+#include <chrono>
 #include "WoW/Source/WorldClient/DayNight__DNInfo.h"
 #include "WoW/Source/WorldClient/Map.h"
 #include "WoW/Source/WorldClient/MapArea.h"
@@ -687,6 +690,33 @@ void CMapRenderChunk::UseStreamingBufs() {
     g_theGxDevicePtr->PrimIndexPtr(indexBuf);
 }
 
+// WXLSetup.ini, [TerrainLight] PointLights=0 : terrain ignores M2 / WMO point lights (diagnostic for chunk-sized brightness steps).
+// Default 1 = stock behaviour. Covers both terrain light paths (vertex shader constants and fixed function GxLights).
+// The log (category TERRAIN) says every 5 s which path ran, whether the switch is read, and how many chunk setups got point lights.
+static bool TerrainPointLightsEnabled() {
+    static uint32_t seen = ~0u;
+    static bool enabled = true;
+    if (wxl::ini::Generation() != seen) {
+        seen = wxl::ini::Generation();
+        enabled = wxl::ini::GetBool("TerrainLight", "PointLights", true);
+        wxl::LogCat("TERRAIN", "[TerrainLight] PointLights=%d (WXLSetup.ini [TerrainLight])", enabled ? 1 : 0);
+    }
+    return enabled;
+}
+
+// path 0 = vertex shader (SetVertexShader), 1 = fixed function (RenderSetup). withLights: this chunk setup received >= 1 point light.
+static void TerrainLightStat(int path, bool withLights) {
+    static uint32_t count[2][2] = {};
+    static std::chrono::steady_clock::time_point next{};
+    ++count[path][withLights ? 1 : 0];
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next) return;
+    next = now + std::chrono::seconds(5);
+    wxl::LogCat("TERRAIN", "[TerrainLight] chunk setups in the last 5 s: vertex-shader path %u with point lights / %u without, fixed-function path %u with / %u without",
+                count[0][1], count[0][0], count[1][1], count[1][0]);
+    count[0][0] = count[0][1] = count[1][0] = count[1][1] = 0;
+}
+
 // VERIFY: fdc9dc29 manual
 // OFFSET: 0x007D04A0
 void CMapRenderChunk::RenderSetup(int32_t a2) {
@@ -702,8 +732,12 @@ void CMapRenderChunk::RenderSetup(int32_t a2) {
         GxXformSet(GxXform_World, world);
 
         CM2Lighting lighting(this->m_sphere);
-        World::s_m2Scene->SelectLights(&lighting);
+        const bool pointLightsOn = TerrainPointLightsEnabled();
+        if (pointLightsOn) {
+            World::s_m2Scene->SelectLights(&lighting);
+        }
         this->SelectLights(&lighting);
+        TerrainLightStat(1, pointLightsOn);
         lighting.SetupGxLights(&CWorldScene::s_activeWorldView);
         lighting.SetupGxFog();
     }
@@ -2049,7 +2083,9 @@ void CMapRenderChunk::SetVertexShader(CMapRenderChunk* renderChunk, int32_t laye
     int32_t vertexColor = CMapRenderChunk::s_gxBufVertexFormat == GxVBF_PNC;
 
     CM2Lighting lighting(renderChunk->m_sphere);
-    World::s_m2Scene->SelectLights(&lighting);
+    if (TerrainPointLightsEnabled()) {
+        World::s_m2Scene->SelectLights(&lighting);
+    }
     renderChunk->SelectLights(&lighting);
 
     C3Vector position(0.0f, 0.0f, 0.0f);
@@ -2071,6 +2107,8 @@ void CMapRenderChunk::SetVertexShader(CMapRenderChunk* renderChunk, int32_t laye
             light.m_attenuationW = 0.0f;
         }
     }
+
+    TerrainLightStat(0, pointLights != 0);
 
     consts.m_position.x = renderChunk->m_vec1.x;
     consts.m_position.y = renderChunk->m_vec1.y;

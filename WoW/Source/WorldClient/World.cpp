@@ -3668,6 +3668,8 @@ void CWorldScene::RenderChunksSinglePass() {
                 renderChunk->RenderSetup(1);
 
                 if (CWorld::enables & Enable_Chunks) {
+                    TerrainSidecar::BeginChunk(renderChunk);
+
                     if (CMapRenderChunk::s_currentShaderX[layers - 1]) {
                         if (CMap::enableTerrainShaderVertex) {
                             renderChunk->RenderSinglePassVertexPixelShader();
@@ -3678,6 +3680,7 @@ void CWorldScene::RenderChunksSinglePass() {
                         CMapRenderChunk::s_renderLayersFunc(renderChunk);
                     }
 
+                    TerrainSidecar::EndChunk(renderChunk);
                     TerrainSidecar::RenderExtraLayers(renderChunk);
                 }
 

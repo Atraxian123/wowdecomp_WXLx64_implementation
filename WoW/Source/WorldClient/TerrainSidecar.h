@@ -31,6 +31,7 @@
 //     Enabled=0           ; 1 = look for <tile>.adx beside every loaded tile and draw its extra layers
 //     MaxExtraLayers=12   ; 1..12, extra layers drawn per chunk (3 per pass)
 //     DebugMissingTextures=0 ; 1 = log missing / unloadable textures and a per-tile summary
+//     AdditiveBlend=1     ; 1 = blend the layers as the retail data means it (additive weights), not as a lerp chain of the raw alphas
 //     SpecularNameFix=1   ; 1 = load a ground texture under the name the ADT gives when it already ends in _s.blp (or has no _s variant)
 //     DebugTintExtra=0    ; 1 = draw the extra layers as flat colours (4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan)
 // Log lines (WXL.log, [Log] Enabled=1) are in category TERRAIN.
@@ -49,6 +50,14 @@ namespace TerrainSidecar
 
     /// CMapArea::Purge / destructor: frees everything held for the tile (textures included). Safe to call twice.
     void OnAreaPurge(CMapArea* area);
+
+    /// RenderChunksSinglePass, between RenderSetup and the engine's own draw of the render chunk: when the chunk has 3 or more
+    /// layers in the sidecar, gives the engine a blend texture holding the sidecar's alphas converted from additive weights to
+    /// the lerp chain the 3.3.5 shaders implement (8 bit instead of 4, see Prepare in TerrainSidecar.cpp).
+    void BeginChunk(CMapRenderChunk* renderChunk);
+
+    /// Right after the engine's draw: puts the engine's own blend texture back. Always call it when BeginChunk was called.
+    void EndChunk(CMapRenderChunk* renderChunk);
 
     /// CMapArea::LoadTerrainTexture, specular terrain branch: true when the texture must be loaded under the name the ADT
     /// gives instead of the "_s" variant the stock client derives from it. Retail data already lists the "_s.blp" file, so

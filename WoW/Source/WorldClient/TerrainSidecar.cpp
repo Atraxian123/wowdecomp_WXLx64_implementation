@@ -46,6 +46,7 @@ namespace
         bool debugMissingTextures = false;
         bool debugTintExtra = false;
         bool specularNameFix = true;
+        bool additiveBlend = true;
     };
 
     const Config& Cfg()
@@ -60,6 +61,7 @@ namespace
             cfg.debugMissingTextures = wxl::ini::GetBool("TerrainSidecar", "DebugMissingTextures", false);
             cfg.debugTintExtra = wxl::ini::GetBool("TerrainSidecar", "DebugTintExtra", false);
             cfg.specularNameFix = wxl::ini::GetBool("TerrainSidecar", "SpecularNameFix", true);
+            cfg.additiveBlend = wxl::ini::GetBool("TerrainSidecar", "AdditiveBlend", true);
         }
         return cfg;
     }
@@ -76,24 +78,31 @@ namespace
         uint32_t              width = 0;          // 64, or 32 for the half size mip the engine uses far away
         bool                  shadowed = false;   // the shadow map was in the pixels
         uint32_t              count = 0;
-        uint32_t              extra[kLayersPerGroup] = {};   // index into ChunkExtra::layers
+        uint32_t              extra[kLayersPerGroup] = {};   // index into ChunkExtra::layers (layer k + 1 is layers[k])
     };
 
+    // One non-base layer (1..total-1) of a chunk. Layers the converted ADT carries (index < native) are drawn by the engine;
+    // the others are drawn by this module. All of them take part in the blend conversion.
     struct ExtraLayer
     {
         uint32_t             sidecarIndex = 0;    // index of the layer in the chunk's CLAY list
         uint32_t             textureId = 0;
         uint32_t             flags = 0;           // MCLY flags
-        std::vector<uint8_t> alpha;               // 64 x 64
+        bool                 hasAlpha = false;    // the sidecar has an alpha map for it
+        bool                 drawable = false;    // an extra layer this module draws (texture known, alpha present, within the cap)
+        std::vector<uint8_t> alpha;               // 64 x 64, chain alpha at 8 bit (see Prepare)
     };
 
     struct ChunkExtra
     {
-        bool                              valid = false;
+        bool                              valid = false;      // the module handles this chunk
         bool                              drawn = false;      // the extra pass has run for this chunk at least once
-        bool                              prepared = false;   // alpha decoded and groups laid out
-        std::vector<ExtraLayer>           layers;
-        std::vector<std::unique_ptr<Group>> groups;
+        bool                              swapped = false;    // the stock draw has used the converted blend texture at least once
+        bool                              prepared = false;   // alpha decoded, converted, groups laid out
+        uint32_t                          native = 0;         // layers in the converted ADT
+        std::vector<ExtraLayer>           layers;             // layers 1 .. total-1, layers[k] is layer k + 1
+        std::unique_ptr<Group>            nativeGroup;        // blend texture for the engine's own draw (layers 1 .. native-1)
+        std::vector<std::unique_ptr<Group>> groups;           // blend textures of the extra layers, three per texture
     };
 
     // Unknown -> (file missing) Absent | (read queued on the engine's async file thread) Loading -> Ready | Bad
@@ -123,6 +132,7 @@ namespace
         uint32_t                           statExtraChunks = 0;
         uint32_t                           statExtraLayers = 0;
         uint32_t                           statDrawnChunks = 0;
+        uint32_t                           statSwapped = 0;       // chunks whose stock draw used the converted blend texture
         std::vector<uint32_t>              nativeUse;             // per MTEX texture: layers of the converted ADT that use it
         std::vector<uint32_t>              extraUse;              // per MTEX texture: extra (sidecar only) layers that use it
         bool                               dumped = false;        // the full texture listing has been written
@@ -170,6 +180,8 @@ namespace
 
     void FreeChunk(ChunkExtra& c)
     {
+        if (c.nativeGroup) FreeGroup(*c.nativeGroup);
+        c.nativeGroup.reset();
         for (auto& g : c.groups) FreeGroup(*g);
         c.groups.clear();
         c.prepared = false;
@@ -547,7 +559,12 @@ namespace
         uint32_t total = 0;
         const wxl::adx::Layer* layers = st.tile->Layers(index, &total);
         const uint32_t native = chunk->m_header->m_nLayers;
-        if (!layers || total <= native || native == 0 || native > 4 || !chunk->m_layers) return nullptr;
+        if (!layers || native == 0 || native > 4 || !chunk->m_layers) return nullptr;
+
+        // With one non-base layer a lerp chain and additive weights are the same thing; from three layers on they differ
+        // (see Prepare), so every such chunk is handled. Without AdditiveBlend only chunks with layers beyond the ADT's are.
+        const bool additive = Cfg().additiveBlend;
+        if (additive ? (total < 3 || total < native) : (total <= native)) return nullptr;
 
         // The sidecar's alpha maps are always 64x64.
         if (area->m_header->m_mampValue != 0) return nullptr;
@@ -565,38 +582,47 @@ namespace
         }
 
         auto extra = std::make_unique<ChunkExtra>();
+        extra->native = native;
         const uint32_t textureCount = area->m_textures.Count();
         const uint32_t cap = uint32_t(Cfg().maxExtraLayers);
-        for (uint32_t i = native; i < total && extra->layers.size() < cap; ++i)
+        uint32_t drawable = 0;
+        for (uint32_t i = 1; i < total; ++i)
         {
             const wxl::adx::Layer& l = layers[i];
-            if (!(l.flags & wxl::adx::kLayerUsesAlpha) || !l.HasAlpha())   // the engine gives such a layer alpha 0
-            {
-                if (DebugOn())
-                    wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u (texture %u) has no alpha map and is skipped", st.adxPath.c_str(), index, i, l.textureId);
-                continue;
-            }
-            if (l.textureId >= textureCount)
-            {
-                if (DebugOn() && ReportOnce(st, l.textureId, 0))
-                    wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u uses texture id %u but the ADT's MTEX has only %u entries; layer skipped",
-                                st.adxPath.c_str(), index, i, l.textureId, textureCount);
-                continue;
-            }
             ExtraLayer e;
             e.sidecarIndex = i;
             e.textureId = l.textureId;
             e.flags = l.flags;
+            e.hasAlpha = (l.flags & wxl::adx::kLayerUsesAlpha) != 0 && l.HasAlpha();   // the engine gives any other layer alpha 0
+            if (i >= native)
+            {
+                if (!e.hasAlpha)
+                {
+                    if (DebugOn())
+                        wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u (texture %u) has no alpha map and is skipped", st.adxPath.c_str(), index, i, l.textureId);
+                }
+                else if (l.textureId >= textureCount)
+                {
+                    if (DebugOn() && ReportOnce(st, l.textureId, 0))
+                        wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u uses texture id %u but the ADT's MTEX has only %u entries; layer skipped",
+                                    st.adxPath.c_str(), index, i, l.textureId, textureCount);
+                }
+                else if (drawable < cap)
+                {
+                    e.drawable = true;
+                    ++drawable;
+                }
+            }
             extra->layers.push_back(std::move(e));
         }
-        extra->valid = !extra->layers.empty();
+        extra->valid = additive || drawable > 0;
         if (extra->valid)
         {
             ++st.statExtraChunks;
-            st.statExtraLayers += uint32_t(extra->layers.size());
+            st.statExtraLayers += drawable;
             if (DebugOn())
                 for (const ExtraLayer& e : extra->layers)
-                    if (e.textureId < st.extraUse.size()) ++st.extraUse[e.textureId];
+                    if (e.drawable && e.textureId < st.extraUse.size()) ++st.extraUse[e.textureId];
         }
         st.chunks[index] = std::move(extra);
         return st.chunks[index].get();
@@ -623,33 +649,87 @@ namespace
         return (c && c->valid) ? c : nullptr;
     }
 
-    // Decodes the alpha maps and lays the layers out in blend texture groups. Once per chunk.
+    // Decodes the alpha maps, converts them, and lays the layers out in blend texture groups. Once per chunk.
+    //
+    // Why the conversion: the retail alpha maps are additive weights. Over a whole tile the sum of a chunk's non-base alphas
+    // never exceeds 1 and is about 1 in half the texels: the base layer's weight is 1 - sum. The 3.3.5 shaders blend as a
+    // lerp chain (result = lerp(result, layer i, alpha i), layer 0 first), which gives a different colour for the same
+    // numbers as soon as two non-base layers overlap, and differently in two neighbouring chunks that list their layers in
+    // another order: a step along the chunk border. The chain that gives exactly the additive result uses
+    //     alpha'_i = w_i / (w_0 + ... + w_i)       with w_0 = 1 - sum(alpha), w_i = alpha_i   (normalised if sum > 1)
+    // (by induction the result after layer i is sum(w_j * layer_j) / (w_0 + ... + w_i), which is the additive blend at the end).
     void Prepare(AreaState& st, CMapChunk* chunk, ChunkExtra& c)
     {
         c.prepared = true;
         const uint32_t index = 16u * uint32_t(chunk->m_aIndex.y) + uint32_t(chunk->m_aIndex.x);
+        const size_t n = c.layers.size();
+        const uint32_t texels = wxl::adx::kAlphaTexels;
 
-        std::vector<ExtraLayer> usable;
-        for (ExtraLayer& l : c.layers)
+        std::vector<std::vector<float>> a(n, std::vector<float>(texels, 0.0f));
+        for (size_t k = 0; k < n; ++k)
         {
-            l.alpha.resize(wxl::adx::kAlphaTexels);
-            if (st.tile->DecodeAlpha(index, l.sidecarIndex, l.alpha.data()))
-                usable.push_back(std::move(l));
-            else if (DebugOn())
-                wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u: the alpha map cannot be decoded; layer skipped", st.adxPath.c_str(), index, l.sidecarIndex);
+            ExtraLayer& l = c.layers[k];
+            if (!l.hasAlpha) continue;
+            uint8_t raw[wxl::adx::kAlphaTexels];
+            if (st.tile->DecodeAlpha(index, l.sidecarIndex, raw))
+            {
+                for (uint32_t t = 0; t < texels; ++t) a[k][t] = raw[t] / 255.0f;
+            }
+            else
+            {
+                l.hasAlpha = false;
+                l.drawable = false;
+                if (DebugOn())
+                    wxl::LogCat("TERRAIN", "%s chunk %u [debug] layer %u: the alpha map cannot be decoded; its weight is 0", st.adxPath.c_str(), index, l.sidecarIndex);
+            }
         }
-        c.layers = std::move(usable);
-        if (c.layers.size() > kMaxGroups * kLayersPerGroup) c.layers.resize(kMaxGroups * kLayersPerGroup);
 
-        c.groups.clear();
-        for (uint32_t i = 0; i < c.layers.size(); i += kLayersPerGroup)
+        const bool additive = Cfg().additiveBlend;
+        for (ExtraLayer& l : c.layers) l.alpha.assign(texels, 0);
+        for (uint32_t t = 0; t < texels; ++t)
+        {
+            if (!additive)
+            {
+                for (size_t k = 0; k < n; ++k) c.layers[k].alpha[t] = uint8_t(a[k][t] * 255.0f + 0.5f);
+                continue;
+            }
+            float sum = 0.0f;
+            for (size_t k = 0; k < n; ++k) sum += a[k][t];
+            const float norm = std::max(sum, 1.0f);
+            float running = std::max(1.0f - sum, 0.0f) / norm;   // w_0
+            for (size_t k = 0; k < n; ++k)
+            {
+                const float w = a[k][t] / norm;
+                running += w;
+                const float chain = running > 1e-6f ? w / running : 0.0f;
+                c.layers[k].alpha[t] = uint8_t(std::min(chain, 1.0f) * 255.0f + 0.5f);
+            }
+        }
+
+        // Blend texture for the engine's own draw: its layers 1 .. native-1 take R, G, B.
+        c.nativeGroup.reset();
+        if (additive && c.native >= 2)
         {
             auto g = std::make_unique<Group>();
-            g->count = std::min<uint32_t>(kLayersPerGroup, uint32_t(c.layers.size()) - i);
-            for (uint32_t k = 0; k < g->count; ++k) g->extra[k] = i + k;
+            g->count = std::min<uint32_t>(c.native - 1, kLayersPerGroup);
+            for (uint32_t k = 0; k < g->count; ++k) g->extra[k] = k;
+            c.nativeGroup = std::move(g);
+        }
+
+        // Blend textures for the layers this module draws, three per texture.
+        c.groups.clear();
+        std::vector<uint32_t> drawable;
+        for (size_t k = 0; k < n; ++k)
+            if (c.layers[k].drawable) drawable.push_back(uint32_t(k));
+        if (drawable.size() > kMaxGroups * kLayersPerGroup) drawable.resize(kMaxGroups * kLayersPerGroup);
+        for (size_t i = 0; i < drawable.size(); i += kLayersPerGroup)
+        {
+            auto g = std::make_unique<Group>();
+            g->count = uint32_t(std::min<size_t>(kLayersPerGroup, drawable.size() - i));
+            for (uint32_t k = 0; k < g->count; ++k) g->extra[k] = drawable[i + k];
             c.groups.push_back(std::move(g));
         }
-        if (c.layers.empty()) c.valid = false;
+        if (!c.nativeGroup && c.groups.empty()) c.valid = false;
     }
 
     // ---- blend textures ----------------------------------------------------------------------------------------
@@ -819,8 +899,8 @@ namespace TerrainSidecar
         // No texture or file access here: a tile is purged during map unload / shutdown, when the texture and file
         // systems may already be gone. The listing is written while the tile is on screen (DebugPoll) instead.
         if (DebugOn() && it->second->statBuilt > 0)
-            wxl::LogCat("TERRAIN", "%s [debug] unloaded: %u chunks examined, %u have extra layers (%u layers), the extra pass ran for %u of them",
-                        it->second->adxPath.c_str(), it->second->statBuilt, it->second->statExtraChunks, it->second->statExtraLayers, it->second->statDrawnChunks);
+            wxl::LogCat("TERRAIN", "%s [debug] unloaded: %u chunks examined, %u handled by the sidecar (%u extra layers), the stock draw used the converted blend for %u, the extra pass ran for %u",
+                        it->second->adxPath.c_str(), it->second->statBuilt, it->second->statExtraChunks, it->second->statExtraLayers, it->second->statSwapped, it->second->statDrawnChunks);
         CancelLoad(*it->second);
         for (auto& c : it->second->chunks)
             if (c) FreeChunk(*c);
@@ -830,6 +910,48 @@ namespace TerrainSidecar
             g_lastValue = nullptr;
         }
         g_areas.erase(it);
+    }
+
+    namespace
+    {
+        CMapRenderChunk* g_swapRender = nullptr;
+        CTexture*        g_swapSaved = nullptr;
+    }
+
+    void BeginChunk(CMapRenderChunk* rc)
+    {
+        if (!Cfg().enabled || !Cfg().additiveBlend || !rc || g_swapRender) return;
+        if (rc->m_mapChunks[1]) return;                       // merged render chunks never carry the fix (CanMergeChunkLayers)
+        CMapChunk* chunk = rc->m_mapChunks[0];
+        ChunkExtra* c = Lookup(chunk);
+        if (!c) return;
+        CMapArea* area = AreaOf(chunk);
+        AreaState* st = area ? FindArea(area) : nullptr;
+        if (!st) return;
+        if (!c->prepared) Prepare(*st, chunk, *c);
+        if (!c->valid || !c->nativeGroup) return;
+
+        BuildGroupTexture(rc, chunk, *c, *c->nativeGroup);
+        if (!c->nativeGroup->texture) return;
+
+        // Every stock terrain path binds renderChunk->m_terrainBlendTexture at draw time: give it the converted alphas
+        // (8 bit, chain form of the additive weights, same shadow channel) for the duration of the stock draw only.
+        g_swapRender = rc;
+        g_swapSaved = rc->m_terrainBlendTexture;
+        rc->m_terrainBlendTexture = c->nativeGroup->texture;
+        if (!c->swapped)
+        {
+            c->swapped = true;
+            ++st->statSwapped;
+        }
+    }
+
+    void EndChunk(CMapRenderChunk* rc)
+    {
+        if (!g_swapRender || g_swapRender != rc) return;
+        rc->m_terrainBlendTexture = g_swapSaved;
+        g_swapRender = nullptr;
+        g_swapSaved = nullptr;
     }
 
     bool UseTextureNameAsIs(const char* name)
@@ -869,7 +991,7 @@ namespace TerrainSidecar
         if (!st) return;
 
         if (!c->prepared) Prepare(*st, chunk, *c);
-        if (!c->valid) return;
+        if (!c->valid || c->groups.empty()) return;
 
         for (auto& g : c->groups) BuildGroupTexture(rc, chunk, *c, *g);
         if (!c->drawn)
