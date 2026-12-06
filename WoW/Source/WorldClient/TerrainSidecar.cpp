@@ -25,6 +25,10 @@
 #include "Engine/Source/WXL/Ini.h"
 #include "Engine/Source/WXL/Log.h"
 #include "WoW/Source/WorldClient/AdxFile.h"
+#include "Engine/Source/Model2/M2Light.h"
+#include "WoW/Source/WorldClient/DayNight.h"
+#include "WoW/Source/WorldClient/DayNight__DNInfo.h"
+#include "WoW/Source/WorldClient/MapLight.h"
 #include "WoW/Source/WorldClient/Map.h"
 #include "WoW/Source/WorldClient/MapArea.h"
 #include "WoW/Source/WorldClient/MapChunk.h"
@@ -41,6 +45,7 @@ namespace
         int  maxExtraLayers = 12;
         bool debugMissingTextures = false;
         bool debugTintExtra = false;
+        bool specularNameFix = true;
     };
 
     const Config& Cfg()
@@ -54,6 +59,7 @@ namespace
             cfg.maxExtraLayers = std::clamp(wxl::ini::GetInt("TerrainSidecar", "MaxExtraLayers", 12), 1, 12);
             cfg.debugMissingTextures = wxl::ini::GetBool("TerrainSidecar", "DebugMissingTextures", false);
             cfg.debugTintExtra = wxl::ini::GetBool("TerrainSidecar", "DebugTintExtra", false);
+            cfg.specularNameFix = wxl::ini::GetBool("TerrainSidecar", "SpecularNameFix", true);
         }
         return cfg;
     }
@@ -186,6 +192,26 @@ namespace
         return true;
     }
 
+    bool EndsWithSpecularSuffix(const char* name)
+    {
+        const size_t n = name ? std::strlen(name) : 0;
+        if (n < 6) return false;
+        const char* tail = name + n - 6;
+        const char* want = "_s.blp";
+        for (int i = 0; i < 6; ++i)
+            if (std::tolower(uint8_t(tail[i])) != want[i]) return false;
+        return true;
+    }
+
+    // "foo.blp" -> "foo_s.blp", what CMapArea::LoadTerrainTexture asks for when specular terrain is on.
+    std::string SpecularVariantName(const char* name)
+    {
+        std::string r = name ? name : "";
+        const size_t dot = r.find_last_of('.');
+        if (dot != std::string::npos) r.replace(dot, std::string::npos, "_s.blp");
+        return r;
+    }
+
     std::string Normalized(const char* s)
     {
         std::string r = s ? s : "";
@@ -244,6 +270,41 @@ namespace
         }
     }
 
+    // Mean colour of a DXT texture, from its smallest mip (one 4x4 block, already the average of the whole image).
+    // Reads 16 bytes at the given offset. Returns false for anything it cannot decode. rgb = 0xRRGGBB.
+    bool DxtMeanColor(SFileImpl* f, uint32_t offset, uint32_t size, bool dxt1, uint32_t* rgb)
+    {
+        const uint32_t blockSize = dxt1 ? 8 : 16;
+        if (size < blockSize) return false;
+        if (SFile::SetFilePointer(f, int32_t(offset), nullptr, 0) == -1) return false;   // method 0 = from the start
+        uint8_t block[16] = {};
+        if (!SFileReadFile(f, block, blockSize, nullptr, nullptr, 0)) return false;
+
+        const uint8_t* c = block + (dxt1 ? 0 : 8);   // DXT3 / DXT5: 8 bytes of alpha first
+        const uint32_t c0 = c[0] | (c[1] << 8), c1 = c[2] | (c[3] << 8);
+        auto expand = [](uint32_t v, uint32_t out[3]) {
+            out[0] = ((v >> 11) & 31) * 255 / 31;
+            out[1] = ((v >> 5) & 63) * 255 / 63;
+            out[2] = (v & 31) * 255 / 31;
+        };
+        uint32_t pal[4][3];
+        expand(c0, pal[0]);
+        expand(c1, pal[1]);
+        const bool fourColour = !dxt1 || c0 > c1;
+        for (int k = 0; k < 3; ++k)
+        {
+            if (fourColour) { pal[2][k] = (2 * pal[0][k] + pal[1][k]) / 3; pal[3][k] = (pal[0][k] + 2 * pal[1][k]) / 3; }
+            else            { pal[2][k] = (pal[0][k] + pal[1][k]) / 2;     pal[3][k] = 0; }
+        }
+        uint32_t bits;
+        std::memcpy(&bits, c + 4, 4);
+        uint32_t sum[3] = {};
+        for (int t = 0; t < 16; ++t)
+            for (int k = 0; k < 3; ++k) sum[k] += pal[(bits >> (2 * t)) & 3][k];
+        *rgb = ((sum[0] / 16) << 16) | ((sum[1] / 16) << 8) | (sum[2] / 16);
+        return true;
+    }
+
     // Reads the BLP header of a texture file and says what is wrong with it, if anything. "" in *problem = looks fine.
     std::string InspectTextureFile(const char* name, std::string* problem)
     {
@@ -257,9 +318,9 @@ namespace
         const uint32_t size = SFileGetFileSize(f, nullptr);
         uint8_t h[148] = {};
         const bool read = size >= sizeof(h) && SFileReadFile(f, h, sizeof(h), nullptr, nullptr, 0) != 0;
-        SFileCloseFile(f);
+        if (!read) SFileCloseFile(f);
 
-        char buf[200];
+        char buf[240];
         if (!read)
         {
             *problem = "FILE TOO SHORT FOR A BLP HEADER";
@@ -289,8 +350,20 @@ namespace
         }
         if (mips == 0 && problem->empty()) *problem = "NO MIP DATA";
 
+        // Mean colour of the file itself (DXT only): tells a texture that is really green from one that only renders green.
+        char mean[40] = "";
+        if (read && encoding == 2 && problem->empty())
+        {
+            uint32_t last = 0;
+            for (uint32_t i = 0; i < 16; ++i) if (sizes[i]) last = i;
+            uint32_t rgb = 0;
+            if (DxtMeanColor(f, offsets[last], sizes[last], alphaEncoding == 0, &rgb))
+                std::snprintf(mean, sizeof(mean), ", mean colour #%06X", rgb);
+        }
+        SFileCloseFile(f);
+
         const char* enc = encoding == 1 ? "palette" : encoding == 2 ? (alphaEncoding == 7 ? "DXT5" : alphaEncoding == 1 ? "DXT3" : "DXT1") : encoding == 3 ? "ARGB8888" : "?";
-        std::snprintf(buf, sizeof(buf), "%u bytes, %.4s %s %ux%u, %u mip(s)%s, alpha %u bit", size, reinterpret_cast<const char*>(h), enc, width, height, mips, hasMips ? "" : " (hasMips=0)", alphaDepth);
+        std::snprintf(buf, sizeof(buf), "%u bytes, %.4s %s %ux%u, %u mip(s)%s, alpha %u bit%s", size, reinterpret_cast<const char*>(h), enc, width, height, mips, hasMips ? "" : " (hasMips=0)", alphaDepth, mean);
         return buf;
     }
 
@@ -318,6 +391,16 @@ namespace
 
             if (problem == "FILE NOT FOUND") ++missing; else if (!problem.empty()) ++suspicious;
             if (!nat && !ext) ++unused;
+
+            // The name CMapArea::LoadTerrainTexture asks for (stock behaviour, whatever SpecularNameFix does).
+            const uint8_t mtxf = area->m_textureFlags ? uint8_t(area->m_textureFlags[i]) : 0;
+            std::string stockRequest = t.m_textureName ? t.m_textureName : "";
+            if (!(mtxf & 0x1) && CMap::enableSpecularTerrain) stockRequest = SpecularVariantName(t.m_textureName);
+            const bool stockFound = FileExists(stockRequest.c_str());
+            if (!stockFound)
+                wxl::LogCat("TERRAIN", "%s [debug] tex %2u: the STOCK client requests '%s' (MTXF flags %u, specular terrain %s): FILE NOT FOUND, so it draws its placeholder%s",
+                            st.adxPath.c_str(), i, stockRequest.c_str(), mtxf, CMap::enableSpecularTerrain ? "on" : "off",
+                            Cfg().specularNameFix ? "; SpecularNameFix loads the name as given instead" : "");
 
             wxl::LogCat("TERRAIN", "%s [debug] tex %2u %s'%s' | file: %s%s%s | used by %u ADT layer(s) + %u sidecar-only layer(s) | engine: %s",
                         st.adxPath.c_str(), i, problem.empty() ? "" : "** ", t.m_textureName ? t.m_textureName : "(null)", file.c_str(),
@@ -670,6 +753,37 @@ namespace
         return g_tintTexture[slot];
     }
 
+    // What the terrain is lit with: the map light (filled every frame from the zone's Light / LightParams data by
+    // CWorldScene), the sun constants the terrain vertex shader gets from it, and the fog colour. A light that is nearly a
+    // single colour makes every ground texture come out that colour whatever the textures contain.
+    // Logged every 5 s while a tile is drawn (DebugMissingTextures=1).
+    void DebugLogTerrainLight()
+    {
+        using clock = std::chrono::steady_clock;
+        static clock::time_point next{};
+        const auto now = clock::now();
+        if (now < next) return;
+        next = now + std::chrono::seconds(5);
+
+        if (!CMap::s_mapLight) return;
+        const CM2Light& l = CMap::s_mapLight->m_light;
+        DayNight::DNInfo* info = DayNight::GetInfo();
+        const CMapRenderChunk::SVertexShaderConstants& c = CMapRenderChunk::s_vertexShaderConsts;
+
+        auto tinted = [](const C3Vector& v) {
+            const float hi = std::max(v.x, std::max(v.y, v.z)), lo = std::min(v.x, std::min(v.y, v.z));
+            return hi > 0.1f && lo < 0.25f * hi;
+        };
+        wxl::LogCat("TERRAIN",
+                    "[debug] terrain light: map ambient (%.2f %.2f %.2f)%s, diffuse (%.2f %.2f %.2f)%s, specular (%.2f %.2f %.2f) | "
+                    "vertex shader sun ambient (%.2f %.2f %.2f), diffuse (%.2f %.2f %.2f) | fog #%02X%02X%02X | lightParams override %u",
+                    l.m_ambColor.x, l.m_ambColor.y, l.m_ambColor.z, tinted(l.m_ambColor) ? " ** STRONGLY TINTED" : "",
+                    l.m_dirColor.x, l.m_dirColor.y, l.m_dirColor.z, tinted(l.m_dirColor) ? " ** STRONGLY TINTED" : "",
+                    l.m_specColor.x, l.m_specColor.y, l.m_specColor.z,
+                    c.m_sunAmbient.x, c.m_sunAmbient.y, c.m_sunAmbient.z, c.m_sunDiffuse.x, c.m_sunDiffuse.y, c.m_sunDiffuse.z,
+                    info->m_fog.m_color.r, info->m_fog.m_color.g, info->m_fog.m_color.b, info->m_overrideLightParamsId);
+    }
+
     void LogOnce(bool& said, const char* what)
     {
         if (said) return;
@@ -718,6 +832,13 @@ namespace TerrainSidecar
         g_areas.erase(it);
     }
 
+    bool UseTextureNameAsIs(const char* name)
+    {
+        if (!Cfg().enabled || !Cfg().specularNameFix || !name || !*name) return false;
+        if (EndsWithSpecularSuffix(name)) return true;          // retail style: the MTEX name already is the _s texture
+        return !FileExists(SpecularVariantName(name).c_str());  // no _s variant on disk: the name as given is all there is
+    }
+
     bool ChunkHasExtraLayers(CMapChunk* chunk)
     {
         // Lookup starts the read the first time. While the file is still on its way the answer is "maybe": such chunks are
@@ -729,6 +850,7 @@ namespace TerrainSidecar
     {
         if (!Cfg().enabled || !rc) return;
         CMapChunk* chunk = rc->m_mapChunks[0];
+        if (DebugOn()) DebugLogTerrainLight();
         if (DebugOn() && chunk)
         {
             CMapArea* a = AreaOf(chunk);

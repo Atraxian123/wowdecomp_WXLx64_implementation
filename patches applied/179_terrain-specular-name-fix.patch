@@ -1,0 +1,135 @@
+diff -ruN '--exclude=WXL.log' "a/Example config files/WXLSetup.ini" "src/Example config files/WXLSetup.ini"
+--- a/Example config files/WXLSetup.ini	2026-12-06 06:05:48.195655189 +0000
++++ b/Example config files/WXLSetup.ini	2026-12-06 06:05:48.310072889 +0000
+@@ -358,5 +358,6 @@
+ [TerrainSidecar]
+ Enabled=0
+ MaxExtraLayers=12
++SpecularNameFix=1
+ DebugMissingTextures=0
+ DebugTintExtra=0
+diff -ruN '--exclude=WXL.log' a/README.md b/README.md
+--- a/README.md	2026-12-06 06:05:48.081296953 +0000
++++ b/README.md	2026-12-06 06:05:48.309862746 +0000
+@@ -317,6 +317,7 @@
+ * After the engine draws a chunk, each extra layer is drawn as one more alpha pass over it, exactly like the engine's own layers 1-3 (same vertex buffers, vertex/pixel shaders, lighting, `MCLY` flags 0x80 / 0x40), with the unreduced 8 bit alpha and the chunk's real shadow channel. Chunks with extras are not merged with neighbours.
+ * The `.adx` is read through the engine's async file queue, never on the render path: a tile is drawn as stock until its file arrives, and the extra layers appear then. A read still pending when the tile is purged is cancelled. While a tile's file is pending its chunks are not merged into shared render chunks, so tiles that have a sidecar keep that minor batching optimisation off.
+ * `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too. Three seconds after a tile is first drawn it also writes a **full listing of the tile's ground textures**, one line each: file found or not, BLP header (format, size, mips, truncation / unknown encoding flagged with `**`), the mean colour of the texture file itself (DXT only, from the smallest mip), how many ADT layers and sidecar-only layers use it, and the engine's state (loaded / NOT LOADED / no texture object), followed by a totals line. Every 5 s it also logs the terrain's lighting (map ambient / diffuse / specular, the sun constants the terrain vertex shader receives, fog colour) and flags a light that is almost a single colour (`** STRONGLY TINTED`), which colours every ground texture the same way regardless of its content.
++* **`SpecularNameFix=1` (default): ground that renders as one flat green.** With specular terrain on, the stock client does not load the `MTEX` name as given: it swaps `.blp` for `_s.blp`. Retroported ADTs already list the `_s.blp` files, so the client asked for `..._s_s.blp`, which does not exist, and drew its placeholder for every ground texture. With the fix a name that already ends in `_s.blp` (or has no `_s` variant on disk) is loaded as given. The debug listing shows the name the stock client requests and whether it exists.
+ * `DebugTintExtra=1` draws every extra layer as a flat colour (layer 4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan) instead of its texture. Ground that keeps its look (or stays green) with it on is drawn by the engine's own layers 0-3; ground that turns into those colours is the extra pass.
+ * The sidecar is checked against the ADT (same texture ids for the first layers); a mismatch ignores that chunk and logs it (category `TERRAIN`).
+ * **Not done:** layers 0-3 keep the 4 bit precision of the converted ADT; height textures / MTXP height blending and the MTXP UV scale are parsed but not applied; the fixed function and big alpha (`MPHD` 0x4) terrain paths are left alone; `.mpx` is not used.
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/MapArea.cpp b/WoW/Source/WorldClient/MapArea.cpp
+--- a/WoW/Source/WorldClient/MapArea.cpp	2026-12-06 06:05:48.074062890 +0000
++++ b/WoW/Source/WorldClient/MapArea.cpp	2026-12-06 06:05:48.309534460 +0000
+@@ -180,6 +180,9 @@
+             color.a = 0xFF;
+             areaTexture->m_texture = TextureCreateSolid(color);
+         }
++    } else if (TerrainSidecar::UseTextureNameAsIs(areaTexture->m_textureName)) {
++        // Retroported ADTs already name the "_s.blp" file; the rule below would ask for "_s_s.blp".
++        areaTexture->m_texture = CMap::LoadTexture(areaTexture->m_textureName);
+     } else {
+         char fileName[256];
+         SStrCopy(fileName, areaTexture->m_textureName, STORM_MAX_STR);
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.cpp b/WoW/Source/WorldClient/TerrainSidecar.cpp
+--- a/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-06 06:05:48.076964360 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-06 06:05:48.308919262 +0000
+@@ -45,6 +45,7 @@
+         int  maxExtraLayers = 12;
+         bool debugMissingTextures = false;
+         bool debugTintExtra = false;
++        bool specularNameFix = true;
+     };
+ 
+     const Config& Cfg()
+@@ -58,6 +59,7 @@
+             cfg.maxExtraLayers = std::clamp(wxl::ini::GetInt("TerrainSidecar", "MaxExtraLayers", 12), 1, 12);
+             cfg.debugMissingTextures = wxl::ini::GetBool("TerrainSidecar", "DebugMissingTextures", false);
+             cfg.debugTintExtra = wxl::ini::GetBool("TerrainSidecar", "DebugTintExtra", false);
++            cfg.specularNameFix = wxl::ini::GetBool("TerrainSidecar", "SpecularNameFix", true);
+         }
+         return cfg;
+     }
+@@ -190,6 +192,26 @@
+         return true;
+     }
+ 
++    bool EndsWithSpecularSuffix(const char* name)
++    {
++        const size_t n = name ? std::strlen(name) : 0;
++        if (n < 6) return false;
++        const char* tail = name + n - 6;
++        const char* want = "_s.blp";
++        for (int i = 0; i < 6; ++i)
++            if (std::tolower(uint8_t(tail[i])) != want[i]) return false;
++        return true;
++    }
++
++    // "foo.blp" -> "foo_s.blp", what CMapArea::LoadTerrainTexture asks for when specular terrain is on.
++    std::string SpecularVariantName(const char* name)
++    {
++        std::string r = name ? name : "";
++        const size_t dot = r.find_last_of('.');
++        if (dot != std::string::npos) r.replace(dot, std::string::npos, "_s.blp");
++        return r;
++    }
++
+     std::string Normalized(const char* s)
+     {
+         std::string r = s ? s : "";
+@@ -370,6 +392,16 @@
+             if (problem == "FILE NOT FOUND") ++missing; else if (!problem.empty()) ++suspicious;
+             if (!nat && !ext) ++unused;
+ 
++            // The name CMapArea::LoadTerrainTexture asks for (stock behaviour, whatever SpecularNameFix does).
++            const uint8_t mtxf = area->m_textureFlags ? uint8_t(area->m_textureFlags[i]) : 0;
++            std::string stockRequest = t.m_textureName ? t.m_textureName : "";
++            if (!(mtxf & 0x1) && CMap::enableSpecularTerrain) stockRequest = SpecularVariantName(t.m_textureName);
++            const bool stockFound = FileExists(stockRequest.c_str());
++            if (!stockFound)
++                wxl::LogCat("TERRAIN", "%s [debug] tex %2u: the STOCK client requests '%s' (MTXF flags %u, specular terrain %s): FILE NOT FOUND, so it draws its placeholder%s",
++                            st.adxPath.c_str(), i, stockRequest.c_str(), mtxf, CMap::enableSpecularTerrain ? "on" : "off",
++                            Cfg().specularNameFix ? "; SpecularNameFix loads the name as given instead" : "");
++
+             wxl::LogCat("TERRAIN", "%s [debug] tex %2u %s'%s' | file: %s%s%s | used by %u ADT layer(s) + %u sidecar-only layer(s) | engine: %s",
+                         st.adxPath.c_str(), i, problem.empty() ? "" : "** ", t.m_textureName ? t.m_textureName : "(null)", file.c_str(),
+                         problem.empty() ? "" : " ** ", problem.c_str(), nat, ext, state);
+@@ -800,6 +832,13 @@
+         g_areas.erase(it);
+     }
+ 
++    bool UseTextureNameAsIs(const char* name)
++    {
++        if (!Cfg().enabled || !Cfg().specularNameFix || !name || !*name) return false;
++        if (EndsWithSpecularSuffix(name)) return true;          // retail style: the MTEX name already is the _s texture
++        return !FileExists(SpecularVariantName(name).c_str());  // no _s variant on disk: the name as given is all there is
++    }
++
+     bool ChunkHasExtraLayers(CMapChunk* chunk)
+     {
+         // Lookup starts the read the first time. While the file is still on its way the answer is "maybe": such chunks are
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.h b/WoW/Source/WorldClient/TerrainSidecar.h
+--- a/WoW/Source/WorldClient/TerrainSidecar.h	2026-12-06 06:05:48.076950465 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.h	2026-12-06 06:05:48.309213128 +0000
+@@ -31,6 +31,7 @@
+ //     Enabled=0           ; 1 = look for <tile>.adx beside every loaded tile and draw its extra layers
+ //     MaxExtraLayers=12   ; 1..12, extra layers drawn per chunk (3 per pass)
+ //     DebugMissingTextures=0 ; 1 = log missing / unloadable textures and a per-tile summary
++//     SpecularNameFix=1   ; 1 = load a ground texture under the name the ADT gives when it already ends in _s.blp (or has no _s variant)
+ //     DebugTintExtra=0    ; 1 = draw the extra layers as flat colours (4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan)
+ // Log lines (WXL.log, [Log] Enabled=1) are in category TERRAIN.
+ #pragma once
+@@ -49,6 +50,12 @@
+     /// CMapArea::Purge / destructor: frees everything held for the tile (textures included). Safe to call twice.
+     void OnAreaPurge(CMapArea* area);
+ 
++    /// CMapArea::LoadTerrainTexture, specular terrain branch: true when the texture must be loaded under the name the ADT
++    /// gives instead of the "_s" variant the stock client derives from it. Retail data already lists the "_s.blp" file, so
++    /// the stock rule would ask for "..._s_s.blp", which does not exist (the engine then draws its placeholder: the ground
++    /// comes out as one flat colour). Also true when the "_s" variant is not on disk.
++    bool UseTextureNameAsIs(const char* name);
++
+     /// True when the sidecar gives this chunk layers the converted ADT does not have, or may still give it some (the
+     /// tile's .adx is queued but not read yet). Starts the asynchronous read the first time it is asked about a tile.
+     /// Used to keep such chunks out of merged render chunks.

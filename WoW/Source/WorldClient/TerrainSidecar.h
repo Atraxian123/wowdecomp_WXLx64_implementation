@@ -31,6 +31,7 @@
 //     Enabled=0           ; 1 = look for <tile>.adx beside every loaded tile and draw its extra layers
 //     MaxExtraLayers=12   ; 1..12, extra layers drawn per chunk (3 per pass)
 //     DebugMissingTextures=0 ; 1 = log missing / unloadable textures and a per-tile summary
+//     SpecularNameFix=1   ; 1 = load a ground texture under the name the ADT gives when it already ends in _s.blp (or has no _s variant)
 //     DebugTintExtra=0    ; 1 = draw the extra layers as flat colours (4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan)
 // Log lines (WXL.log, [Log] Enabled=1) are in category TERRAIN.
 #pragma once
@@ -48,6 +49,12 @@ namespace TerrainSidecar
 
     /// CMapArea::Purge / destructor: frees everything held for the tile (textures included). Safe to call twice.
     void OnAreaPurge(CMapArea* area);
+
+    /// CMapArea::LoadTerrainTexture, specular terrain branch: true when the texture must be loaded under the name the ADT
+    /// gives instead of the "_s" variant the stock client derives from it. Retail data already lists the "_s.blp" file, so
+    /// the stock rule would ask for "..._s_s.blp", which does not exist (the engine then draws its placeholder: the ground
+    /// comes out as one flat colour). Also true when the "_s" variant is not on disk.
+    bool UseTextureNameAsIs(const char* name);
 
     /// True when the sidecar gives this chunk layers the converted ADT does not have, or may still give it some (the
     /// tile's .adx is queued but not read yet). Starts the asynchronous read the first time it is asked about a tile.

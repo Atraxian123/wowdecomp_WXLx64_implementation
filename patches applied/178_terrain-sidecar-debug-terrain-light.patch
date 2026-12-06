@@ -1,0 +1,72 @@
+diff -ruN '--exclude=WXL.log' a/README.md b/README.md
+--- a/README.md	2026-12-06 05:54:21.554229623 +0000
++++ b/README.md	2026-12-06 05:54:38.778081798 +0000
+@@ -316,7 +316,7 @@
+ 
+ * After the engine draws a chunk, each extra layer is drawn as one more alpha pass over it, exactly like the engine's own layers 1-3 (same vertex buffers, vertex/pixel shaders, lighting, `MCLY` flags 0x80 / 0x40), with the unreduced 8 bit alpha and the chunk's real shadow channel. Chunks with extras are not merged with neighbours.
+ * The `.adx` is read through the engine's async file queue, never on the render path: a tile is drawn as stock until its file arrives, and the extra layers appear then. A read still pending when the tile is purged is cancelled. While a tile's file is pending its chunks are not merged into shared render chunks, so tiles that have a sidecar keep that minor batching optimisation off.
+-* `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too. Three seconds after a tile is first drawn it also writes a **full listing of the tile's ground textures**, one line each: file found or not, BLP header (format, size, mips, truncation / unknown encoding flagged with `**`), the mean colour of the texture file itself (DXT only, from the smallest mip), how many ADT layers and sidecar-only layers use it, and the engine's state (loaded / NOT LOADED / no texture object), followed by a totals line.
++* `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too. Three seconds after a tile is first drawn it also writes a **full listing of the tile's ground textures**, one line each: file found or not, BLP header (format, size, mips, truncation / unknown encoding flagged with `**`), the mean colour of the texture file itself (DXT only, from the smallest mip), how many ADT layers and sidecar-only layers use it, and the engine's state (loaded / NOT LOADED / no texture object), followed by a totals line. Every 5 s it also logs the terrain's lighting (map ambient / diffuse / specular, the sun constants the terrain vertex shader receives, fog colour) and flags a light that is almost a single colour (`** STRONGLY TINTED`), which colours every ground texture the same way regardless of its content.
+ * `DebugTintExtra=1` draws every extra layer as a flat colour (layer 4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan) instead of its texture. Ground that keeps its look (or stays green) with it on is drawn by the engine's own layers 0-3; ground that turns into those colours is the extra pass.
+ * The sidecar is checked against the ADT (same texture ids for the first layers); a mismatch ignores that chunk and logs it (category `TERRAIN`).
+ * **Not done:** layers 0-3 keep the 4 bit precision of the converted ADT; height textures / MTXP height blending and the MTXP UV scale are parsed but not applied; the fixed function and big alpha (`MPHD` 0x4) terrain paths are left alone; `.mpx` is not used.
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.cpp b/WoW/Source/WorldClient/TerrainSidecar.cpp
+--- a/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-06 05:54:21.550028544 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-06 05:54:31.900029496 +0000
+@@ -25,6 +25,10 @@
+ #include "Engine/Source/WXL/Ini.h"
+ #include "Engine/Source/WXL/Log.h"
+ #include "WoW/Source/WorldClient/AdxFile.h"
++#include "Engine/Source/Model2/M2Light.h"
++#include "WoW/Source/WorldClient/DayNight.h"
++#include "WoW/Source/WorldClient/DayNight__DNInfo.h"
++#include "WoW/Source/WorldClient/MapLight.h"
+ #include "WoW/Source/WorldClient/Map.h"
+ #include "WoW/Source/WorldClient/MapArea.h"
+ #include "WoW/Source/WorldClient/MapChunk.h"
+@@ -717,6 +721,37 @@
+         return g_tintTexture[slot];
+     }
+ 
++    // What the terrain is lit with: the map light (filled every frame from the zone's Light / LightParams data by
++    // CWorldScene), the sun constants the terrain vertex shader gets from it, and the fog colour. A light that is nearly a
++    // single colour makes every ground texture come out that colour whatever the textures contain.
++    // Logged every 5 s while a tile is drawn (DebugMissingTextures=1).
++    void DebugLogTerrainLight()
++    {
++        using clock = std::chrono::steady_clock;
++        static clock::time_point next{};
++        const auto now = clock::now();
++        if (now < next) return;
++        next = now + std::chrono::seconds(5);
++
++        if (!CMap::s_mapLight) return;
++        const CM2Light& l = CMap::s_mapLight->m_light;
++        DayNight::DNInfo* info = DayNight::GetInfo();
++        const CMapRenderChunk::SVertexShaderConstants& c = CMapRenderChunk::s_vertexShaderConsts;
++
++        auto tinted = [](const C3Vector& v) {
++            const float hi = std::max(v.x, std::max(v.y, v.z)), lo = std::min(v.x, std::min(v.y, v.z));
++            return hi > 0.1f && lo < 0.25f * hi;
++        };
++        wxl::LogCat("TERRAIN",
++                    "[debug] terrain light: map ambient (%.2f %.2f %.2f)%s, diffuse (%.2f %.2f %.2f)%s, specular (%.2f %.2f %.2f) | "
++                    "vertex shader sun ambient (%.2f %.2f %.2f), diffuse (%.2f %.2f %.2f) | fog #%02X%02X%02X | lightParams override %u",
++                    l.m_ambColor.x, l.m_ambColor.y, l.m_ambColor.z, tinted(l.m_ambColor) ? " ** STRONGLY TINTED" : "",
++                    l.m_dirColor.x, l.m_dirColor.y, l.m_dirColor.z, tinted(l.m_dirColor) ? " ** STRONGLY TINTED" : "",
++                    l.m_specColor.x, l.m_specColor.y, l.m_specColor.z,
++                    c.m_sunAmbient.x, c.m_sunAmbient.y, c.m_sunAmbient.z, c.m_sunDiffuse.x, c.m_sunDiffuse.y, c.m_sunDiffuse.z,
++                    info->m_fog.m_color.r, info->m_fog.m_color.g, info->m_fog.m_color.b, info->m_overrideLightParamsId);
++    }
++
+     void LogOnce(bool& said, const char* what)
+     {
+         if (said) return;
+@@ -776,6 +811,7 @@
+     {
+         if (!Cfg().enabled || !rc) return;
+         CMapChunk* chunk = rc->m_mapChunks[0];
++        if (DebugOn()) DebugLogTerrainLight();
+         if (DebugOn() && chunk)
+         {
+             CMapArea* a = AreaOf(chunk);

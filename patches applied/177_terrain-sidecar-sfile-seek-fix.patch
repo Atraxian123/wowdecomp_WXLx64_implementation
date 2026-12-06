@@ -1,0 +1,12 @@
+diff -ruN '--exclude=WXL.log' a/WoW/Source/WorldClient/TerrainSidecar.cpp b/WoW/Source/WorldClient/TerrainSidecar.cpp
+--- a/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-06 05:46:57.648994632 +0000
++++ b/WoW/Source/WorldClient/TerrainSidecar.cpp	2026-12-06 05:46:58.915845649 +0000
+@@ -250,7 +250,7 @@
+     {
+         const uint32_t blockSize = dxt1 ? 8 : 16;
+         if (size < blockSize) return false;
+-        if (SFileImpl::SetFilePointer(f, int32_t(offset), nullptr, 0) == -1) return false;
++        if (SFile::SetFilePointer(f, int32_t(offset), nullptr, 0) == -1) return false;   // method 0 = from the start
+         uint8_t block[16] = {};
+         if (!SFileReadFile(f, block, blockSize, nullptr, nullptr, 0)) return false;
+ 

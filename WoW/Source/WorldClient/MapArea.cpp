@@ -180,6 +180,9 @@ void CMapArea::LoadTerrainTexture(CMapAreaTexture* areaTexture, int32_t textureI
             color.a = 0xFF;
             areaTexture->m_texture = TextureCreateSolid(color);
         }
+    } else if (TerrainSidecar::UseTextureNameAsIs(areaTexture->m_textureName)) {
+        // Retroported ADTs already name the "_s.blp" file; the rule below would ask for "_s_s.blp".
+        areaTexture->m_texture = CMap::LoadTexture(areaTexture->m_textureName);
     } else {
         char fileName[256];
         SStrCopy(fileName, areaTexture->m_textureName, STORM_MAX_STR);
