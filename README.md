@@ -57,7 +57,10 @@ missing file, section or key simply gives the default shown in the tables.
   the executable: the rename and the move to the `WXL` folder are part of the patches, and a copy left beside the executable is still read
   when there is none in `WXL`. The environment variable `WXL_INI` names another file for one run (testing).
 * **Values.** Decimals can be written `1.25` or `1,25`. Colors are `RRGGBB` hex. Switches are `0`/`1`.
-* **Live reload.** The file is watched (about twice a second). The log switches, `[Culling]`, `[Animation]`, `[Particles]` and `[Ribbons]`
+* **Reading and polling.** The file is read once at start and every module takes its values from that one copy (nothing else
+  opens it). `[Ini] PollMs=<milliseconds>` sets how often it is looked at for a save: `0` never (the copy from start-up stands;
+  the `wxl reread` command reads it again), `1000` once a second, default `500`.
+* **Live reload.** The file is watched (every `[Ini] PollMs`, 500 ms unless set). The log switches, `[Culling]`, `[Animation]`, `[Particles]` and `[Ribbons]`
   (for models loaded afterwards), `[Outline]`, `[SpellArea]` (checked once a second), `[SpellVisualExtra]`, the `[WMO]` idle-buffer settings
   and `[Physics]` (with `WatchIni=1`) pick up a save without restarting. Settings that are only read when something starts (`[Modules]`,
   `[Water] Enabled`, `[EagerPreload]`, `[Memory]`, `[Bones]`, `[Weapons]`, `[Listfile]`, most `[WMO]` shader keys) need a restart.

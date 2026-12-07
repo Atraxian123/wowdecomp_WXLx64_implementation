@@ -1,4 +1,8 @@
 // WXLSetup.ini. See Ini.h.
+//
+// The file is read ONCE at start-up into an in-memory snapshot (Load). Every Get* call, from every thread and every
+// module, answers from that snapshot; nothing else opens the file. The snapshot is replaced only by the central poll
+// (Generation(), at most once per [Ini] PollMs, one thread at a time), by Reload() and by Save().
 // Copyright (C) 2026 WarcraftXL (GPLv3, see Event.h)
 
 #include "Engine/Source/WXL/Ini.h"
@@ -15,8 +19,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -27,16 +33,39 @@ namespace wxl::ini
     namespace
     {
         constexpr uint64_t kUnset = ~0ull;
-        constexpr uint64_t kRecheckMs = 500;     // how often the file's time is looked at for an outside save
-        constexpr uint64_t kPathRecheckMs = 2000; // how often the WXL\ copy is looked for again
+        constexpr int      kDefaultPollMs = 500;    // [Ini] PollMs when the key is missing (the old fixed "twice a second")
+        constexpr uint64_t kPathRecheckMs = 2000;   // how often the WXL\ copy is looked for again (only while polling)
+
+        // ---- a parsed copy of the file -----------------------------------------------------------------------------
+        struct Section_
+        {
+            std::string name;
+            std::vector<std::pair<std::string, std::string>> keys;
+        };
+        using Parsed = std::vector<Section_>;
+
+        // What the file said when it was last read. Immutable once published: readers keep a shared_ptr to the one they
+        // started with, so a reload never changes a value under a caller's feet.
+        struct Snapshot
+        {
+            Parsed                                        sections;
+            std::unordered_map<std::string, std::string> index;   // lower(section) + '\n' + lower(key) -> value, last one wins
+            uint64_t                                      stamp = 0;   // the file's last-write time when it was read (0: no file)
+        };
 
         std::mutex                g_lock;               // guards the overrides and the path cache
         std::vector<Entry>        g_overrides;
         std::string               g_path;
         uint64_t                  g_pathTick = 0;
+
+        std::mutex                      g_snapLock;     // guards g_snap (a pointer copy, never held while reading the file)
+        std::shared_ptr<const Snapshot> g_snap;
+        std::mutex                      g_loadLock;     // one reader of the file at a time
+        std::atomic<bool>               g_loaded{false};
+
         std::atomic<uint32_t>     g_generation{1};
         std::atomic<uint64_t>     g_lastCheck{0};
-        std::atomic<uint64_t>     g_fileStamp{kUnset};
+        std::atomic<int>          g_pollMs{kDefaultPollMs};
 
         uint64_t NowMs()
         {
@@ -65,6 +94,16 @@ namespace wxl::ini
             return s.substr(b, e - b);
         }
 
+        std::string IndexKey(const std::string& section, const std::string& key)
+        {
+            std::string k;
+            k.reserve(section.size() + key.size() + 1);
+            for (char c : section) k.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            k.push_back('\n');
+            for (char c : key) k.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            return k;
+        }
+
         // ---- where the file is ----------------------------------------------------------------------------------
         std::string ComputePath()
         {
@@ -86,16 +125,28 @@ namespace wxl::ini
 #endif
         }
 
+        // The path in use. Computed once (at Load); only the poll looks for it again (RecheckPath).
         std::string CurrentPath()
         {
             std::lock_guard<std::mutex> g(g_lock);
-            const uint64_t now = NowMs();
-            if (g_path.empty() || now - g_pathTick >= kPathRecheckMs)
+            if (g_path.empty())
             {
                 g_path = ComputePath();
-                g_pathTick = now;
+                g_pathTick = NowMs();
             }
             return g_path;
+        }
+
+        // Called by the poll: has the WXL\ copy appeared (or WXL_INI changed) since the path was worked out?
+        bool RecheckPath(uint64_t now)
+        {
+            std::lock_guard<std::mutex> g(g_lock);
+            if (!g_path.empty() && now - g_pathTick < kPathRecheckMs) return false;
+            const std::string fresh = ComputePath();
+            g_pathTick = now;
+            if (fresh == g_path) return false;
+            g_path = fresh;
+            return true;
         }
 
         uint64_t FileStamp(const std::string& path)
@@ -111,14 +162,6 @@ namespace wxl::ini
             return static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ull + static_cast<uint64_t>(st.st_mtim.tv_nsec);
 #endif
         }
-
-        // ---- a parsed copy of the file, for listing (and for reading where there is no Win32 profile API) ---------
-        struct Section_
-        {
-            std::string name;
-            std::vector<std::pair<std::string, std::string>> keys;
-        };
-        using Parsed = std::vector<Section_>;
 
         Parsed ParseText(const std::string& text)
         {
@@ -155,54 +198,49 @@ namespace wxl::ini
             return out;
         }
 
-        std::string ReadFileText(const std::string& path)
+        // ok (when given) tells a file that could not be opened (an editor holding it) from an empty one.
+        std::string ReadFileText(const std::string& path, bool* ok = nullptr)
         {
             std::ifstream f(path, std::ios::binary);
-            if (!f) return {};
+            if (!f)
+            {
+                if (ok) *ok = false;
+                return {};
+            }
             std::ostringstream s;
             s << f.rdbuf();
+            if (ok) *ok = true;
             return s.str();
         }
 
-        // The parsed file, cached until its time changes.
-        Parsed ParsedFile()
+        std::shared_ptr<Snapshot> MakeSnapshot(Parsed sections, uint64_t stamp)
         {
-            static std::mutex lock;
-            static Parsed cached;
-            static std::string cachedPath;
-            static uint64_t cachedStamp = kUnset;
-            const std::string path = CurrentPath();
-            const uint64_t stamp = FileStamp(path);
-            std::lock_guard<std::mutex> g(lock);
-            if (path != cachedPath || stamp != cachedStamp || stamp == 0)
-            {
-                cached = stamp ? ParseText(ReadFileText(path)) : Parsed{};
-                cachedPath = path;
-                cachedStamp = stamp;
-            }
-            return cached;
+            auto snap = std::make_shared<Snapshot>();
+            snap->stamp = stamp;
+            for (const Section_& s : sections)
+                for (const auto& kv : s.keys)
+                    snap->index[IndexKey(s.name, kv.first)] = kv.second;   // the last one wins, as GetPrivateProfileString does
+            snap->sections = std::move(sections);
+            return snap;
         }
 
-        bool FileLookup(const char* section, const char* key, std::string& out)
+        // Reads the file into a snapshot. False when it is missing, cannot be opened, or changed while it was read (a
+        // half-written save): the caller keeps what it has and the next poll tries again.
+        bool ReadSnapshot(const std::string& path, std::shared_ptr<Snapshot>& out)
         {
-#ifdef _WIN32
-            const std::string path = CurrentPath();
-            if (path.empty()) return false;
-            char buf[2048] = {};
-            // A one-character sentinel nobody writes in an ini tells "key missing" from "key present and empty".
-            const DWORD n = GetPrivateProfileStringA(section, key, "\x01", buf, static_cast<DWORD>(sizeof(buf)), path.c_str());
-            if (n == 1 && buf[0] == '\x01') return false;
-            out = buf;
+            const uint64_t before = FileStamp(path);
+            if (before == 0) return false;
+            bool ok = false;
+            const std::string text = ReadFileText(path, &ok);
+            if (!ok || FileStamp(path) != before) return false;
+            out = MakeSnapshot(ParseText(text), before);
             return true;
-#else
-            for (const Section_& s : ParsedFile())
-            {
-                if (!EqualNoCase(s.name, section)) continue;
-                for (const auto& kv : s.keys)
-                    if (EqualNoCase(kv.first, key)) { out = kv.second; return true; }
-            }
-            return false;
-#endif
+        }
+
+        std::shared_ptr<const Snapshot> Take()
+        {
+            std::lock_guard<std::mutex> g(g_snapLock);
+            return g_snap;
         }
 
         bool OverrideLookup(const char* section, const char* key, std::string& out)
@@ -213,11 +251,14 @@ namespace wxl::ini
             return false;
         }
 
-        // The value as text: the session override first, then the file.
-        bool Lookup(const char* section, const char* key, std::string& out)
+        bool SnapshotLookup(const char* section, const char* key, std::string& out)
         {
-            if (!section || !key) return false;
-            return OverrideLookup(section, key, out) || FileLookup(section, key, out);
+            const std::shared_ptr<const Snapshot> snap = Take();
+            if (!snap) return false;
+            const auto it = snap->index.find(IndexKey(section, key));
+            if (it == snap->index.end()) return false;
+            out = it->second;
+            return true;
         }
 
         // GetPrivateProfileInt's reading of a value: leading digits; anything else, and a negative number, is 0.
@@ -230,10 +271,109 @@ namespace wxl::ini
             if (end == t.c_str() || v < 0) return 0;
             return v > 0x7FFFFFFF ? 0x7FFFFFFF : static_cast<int>(v);
         }
+
+        // [Ini] PollMs, from the overrides and the snapshot. Called whenever either changes.
+        void RefreshPoll()
+        {
+            std::string v;
+            int ms = kDefaultPollMs;
+            if ((OverrideLookup("Ini", "PollMs", v) || SnapshotLookup("Ini", "PollMs", v)) && !Trim(v).empty()) ms = ParseInt(v);
+            g_pollMs.store(ms, std::memory_order_relaxed);
+        }
+
+        void Commit(std::shared_ptr<const Snapshot> snap)
+        {
+            {
+                std::lock_guard<std::mutex> g(g_snapLock);
+                g_snap = std::move(snap);
+            }
+            RefreshPoll();
+        }
+
+        // The one start-up read. Every public entry point comes through here first, so the file has been read before
+        // the first value is asked for, whichever module asks first.
+        void EnsureLoaded()
+        {
+            if (g_loaded.load(std::memory_order_acquire)) return;
+            std::lock_guard<std::mutex> g(g_loadLock);
+            if (g_loaded.load(std::memory_order_relaxed)) return;
+            std::shared_ptr<Snapshot> snap;
+            if (!ReadSnapshot(CurrentPath(), snap)) snap = MakeSnapshot({}, 0);   // no file: every key gives its default
+            Commit(std::move(snap));
+            g_lastCheck.store(NowMs(), std::memory_order_relaxed);
+            g_loaded.store(true, std::memory_order_release);
+        }
+
+        // Reads the file again if it (or its place) changed, or always when force. g_loadLock must be held.
+        // True when a new snapshot was published.
+        bool RefreshLocked(bool force)
+        {
+            const uint64_t now = NowMs();
+            const bool moved = RecheckPath(now);
+            const std::string path = CurrentPath();
+            const std::shared_ptr<const Snapshot> cur = Take();
+            const uint64_t stamp = FileStamp(path);
+            if (!force && !moved && cur && stamp == cur->stamp) return false;
+            std::shared_ptr<Snapshot> snap;
+            if (!ReadSnapshot(path, snap)) return false;   // missing or mid-write: keep the last read
+            Commit(std::move(snap));
+            g_generation.fetch_add(1);
+            return true;
+        }
+
+        // The result of Save() when the file cannot be read straight back: the snapshot with what was just written.
+        std::shared_ptr<Snapshot> WithEntries(const std::shared_ptr<const Snapshot>& base, const std::vector<Entry>& entries)
+        {
+            Parsed sections = base ? base->sections : Parsed{};
+            for (const Entry& e : entries)
+            {
+                Section_* target = nullptr;
+                for (Section_& s : sections)
+                    if (EqualNoCase(s.name, e.section.c_str())) target = &s;
+                if (!target)
+                {
+                    sections.push_back({e.section, {}});
+                    target = &sections.back();
+                }
+                bool found = false;
+                for (auto& kv : target->keys)
+                    if (EqualNoCase(kv.first, e.key.c_str())) { kv.second = e.value; found = true; }
+                if (!found) target->keys.push_back({e.key, e.value});
+            }
+            // the old stamp stays, so the next poll still reads the real file
+            return MakeSnapshot(std::move(sections), base ? base->stamp : 0);
+        }
+
+        // The value as text: the session override first, then the snapshot.
+        bool Lookup(const char* section, const char* key, std::string& out)
+        {
+            if (!section || !key) return false;
+            EnsureLoaded();
+            return OverrideLookup(section, key, out) || SnapshotLookup(section, key, out);
+        }
+    }
+
+    void Load()
+    {
+        EnsureLoaded();
+    }
+
+    bool Reload()
+    {
+        EnsureLoaded();
+        std::lock_guard<std::mutex> g(g_loadLock);
+        return RefreshLocked(true);
+    }
+
+    int PollMs()
+    {
+        EnsureLoaded();
+        return g_pollMs.load(std::memory_order_relaxed);
     }
 
     const char* Path()
     {
+        EnsureLoaded();
         static thread_local std::string tl;
         tl = CurrentPath();
         return tl.c_str();
@@ -281,13 +421,19 @@ namespace wxl::ini
 
     uint32_t Generation()
     {
-        const uint64_t now = NowMs();
-        uint64_t last = g_lastCheck.load(std::memory_order_relaxed);
-        if (now - last >= kRecheckMs && g_lastCheck.compare_exchange_strong(last, now))
+        EnsureLoaded();
+        // The central poll. PollMs == 0: never, the snapshot from start-up (or the last Reload / Save) stands. Otherwise
+        // the first caller to find the interval over (any thread) does the work; the others just return the number.
+        const int poll = g_pollMs.load(std::memory_order_relaxed);
+        if (poll > 0)
         {
-            const uint64_t stamp = FileStamp(CurrentPath());
-            const uint64_t previous = g_fileStamp.exchange(stamp);
-            if (previous != kUnset && previous != stamp) g_generation.fetch_add(1);   // saved by something else
+            const uint64_t now = NowMs();
+            uint64_t last = g_lastCheck.load(std::memory_order_relaxed);
+            if (now - last >= static_cast<uint64_t>(poll) && g_lastCheck.compare_exchange_strong(last, now))
+            {
+                std::unique_lock<std::mutex> g(g_loadLock, std::try_to_lock);
+                if (g.owns_lock()) RefreshLocked(false);
+            }
         }
         return g_generation.load();
     }
@@ -295,47 +441,62 @@ namespace wxl::ini
     uint64_t Stamp()
     {
         const uint32_t gen = Generation();
-        return FileStamp(CurrentPath()) + gen;
+        const std::shared_ptr<const Snapshot> snap = Take();
+        return (snap ? snap->stamp : 0) + gen;
     }
 
     bool Set(const char* section, const char* key, const char* value)
     {
         if (!section || !*section || !key || !*key) return false;
+        EnsureLoaded();
         {
             std::lock_guard<std::mutex> g(g_lock);
+            bool found = false;
             for (Entry& e : g_overrides)
                 if (EqualNoCase(e.section, section) && EqualNoCase(e.key, key))
                 {
                     e.value = value ? value : "";
-                    g_generation.fetch_add(1);
-                    return true;
+                    found = true;
+                    break;
                 }
-            g_overrides.push_back({section, key, value ? value : ""});
+            if (!found) g_overrides.push_back({section, key, value ? value : ""});
             g_generation.fetch_add(1);
         }
+        RefreshPoll();
         return true;
     }
 
     bool Unset(const char* section, const char* key)
     {
         if (!section || !key) return false;
-        std::lock_guard<std::mutex> g(g_lock);
-        for (auto it = g_overrides.begin(); it != g_overrides.end(); ++it)
-            if (EqualNoCase(it->section, section) && EqualNoCase(it->key, key))
-            {
-                g_overrides.erase(it);
-                g_generation.fetch_add(1);
-                return true;
-            }
-        return false;
+        EnsureLoaded();
+        {
+            std::lock_guard<std::mutex> g(g_lock);
+            bool removed = false;
+            for (auto it = g_overrides.begin(); it != g_overrides.end(); ++it)
+                if (EqualNoCase(it->section, section) && EqualNoCase(it->key, key))
+                {
+                    g_overrides.erase(it);
+                    g_generation.fetch_add(1);
+                    removed = true;
+                    break;
+                }
+            if (!removed) return false;
+        }
+        RefreshPoll();
+        return true;
     }
 
     void ClearOverrides()
     {
-        std::lock_guard<std::mutex> g(g_lock);
-        if (g_overrides.empty()) return;
-        g_overrides.clear();
-        g_generation.fetch_add(1);
+        EnsureLoaded();
+        {
+            std::lock_guard<std::mutex> g(g_lock);
+            if (g_overrides.empty()) return;
+            g_overrides.clear();
+            g_generation.fetch_add(1);
+        }
+        RefreshPoll();
     }
 
     std::vector<Entry> Overrides()
@@ -407,6 +568,7 @@ namespace wxl::ini
 
     bool Save()
     {
+        EnsureLoaded();
         const std::vector<Entry> pending = Overrides();
         if (pending.empty()) return true;
         const std::string path = CurrentPath();
@@ -420,6 +582,12 @@ namespace wxl::ini
 #endif
         }
         {
+            // What was written becomes the snapshot before the overrides go, so no read sees the old value in between
+            // (and with PollMs=0 the saved file is what the snapshot holds from now on).
+            std::lock_guard<std::mutex> load(g_loadLock);
+            if (!RefreshLocked(true)) Commit(WithEntries(Take(), pending));
+        }
+        {
             std::lock_guard<std::mutex> g(g_lock);
             // drop what was written, unless it was changed again meanwhile
             for (const Entry& e : pending)
@@ -431,13 +599,16 @@ namespace wxl::ini
                     }
             g_generation.fetch_add(1);
         }
+        RefreshPoll();
         return true;
     }
 
     std::vector<std::string> Sections()
     {
         std::vector<std::string> out;
-        for (const Section_& s : ParsedFile())
+        EnsureLoaded();
+        const std::shared_ptr<const Snapshot> snap = Take();
+        for (const Section_& s : snap->sections)
             if (std::find_if(out.begin(), out.end(), [&](const std::string& n) { return EqualNoCase(n, s.name.c_str()); }) == out.end())
                 out.push_back(s.name);
         for (const Entry& e : Overrides())
@@ -450,7 +621,9 @@ namespace wxl::ini
     {
         std::vector<std::pair<std::string, std::string>> out;
         if (!section) return out;
-        for (const Section_& s : ParsedFile())
+        EnsureLoaded();
+        const std::shared_ptr<const Snapshot> snap = Take();
+        for (const Section_& s : snap->sections)
         {
             if (!EqualNoCase(s.name, section)) continue;
             for (const auto& kv : s.keys)

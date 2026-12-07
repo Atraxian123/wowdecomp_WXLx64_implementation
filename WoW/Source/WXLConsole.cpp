@@ -108,7 +108,8 @@ namespace
         Say(DEFAULT_COLOR, "  wxl unset <Section> <Key>        drop one override;  wxl reset  drops them all");
         Say(DEFAULT_COLOR, "  wxl overrides                    what is overridden now");
         Say(DEFAULT_COLOR, "  wxl save                         write the overrides into the file");
-        Say(DEFAULT_COLOR, "  wxl path                         which file is in use");
+        Say(DEFAULT_COLOR, "  wxl path                         which file is in use, and how often it is polled ([Ini] PollMs)");
+        Say(DEFAULT_COLOR, "  wxl reread                       read the file again now (what PollMs=0 never does by itself)");
     }
 
     void ShowKey(const char* section, const char* key)
@@ -199,6 +200,13 @@ namespace
         else if (verb == "path")
         {
             Say(DEFAULT_COLOR, "%s   (settings generation %u)", wxl::ini::Path()[0] ? wxl::ini::Path() : "(not found)", static_cast<unsigned>(wxl::ini::Generation()));
+            if (wxl::ini::PollMs() > 0) Say(DEFAULT_COLOR, "polled every %d ms ([Ini] PollMs)", wxl::ini::PollMs());
+            else Say(DEFAULT_COLOR, "not polled ([Ini] PollMs=0): the copy read at start-up stands; `wxl reread` reads it again");
+        }
+        else if (verb == "reread")
+        {
+            if (wxl::ini::Reload()) Say(HIGHLIGHT_COLOR, "%s read again (settings generation %u)", wxl::ini::Path(), static_cast<unsigned>(wxl::ini::Generation()));
+            else Say(ERROR_COLOR, "could not read %s (the last copy stays in use)", wxl::ini::Path()[0] ? wxl::ini::Path() : "WXLSetup.ini");
         }
         else
         {

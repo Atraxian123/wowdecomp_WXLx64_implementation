@@ -2,6 +2,7 @@
 // Copyright (C) 2026 WarcraftXL (GPLv3, see Event.h)
 
 #include "Engine/Source/WXL/DecalQuery.h"
+#include "Engine/Source/WXL/Ini.h"
 
 #include "Engine/Source/WXL/Log.h"
 
@@ -20,25 +21,7 @@ namespace wxl::decals
         // read. The lookup is repeated here as in the other WXLCore files that read the ini.
         int IniInt(const char* section, const char* key, int def)
         {
-#ifdef _WIN32
-            char path[MAX_PATH] = {};
-            const DWORD n = GetModuleFileNameA(nullptr, path, static_cast<DWORD>(sizeof(path)));
-            if (n == 0 || n >= sizeof(path)) return def;
-            char* slash = std::strrchr(path, '\\');
-            const char* name = "WXLSetup.ini";
-            if (!slash || static_cast<size_t>(slash - path) + 1 + std::strlen(name) >= sizeof(path)) return def;
-            std::strcpy(slash + 1, name);
-            char inWxl[MAX_PATH] = {};
-            if (static_cast<size_t>(slash - path) + 5 + std::strlen(name) < sizeof(inWxl))
-            {
-                std::snprintf(inWxl, sizeof(inWxl), "%.*sWXL\\%s", static_cast<int>(slash - path) + 1, path, name);
-                if (GetFileAttributesA(inWxl) != INVALID_FILE_ATTRIBUTES) std::strcpy(path, inWxl);
-            }
-            return static_cast<int>(GetPrivateProfileIntA(section, key, def, path));
-#else
-            (void)section; (void)key;
-            return def;
-#endif
+            return wxl::ini::GetInt(section, key, def);   // the central snapshot (and the console's overrides)
         }
     }
 

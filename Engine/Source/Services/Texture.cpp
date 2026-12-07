@@ -1778,9 +1778,31 @@ void UpdateTgaTexture(EGxTexCommand command, uint32_t width, uint32_t height, ui
     }
 }
 
+// WXL: true when every mip level the header lists lies inside the `size` bytes that were read. A BLP whose mip table points
+// past them (a truncated file, a bad conversion) would make the texture upload copy from unmapped memory: an access
+// violation inside memcpy, with nothing in the log to say which texture it was. *badLevel is the first level that does not fit.
+static bool WxlBlpMipsFit(const BLPHeader& header, uint32_t levels, size_t size, uint32_t* badLevel) {
+    if (levels > 16) {
+        levels = 16;
+    }
+
+    for (uint32_t i = 0; i < levels; i++) {
+        if (!header.m_mipSizes[i]) {
+            continue;
+        }
+
+        if (static_cast<uint64_t>(header.m_mipOffsets[i]) + header.m_mipSizes[i] > size) {
+            *badLevel = i;
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // VERIFY: c0a503e5 manual
 // OFFSET: 0x004B7BD0
-int32_t PumpBlpTextureAsync(CTexture* texture, void* data) {
+int32_t PumpBlpTextureAsync(CTexture* texture, void* data, size_t dataSize) {
     // WXL: offer the file to the BLP pipeline (palettizes DXT character components). Declared before
     // `image` so the replacement buffer outlives the parsed image that points into it.
     std::vector<uint8_t> wxlBlp;
@@ -1817,6 +1839,24 @@ int32_t PumpBlpTextureAsync(CTexture* texture, void* data) {
     PIXEL_FORMAT pixelFormat;
     EGxTexFormat gxTexFormat;
     TextureGetTextureFormats(pixelFormat, gxTexFormat, static_cast<PIXEL_FORMAT>(image.m_header.m_preferredFormat), image.m_header.m_alphaSize);
+
+    // WXL: refuse a file whose mip table runs past the bytes we hold (see WxlBlpMipsFit); the caller draws a solid texture.
+    {
+        const size_t held = wxlTransformed ? wxlBlp.size() : dataSize;
+        uint32_t badLevel = 0;
+
+        if (held && !WxlBlpMipsFit(image.m_header, image.m_numLevels, held, &badLevel)) {
+            wxl::LogCat("BLP", "load FAILED: '%s' (WXL-transformed=%d) mip %u (offset %u, size %u) does not fit in the %llu bytes read: truncated or corrupt file. colorEncoding=%u alphaSize=%u preferredFormat=%u hasMips=0x%X %ux%u",
+                        texture->m_filename, wxlTransformed ? 1 : 0, badLevel,
+                        static_cast<uint32_t>(image.m_header.m_mipOffsets[badLevel]), static_cast<uint32_t>(image.m_header.m_mipSizes[badLevel]),
+                        static_cast<unsigned long long>(held),
+                        static_cast<uint32_t>(image.m_header.m_colorEncoding), static_cast<uint32_t>(image.m_header.m_alphaSize),
+                        static_cast<uint32_t>(image.m_header.m_preferredFormat), static_cast<uint32_t>(image.m_header.m_hasMips),
+                        static_cast<uint32_t>(image.m_header.m_width), static_cast<uint32_t>(image.m_header.m_height));
+            texture->m_status.Add(STATUS_FATAL, "BLP Texture failure: \"%s\" truncated file.\n", texture->m_filename);
+            return 0;
+        }
+    }
 
     s_pumping = 1;
 
@@ -1885,7 +1925,7 @@ int32_t PumpBlpTextureAsync(CTexture* texture, void* data) {
 // VERIFY: 85a7ce70 manual
 // OFFSET: 0x004B7E80
 void AsyncTextureSuccessCallback(CTexture* texture) {
-    if (!PumpBlpTextureAsync(texture, texture->m_asyncObject->m_buffer)) {
+    if (!PumpBlpTextureAsync(texture, texture->m_asyncObject->m_buffer, texture->m_asyncObject->m_size)) {
         if (!texture->m_status.IsEmpty()) {
             SysMsgAdd(&texture->m_status);
         }
@@ -2196,7 +2236,7 @@ CTexture* CreateBlpSync(const char* fileName, char* extension, uint32_t flags, C
         DebugLog("CreateBlpTexture() failed read: %s.\n", fileName);
     }
 
-    if (!PumpBlpTextureAsync(texture, data)) {
+    if (!PumpBlpTextureAsync(texture, data, size)) {
         FillInSolidTexture(*reinterpret_cast<const CImVector*>(&s_defaultColor), texture);
     }
 
@@ -2339,7 +2379,7 @@ static CTexture* WxlCreatePngTexture(const char* blpName, uint32_t flags, CGxTex
                     static_cast<uint32_t>(blp[12] | (blp[13] << 8) | (blp[14] << 16)), static_cast<uint32_t>(blp[16] | (blp[17] << 8) | (blp[18] << 16)));
     }
 
-    if (!PumpBlpTextureAsync(texture, blp.data())) {
+    if (!PumpBlpTextureAsync(texture, blp.data(), blp.size())) {
         FillInSolidTexture(*reinterpret_cast<const CImVector*>(&s_defaultColor), texture);
     }
 
