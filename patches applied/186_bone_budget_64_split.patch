@@ -1,0 +1,168 @@
+diff --git a/Engine/Source/Model2/CM2SceneRender.cpp b/Engine/Source/Model2/CM2SceneRender.cpp
+index 1da6999..c3b2609 100644
+--- a/Engine/Source/Model2/CM2SceneRender.cpp
++++ b/Engine/Source/Model2/CM2SceneRender.cpp
+@@ -651,7 +651,7 @@ void CM2SceneRender::DrawBatchDoodad(M2Element* elements, uint32_t* indices) {
+         instances = total;
+     }
+ 
+-    // WXL: the vertex shader's bone palette holds 75 bones per draw; chunk the instances to fit it.
++    // WXL: the vertex shader's bone palette holds 64 bones per draw; chunk the instances to fit it.
+     const uint32_t boneInstanceCap = wxl::modernm2::DoodadInstanceCap(this->m_curSkinSection->m_boneCount);
+ 
+     if (instances > boneInstanceCap) {
+diff --git a/Engine/Source/Model2/M2BoneRegisters.h b/Engine/Source/Model2/M2BoneRegisters.h
+index db34107..a6d97ec 100644
+--- a/Engine/Source/Model2/M2BoneRegisters.h
++++ b/Engine/Source/Model2/M2BoneRegisters.h
+@@ -1,18 +1,25 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include "Engine/Source/Model2/ModernM2/ModernM2.h"
+ #include "Engine/Source/WXL/Log.h"
+ 
+ // WXL: M2 bone palette limits.
+-// The vertex shader constants are c0..c255 (CGxDevice::s_shadowConstants[1], 256 float4) and the bone palette starts at c31 with
+-// 3 registers per bone, so at most (256 - 31) / 3 = 75 bones fit per upload. The shadow array is a plain static with no bounds
+-// check and the device pointer sits right behind it, so a palette that runs past c255 silently overwrites g_theGxDevicePtr
+-// (crash in CGxDevice::PoolCreate / BufCreate some draws later). Every palette upload checks BoneRegistersFit() first.
++// The vertex shader constants are c0..c255 (CGxDevice::s_shadowConstants[1], 256 float4). The bone palette starts at c31 with
++// 3 registers per bone, and CShadowCache writes its 12 shadow matrix registers at c224..c235, so the palette stops at c223:
++// (224 - 31) / 3 = 64 bones per draw. The shadow array is a plain static with no bounds check and the device pointer sits right
++// behind it, so a palette that runs past c255 overwrites g_theGxDevicePtr (crash in CGxDevice::PoolCreate some draws later).
++// The bone-budget split (wxl_modernm2.dll, Skin.cpp) keeps every skin section under the budget; every palette upload still checks
++// BoneRegistersFit() as the last line of defence.
+ namespace m2bones
+ {
+     constexpr uint32_t kFirstRegister = 31;
+-    constexpr uint32_t kRegisterLimit = 256;
++    constexpr uint32_t kRegisterLimit = 224;          // first register the palette must not touch (shadow matrices)
+     constexpr uint32_t kRegistersPerBone = 3;
++    constexpr uint32_t kMaxBones = (kRegisterLimit - kFirstRegister) / kRegistersPerBone;
++
++    // The module (Internal.hpp) keeps its own copy of the budget: they must agree or sections get split for the wrong size.
++    static_assert(kMaxBones == wxl::modernm2::kMaxBonesPerDraw, "bone budget: M2BoneRegisters.h and ModernM2.h disagree");
+ 
+     /// True if one more bone still fits after `bonesWritten` bones (counted over every instance of the upload).
+     inline bool BoneRegistersFit(uint32_t bonesWritten)
+@@ -23,8 +30,8 @@ namespace m2bones
+     inline void ReportOverflow(const char* model, uint32_t sectionBones, uint32_t instances)
+     {
+         if (wxl::LogThrottle("m2.bonepalette")) {
+-            wxl::Log("[M2] bone palette does not fit the vertex constants: model=%s section bones=%u instances=%u, limit %u bones per draw; extra bones dropped (the skin finalize bone-budget split should keep sections under it)",
+-                     model ? model : "?", sectionBones, instances, (kRegisterLimit - kFirstRegister) / kRegistersPerBone);
++            wxl::Log("[M2] bone palette does not fit the vertex constants: model=%s section bones=%u instances=%u, limit %u bones per draw; extra bones dropped (is wxl_modernm2.dll in WXL\\Modules? its skin finalize splits sections to the budget)",
++                     model ? model : "?", sectionBones, instances, kMaxBones);
+         }
+     }
+ }
+diff --git a/Engine/Source/Model2/ModernM2/ModernM2.cpp b/Engine/Source/Model2/ModernM2/ModernM2.cpp
+index f307fcc..2cd4006 100644
+--- a/Engine/Source/Model2/ModernM2/ModernM2.cpp
++++ b/Engine/Source/Model2/ModernM2/ModernM2.cpp
+@@ -260,6 +260,23 @@ namespace wxl::modernm2
+ 
+         // No module (or it could not run): stock content still gets the one fix every model has always had.
+         if (!ran) NormalizeBoneInfluences(shared->m_skinData);
++
++        // WXL: the bone-budget split is the module's job. Without it a section that needs more bones than one draw's palette holds
++        // reaches the palette upload unsplit (the upload guard then drops the extra bones: wrong skinning instead of memory corruption).
++        if (!ran && shared->m_skinData)
++        {
++            const M2SkinProfile* skin = shared->m_skinData;
++            for (uint32_t i = 0; i < skin->m_skinSections.m_count; i++)
++            {
++                if (skin->m_skinSections[i].m_boneCount > kMaxBonesPerDraw)
++                {
++                    if (wxl::LogThrottle("m2-nosplit", 3, 100000))
++                        wxl::LogCat("M2", "'%s' has a skin section with %u bones (budget %u) and cannot be split: the modern M2 module (wxl_modernm2.dll) is not loaded, put it in WXL\\Modules",
++                                    shared->m_fileName, static_cast<unsigned>(skin->m_skinSections[i].m_boneCount), kMaxBonesPerDraw);
++                    break;
++                }
++            }
++        }
+         ForceShadowAnimGate(shared);
+     }
+ 
+diff --git a/Engine/Source/Model2/ModernM2/ModernM2.h b/Engine/Source/Model2/ModernM2/ModernM2.h
+index 89941f1..1085ca2 100644
+--- a/Engine/Source/Model2/ModernM2/ModernM2.h
++++ b/Engine/Source/Model2/ModernM2/ModernM2.h
+@@ -37,9 +37,9 @@ namespace wxl::modernm2
+ 
+     constexpr uint32_t kMaxTxid = 128; // hard cap on the TXID entries kept per model (WXL_M2_MAX_TXID)
+ 
+-    /// The client's vertex shader holds the bone palette from register 31, 3 registers per matrix:
+-    /// (256 - 31) / 3 = 75 bones per draw.
+-    constexpr uint32_t kMaxBonesPerDraw = 75;
++    /// The client's vertex shader holds the bone palette from register 31, 3 registers per matrix. The shadow matrices live
++    /// at c224..c235 (CShadowCache), so the palette stops at c223: (224 - 31) / 3 = 64 bones per draw.
++    constexpr uint32_t kMaxBonesPerDraw = 64;
+ 
+     /// Per-model state, owned by CM2Shared::m_wxl (created and released by ModernM2.cpp). Created only for models
+     /// that need it. The module keeps none of it: the numbers it needs come back through its result structs.
+@@ -92,7 +92,7 @@ namespace wxl::modernm2
+     /// Releases everything the model's state owns.
+     void Destroy(CM2Shared* shared);
+ 
+-    /// Instances of one batched doodad draw the bone palette can hold: 75 / bones per instance, at least 1.
++    /// Instances of one batched doodad draw the bone palette can hold: 64 / bones per instance, at least 1.
+     inline uint32_t DoodadInstanceCap(uint32_t boneCount)
+     {
+         return boneCount ? (kMaxBonesPerDraw / boneCount ? kMaxBonesPerDraw / boneCount : 1u) : 0xFFFFFFFFu;
+diff --git a/Engine/Source/WXLModules/ModernM2/Internal.hpp b/Engine/Source/WXLModules/ModernM2/Internal.hpp
+index df5f7f8..d870912 100644
+--- a/Engine/Source/WXLModules/ModernM2/Internal.hpp
++++ b/Engine/Source/WXLModules/ModernM2/Internal.hpp
+@@ -22,9 +22,10 @@ namespace wxl::m2mod
+ 
+     constexpr uint32_t kMaxTxid = WXL_M2_MAX_TXID;
+ 
+-    /// The client's vertex shader holds the bone palette from register 31, 3 registers per matrix:
+-    /// (256 - 31) / 3 = 75 bones per draw.
+-    constexpr uint32_t kMaxBonesPerDraw = 75;
++    /// The client's vertex shader holds the bone palette from register 31, 3 registers per matrix. The shadow matrices live
++    /// at c224..c235, so the palette stops at c223: (224 - 31) / 3 = 64 bones per draw. Keep equal to
++    /// wxl::modernm2::kMaxBonesPerDraw in the client's ModernM2.h (the client asserts its own palette guard against that one).
++    constexpr uint32_t kMaxBonesPerDraw = 64;
+ 
+     // Load.cpp
+     int  PrepareLoad(const char* name, const void* file, uint32_t fileSize, const WxlM2Alloc* mem, WxlM2PrepareResult* out);
+diff --git a/Engine/Source/WXLModules/ModernM2/README.md b/Engine/Source/WXLModules/ModernM2/README.md
+index e3894cd..140da55 100644
+--- a/Engine/Source/WXLModules/ModernM2/README.md
++++ b/Engine/Source/WXLModules/ModernM2/README.md
+@@ -15,7 +15,7 @@ Reads models from later builds (an `MD21` container, inner version 272-274) and
+ | `CM2Shared::FinishLoading`, before the walk: `prepareLoad` | demuxes the container, seats the body in a block the client allocates (with spare room after it), applies the in-place field deltas, rewrites particle / camera records that grew to the client's shape, files the later-era flight sequences under the client's flight ids, harvests the `TXID` file ids |
+ | after the walk: `finishWalk` | clamps ribbon texture / material indices and camera lookup sentinels |
+ | `CM2Shared::Initialize`: `textureName` | names a hardcoded texture the file leaves unnamed by its `TXID` file id, through the listfile module (`wxl.listfile.v1`); an id the listfile does not know comes back as the listfile's not-found name, so the client shows its own missing texture |
+-| `CM2Shared::FinishLoadingSkinProfile`: `finalizeSkin` | the bone-budget split (75 bones per draw, for every model), the material / texture-unit contract rebuild a modern model needs, `boneInfluences` fix, full 32-bit index starts for models that use the extended encoding |
++| `CM2Shared::FinishLoadingSkinProfile`: `finalizeSkin` | the bone-budget split (64 bones per draw, for every model), the material / texture-unit contract rebuild a modern model needs, `boneInfluences` fix, full 32-bit index starts for models that use the extended encoding |
+ | external animation files: `unwrapAnim` | slides the payload out of the one-chunk `AFM2` wrapper |
+ 
+ A split-skeleton model (`SKID`, a `.skel` file) is refused like an absent file: there is no skeleton splice.
+diff --git a/Tools/WxlModuleTest/modernm2_test.cpp b/Tools/WxlModuleTest/modernm2_test.cpp
+index 2ed6ded..2008595 100644
+--- a/Tools/WxlModuleTest/modernm2_test.cpp
++++ b/Tools/WxlModuleTest/modernm2_test.cpp
+@@ -364,7 +364,7 @@ static void TestSkinSplit()
+         if (s.m_boneCount > wxl::modernm2::kMaxBonesPerDraw) allUnder = false;
+         idxTotal += s.m_indexCount; vertTotal += s.m_vertexCount;
+     }
+-    CHECK(allUnder, "every sub-section holds at most 75 bones");
++    CHECK(allUnder, "every sub-section holds at most 64 bones");
+     CHECK(idxTotal == T * 3, "all triangles survive the split");
+     CHECK(sk->m_batches.m_count == n * 2, "each original batch repeated once per sub-section");
+ 
+@@ -506,8 +506,8 @@ static void TestAnimAndCaps()
+     CHECK(!wxl::modernm2::UnwrapAnim(flat.data(), fs) && fs == 16 && flat[0] == 7, "a flat anim file is left alone");
+     std::vector<uint8_t> lie(8 + 4, 0); std::memcpy(&lie[0], "AFM2", 4); Put32(lie, 4, 9999); uint32_t ls = 12;
+     CHECK(!wxl::modernm2::UnwrapAnim(lie.data(), ls), "chunk size past the file refused");
+-    CHECK(wxl::modernm2::DoodadInstanceCap(10) == 7 && wxl::modernm2::DoodadInstanceCap(100) == 1 && wxl::modernm2::DoodadInstanceCap(75) == 1,
+-          "doodad instance cap: 75 / bones, at least 1");
++    CHECK(wxl::modernm2::DoodadInstanceCap(10) == 6 && wxl::modernm2::DoodadInstanceCap(100) == 1 && wxl::modernm2::DoodadInstanceCap(75) == 1,
++          "doodad instance cap: 64 / bones, at least 1");
+ }
+ 
+ int main(int argc, char** argv)

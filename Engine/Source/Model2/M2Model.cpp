@@ -13,6 +13,7 @@
 #endif
 #include "Engine/Source/Model2/ModernM2/ModernM2.h"
 #include "Engine/Source/Model2/M2Model.h"
+#include "Engine/Source/Model2/M2BoneRegisters.h"
 #include "Engine/Source/Base/Handle.h"
 #include "Engine/Source/Base/ObjectAlloc.h"
 #include "Engine/Source/Base/SIMD.h"
@@ -2989,6 +2990,11 @@ void CM2Model::RenderBatchShadowMap(int32_t untextured, M2Batch* batch, const CM
                 CM2Model* model = list.m_batches[done + index + n].m_model;
 
                 for (uint32_t i = 0; i < section->m_boneCount; i++) {
+                    if (!m2bones::BoneRegistersFit(registers)) {
+                        m2bones::ReportOverflow(this->m_shared->m_fileNameWithoutPath, section->m_boneCount, instances);
+                        break;
+                    }
+
                     const C44Matrix& bone = model->m_boneMatrices[this->m_shared->m_data->m_boneCombos[i + section->m_boneComboIndex]];
                     constants[0] = bone.a0;
                     constants[1] = bone.b0;

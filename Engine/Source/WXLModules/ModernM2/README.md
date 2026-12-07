@@ -15,7 +15,7 @@ Reads models from later builds (an `MD21` container, inner version 272-274) and 
 | `CM2Shared::FinishLoading`, before the walk: `prepareLoad` | demuxes the container, seats the body in a block the client allocates (with spare room after it), applies the in-place field deltas, rewrites particle / camera records that grew to the client's shape, files the later-era flight sequences under the client's flight ids, harvests the `TXID` file ids |
 | after the walk: `finishWalk` | clamps ribbon texture / material indices and camera lookup sentinels |
 | `CM2Shared::Initialize`: `textureName` | names a hardcoded texture the file leaves unnamed by its `TXID` file id, through the listfile module (`wxl.listfile.v1`); an id the listfile does not know comes back as the listfile's not-found name, so the client shows its own missing texture |
-| `CM2Shared::FinishLoadingSkinProfile`: `finalizeSkin` | the bone-budget split (75 bones per draw, for every model), the material / texture-unit contract rebuild a modern model needs, `boneInfluences` fix, full 32-bit index starts for models that use the extended encoding |
+| `CM2Shared::FinishLoadingSkinProfile`: `finalizeSkin` | the bone-budget split (64 bones per draw, for every model), the material / texture-unit contract rebuild a modern model needs, `boneInfluences` fix, full 32-bit index starts for models that use the extended encoding |
 | external animation files: `unwrapAnim` | slides the payload out of the one-chunk `AFM2` wrapper |
 
 A split-skeleton model (`SKID`, a `.skel` file) is refused like an absent file: there is no skeleton splice.

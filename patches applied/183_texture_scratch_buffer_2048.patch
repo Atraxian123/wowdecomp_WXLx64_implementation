@@ -1,0 +1,35 @@
+--- a/Engine/Source/Services/Texture.cpp	2026-12-06 12:21:31.875466526 +0000
++++ b/Engine/Source/Services/Texture.cpp	2026-12-06 12:21:31.897486801 +0000
+@@ -89,6 +89,10 @@
+ // STATIC: 0x00B49C90
+ static MipBits* s_mipBits;
+ 
++// WXL: largest texture edge the shared decode buffer is sized for (the stock client sized it for 1024x1024 ARGB8888).
++// 2048 covers the 2048x2048 ground textures of the retail maps; bigger textures use a lower mip level.
++static const uint32_t kMipScratchMaxDim = 2048;
++
+ // STATIC: 0x00B49C94
+ static int32_t s_pumping;
+ 
+@@ -627,6 +631,12 @@
+         return;
+     }
+ 
++    // WXL: the shared decode buffer (s_mipBits) only holds a full mip chain up to kMipScratchMaxDim. Anything larger would be
++    // decoded past the end of it, so such textures are loaded from a smaller mip level (the engine's own bestMip mechanism).
++    if (maxSize > kMipScratchMaxDim) {
++        maxSize = kMipScratchMaxDim;
++    }
++
+     while (*width > maxSize || *height > maxSize) {
+         *width >>= 1;
+         *height >>= 1;
+@@ -1910,7 +1920,7 @@
+ // VERIFY: f4a9a3e6 manual
+ // OFFSET: 0x004B7F80
+ void TextureInitialize() {
+-    s_mipBits = static_cast<MipBits*>(SMemAlloc(MippedImgCalcSize(PIXEL_ARGB8888, 1024, 1024), __FILE__, __LINE__, 0));
++    s_mipBits = static_cast<MipBits*>(SMemAlloc(MippedImgCalcSize(PIXEL_ARGB8888, kMipScratchMaxDim, kMipScratchMaxDim), __FILE__, __LINE__, 0));
+     AsyncFileReadAddPollHandler(AsyncTextureHandler);
+     AsyncFileReadAddStatusHandler(AsyncTextureStatus);
+     s_currentTime = OsGetAsyncTimeMs();

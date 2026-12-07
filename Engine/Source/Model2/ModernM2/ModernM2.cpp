@@ -260,6 +260,23 @@ namespace wxl::modernm2
 
         // No module (or it could not run): stock content still gets the one fix every model has always had.
         if (!ran) NormalizeBoneInfluences(shared->m_skinData);
+
+        // WXL: the bone-budget split is the module's job. Without it a section that needs more bones than one draw's palette holds
+        // reaches the palette upload unsplit (the upload guard then drops the extra bones: wrong skinning instead of memory corruption).
+        if (!ran && shared->m_skinData)
+        {
+            const M2SkinProfile* skin = shared->m_skinData;
+            for (uint32_t i = 0; i < skin->m_skinSections.m_count; i++)
+            {
+                if (skin->m_skinSections[i].m_boneCount > kMaxBonesPerDraw)
+                {
+                    if (wxl::LogThrottle("m2-nosplit", 3, 100000))
+                        wxl::LogCat("M2", "'%s' has a skin section with %u bones (budget %u) and cannot be split: the modern M2 module (wxl_modernm2.dll) is not loaded, put it in WXL\\Modules",
+                                    shared->m_fileName, static_cast<unsigned>(skin->m_skinSections[i].m_boneCount), kMaxBonesPerDraw);
+                    break;
+                }
+            }
+        }
         ForceShadowAnimGate(shared);
     }
 

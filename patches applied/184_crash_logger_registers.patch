@@ -1,0 +1,58 @@
+--- a/Engine/Source/WXL/Crash.cpp	2026-12-06 12:26:53.843859843 +0000
++++ b/Engine/Source/WXL/Crash.cpp	2026-12-06 12:26:53.870629921 +0000
+@@ -136,6 +136,25 @@
+             }
+         }
+ 
++        /// Copies up to `size` bytes from `address`; returns how many were readable (SEH, never faults the handler).
++        size_t ReadCode(const void* address, unsigned char* out, size_t size)
++        {
++#ifdef _MSC_VER
++            size_t got = 0;
++            __try
++            {
++                for (; got < size; ++got) out[got] = static_cast<const unsigned char*>(address)[got];
++            }
++            __except (EXCEPTION_EXECUTE_HANDLER)
++            {
++            }
++            return got;
++#else
++            (void)address; (void)out; (void)size;
++            return 0;
++#endif
++        }
++
+         const char* CodeName(DWORD code)
+         {
+             switch (code)
+@@ -217,6 +236,29 @@
+                             static_cast<unsigned long long>(rec->ExceptionInformation[1]));
+             }
+ 
++            // Raw record: an access violation raised by the CPU has info[0] of 0 (read), 1 (write) or 8 (execute);
++            // anything else means the exception was raised in software (RaiseException) or the record is not a plain fault.
++            wxl::LogCat("CRASH", "  record: %lu parameter(s)", rec->NumberParameters);
++            for (DWORD i = 0; i < rec->NumberParameters && i < 4; ++i)
++                wxl::LogCat("CRASH", "    info[%lu] = 0x%llX", i, static_cast<unsigned long long>(rec->ExceptionInformation[i]));
++
++#ifdef _WIN64
++            if (const CONTEXT* c = info->ContextRecord)
++            {
++                wxl::LogCat("CRASH", "  RIP=%016llX RSP=%016llX RBP=%016llX", c->Rip, c->Rsp, c->Rbp);
++                wxl::LogCat("CRASH", "  RAX=%016llX RCX=%016llX RDX=%016llX RBX=%016llX", c->Rax, c->Rcx, c->Rdx, c->Rbx);
++                wxl::LogCat("CRASH", "  RSI=%016llX RDI=%016llX R8 =%016llX R9 =%016llX", c->Rsi, c->Rdi, c->R8, c->R9);
++                wxl::LogCat("CRASH", "  R10=%016llX R11=%016llX R12=%016llX R13=%016llX", c->R10, c->R11, c->R12, c->R13);
++                wxl::LogCat("CRASH", "  R14=%016llX R15=%016llX EFLAGS=%08lX", c->R14, c->R15, c->EFlags);
++
++                unsigned char code[16] = {};
++                const size_t got = ReadCode(reinterpret_cast<const void*>(c->Rip), code, sizeof(code));
++                char hex[64] = {};
++                for (size_t i = 0; i < got; ++i) std::snprintf(hex + i * 3, sizeof(hex) - i * 3, "%02X ", code[i]);
++                wxl::LogCat("CRASH", "  code at RIP: %s", got ? hex : "(unreadable)");
++            }
++#endif
++
+             if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+             {
+                 if (void (*callback)() = g_contextCallback) callback();

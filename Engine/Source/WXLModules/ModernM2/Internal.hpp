@@ -22,9 +22,10 @@ namespace wxl::m2mod
 
     constexpr uint32_t kMaxTxid = WXL_M2_MAX_TXID;
 
-    /// The client's vertex shader holds the bone palette from register 31, 3 registers per matrix:
-    /// (256 - 31) / 3 = 75 bones per draw.
-    constexpr uint32_t kMaxBonesPerDraw = 75;
+    /// The client's vertex shader holds the bone palette from register 31, 3 registers per matrix. The shadow matrices live
+    /// at c224..c235, so the palette stops at c223: (224 - 31) / 3 = 64 bones per draw. Keep equal to
+    /// wxl::modernm2::kMaxBonesPerDraw in the client's ModernM2.h (the client asserts its own palette guard against that one).
+    constexpr uint32_t kMaxBonesPerDraw = 64;
 
     // Load.cpp
     int  PrepareLoad(const char* name, const void* file, uint32_t fileSize, const WxlM2Alloc* mem, WxlM2PrepareResult* out);

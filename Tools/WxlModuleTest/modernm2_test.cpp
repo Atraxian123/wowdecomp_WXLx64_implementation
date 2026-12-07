@@ -364,7 +364,7 @@ static void TestSkinSplit()
         if (s.m_boneCount > wxl::modernm2::kMaxBonesPerDraw) allUnder = false;
         idxTotal += s.m_indexCount; vertTotal += s.m_vertexCount;
     }
-    CHECK(allUnder, "every sub-section holds at most 75 bones");
+    CHECK(allUnder, "every sub-section holds at most 64 bones");
     CHECK(idxTotal == T * 3, "all triangles survive the split");
     CHECK(sk->m_batches.m_count == n * 2, "each original batch repeated once per sub-section");
 
@@ -506,8 +506,8 @@ static void TestAnimAndCaps()
     CHECK(!wxl::modernm2::UnwrapAnim(flat.data(), fs) && fs == 16 && flat[0] == 7, "a flat anim file is left alone");
     std::vector<uint8_t> lie(8 + 4, 0); std::memcpy(&lie[0], "AFM2", 4); Put32(lie, 4, 9999); uint32_t ls = 12;
     CHECK(!wxl::modernm2::UnwrapAnim(lie.data(), ls), "chunk size past the file refused");
-    CHECK(wxl::modernm2::DoodadInstanceCap(10) == 7 && wxl::modernm2::DoodadInstanceCap(100) == 1 && wxl::modernm2::DoodadInstanceCap(75) == 1,
-          "doodad instance cap: 75 / bones, at least 1");
+    CHECK(wxl::modernm2::DoodadInstanceCap(10) == 6 && wxl::modernm2::DoodadInstanceCap(100) == 1 && wxl::modernm2::DoodadInstanceCap(75) == 1,
+          "doodad instance cap: 64 / bones, at least 1");
 }
 
 int main(int argc, char** argv)

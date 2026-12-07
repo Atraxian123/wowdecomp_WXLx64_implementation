@@ -845,6 +845,15 @@ void CGxDevice::ShaderConstantsClear() {
 // VERIFY: 4ce72d69 manual
 // OFFSET: 0x006833E0
 void CGxDevice::ShaderConstantsSet(EGxShTarget target, uint32_t index, const float* constants, uint32_t count) {
+    // WXL: s_shadowConstants has 256 registers and the device pointer lives right behind it: never write past c255.
+    if (index >= 256) {
+        return;
+    }
+
+    if (count > 256 - index) {
+        count = 256 - index;
+    }
+
     ShadowConstants& shadow = s_shadowConstants[target ? 0 : 1];
     float* dest = &shadow.constants[index * 4];
 

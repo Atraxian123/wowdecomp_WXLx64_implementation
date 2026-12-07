@@ -37,9 +37,9 @@ namespace wxl::modernm2
 
     constexpr uint32_t kMaxTxid = 128; // hard cap on the TXID entries kept per model (WXL_M2_MAX_TXID)
 
-    /// The client's vertex shader holds the bone palette from register 31, 3 registers per matrix:
-    /// (256 - 31) / 3 = 75 bones per draw.
-    constexpr uint32_t kMaxBonesPerDraw = 75;
+    /// The client's vertex shader holds the bone palette from register 31, 3 registers per matrix. The shadow matrices live
+    /// at c224..c235 (CShadowCache), so the palette stops at c223: (224 - 31) / 3 = 64 bones per draw.
+    constexpr uint32_t kMaxBonesPerDraw = 64;
 
     /// Per-model state, owned by CM2Shared::m_wxl (created and released by ModernM2.cpp). Created only for models
     /// that need it. The module keeps none of it: the numbers it needs come back through its result structs.
@@ -92,7 +92,7 @@ namespace wxl::modernm2
     /// Releases everything the model's state owns.
     void Destroy(CM2Shared* shared);
 
-    /// Instances of one batched doodad draw the bone palette can hold: 75 / bones per instance, at least 1.
+    /// Instances of one batched doodad draw the bone palette can hold: 64 / bones per instance, at least 1.
     inline uint32_t DoodadInstanceCap(uint32_t boneCount)
     {
         return boneCount ? (kMaxBonesPerDraw / boneCount ? kMaxBonesPerDraw / boneCount : 1u) : 0xFFFFFFFFu;

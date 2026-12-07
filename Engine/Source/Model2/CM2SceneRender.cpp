@@ -4,6 +4,7 @@
 #include <cstdint>
 #include "Engine/Source/Model2/ModernM2/ModernM2.h"
 #include "Engine/Source/Model2/CM2SceneRender.h"
+#include "Engine/Source/Model2/M2BoneRegisters.h"
 #include "Engine/Source/Gx/CGxBuf.h"
 #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
 #include "Engine/Source/Gx/Gx.h"
@@ -447,8 +448,15 @@ void CM2SceneRender::DrawBatch() {
 
     if (CShaderEffect::s_enableShaders && (this->m_curType != this->m_prevType || this->m_curModel != this->m_prevModel || this->m_curSkinSection->m_boneComboIndex != this->m_prevSkinSection->m_boneComboIndex)) {
         float* constants = g_theGxDevicePtr->ShaderConstantsLock(GxSh_Vertex) + 31 * 4;
+        uint32_t uploadedBones = 0;
 
         for (uint32_t i = 0; i < this->m_curSkinSection->m_boneCount; i++) {
+            if (!m2bones::BoneRegistersFit(uploadedBones)) {
+                m2bones::ReportOverflow(this->m_curModel->m_shared->m_fileNameWithoutPath, this->m_curSkinSection->m_boneCount, 1);
+                break;
+            }
+
+            uploadedBones++;
             const C44Matrix& bone = this->m_curModel->m_boneMatrices[this->m_data->m_boneCombos[i + this->m_curSkinSection->m_boneComboIndex]];
             constants[0] = bone.a0;
             constants[1] = bone.b0;
@@ -465,7 +473,7 @@ void CM2SceneRender::DrawBatch() {
             constants += 12;
         }
 
-        g_theGxDevicePtr->ShaderConstantsUnlock(GxSh_Vertex, 31, 3 * this->m_curSkinSection->m_boneCount);
+        g_theGxDevicePtr->ShaderConstantsUnlock(GxSh_Vertex, 31, 3 * uploadedBones);
     }
 
     if (this->m_curElement->m_flags & 4) {
@@ -643,7 +651,7 @@ void CM2SceneRender::DrawBatchDoodad(M2Element* elements, uint32_t* indices) {
         instances = total;
     }
 
-    // WXL: the vertex shader's bone palette holds 75 bones per draw; chunk the instances to fit it.
+    // WXL: the vertex shader's bone palette holds 64 bones per draw; chunk the instances to fit it.
     const uint32_t boneInstanceCap = wxl::modernm2::DoodadInstanceCap(this->m_curSkinSection->m_boneCount);
 
     if (instances > boneInstanceCap) {
@@ -674,6 +682,11 @@ void CM2SceneRender::DrawBatchDoodad(M2Element* elements, uint32_t* indices) {
                 CM2Model* model = elements[indices[done + n]].m_model;
 
                 for (uint32_t i = 0; i < this->m_curSkinSection->m_boneCount; i++) {
+                    if (!m2bones::BoneRegistersFit(registers)) {
+                        m2bones::ReportOverflow(model->m_shared->m_fileNameWithoutPath, this->m_curSkinSection->m_boneCount, instances);
+                        break;
+                    }
+
                     const C44Matrix& bone = model->m_boneMatrices[this->m_data->m_boneCombos[i + this->m_curSkinSection->m_boneComboIndex]];
                     constants[0] = bone.a0;
                     constants[1] = bone.b0;

@@ -1,0 +1,129 @@
+diff --git a/Engine/Source/Gx/CGxDevice/CGxDevice.cpp b/Engine/Source/Gx/CGxDevice/CGxDevice.cpp
+index 8c8a9cd..816929c 100644
+--- a/Engine/Source/Gx/CGxDevice/CGxDevice.cpp
++++ b/Engine/Source/Gx/CGxDevice/CGxDevice.cpp
+@@ -845,6 +845,15 @@ void CGxDevice::ShaderConstantsClear() {
+ // VERIFY: 4ce72d69 manual
+ // OFFSET: 0x006833E0
+ void CGxDevice::ShaderConstantsSet(EGxShTarget target, uint32_t index, const float* constants, uint32_t count) {
++    // WXL: s_shadowConstants has 256 registers and the device pointer lives right behind it: never write past c255.
++    if (index >= 256) {
++        return;
++    }
++
++    if (count > 256 - index) {
++        count = 256 - index;
++    }
++
+     ShadowConstants& shadow = s_shadowConstants[target ? 0 : 1];
+     float* dest = &shadow.constants[index * 4];
+ 
+diff --git a/Engine/Source/Model2/CM2SceneRender.cpp b/Engine/Source/Model2/CM2SceneRender.cpp
+index 2299e40..1da6999 100644
+--- a/Engine/Source/Model2/CM2SceneRender.cpp
++++ b/Engine/Source/Model2/CM2SceneRender.cpp
+@@ -4,6 +4,7 @@
+ #include <cstdint>
+ #include "Engine/Source/Model2/ModernM2/ModernM2.h"
+ #include "Engine/Source/Model2/CM2SceneRender.h"
++#include "Engine/Source/Model2/M2BoneRegisters.h"
+ #include "Engine/Source/Gx/CGxBuf.h"
+ #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
+ #include "Engine/Source/Gx/Gx.h"
+@@ -447,8 +448,15 @@ void CM2SceneRender::DrawBatch() {
+ 
+     if (CShaderEffect::s_enableShaders && (this->m_curType != this->m_prevType || this->m_curModel != this->m_prevModel || this->m_curSkinSection->m_boneComboIndex != this->m_prevSkinSection->m_boneComboIndex)) {
+         float* constants = g_theGxDevicePtr->ShaderConstantsLock(GxSh_Vertex) + 31 * 4;
++        uint32_t uploadedBones = 0;
+ 
+         for (uint32_t i = 0; i < this->m_curSkinSection->m_boneCount; i++) {
++            if (!m2bones::BoneRegistersFit(uploadedBones)) {
++                m2bones::ReportOverflow(this->m_curModel->m_shared->m_fileNameWithoutPath, this->m_curSkinSection->m_boneCount, 1);
++                break;
++            }
++
++            uploadedBones++;
+             const C44Matrix& bone = this->m_curModel->m_boneMatrices[this->m_data->m_boneCombos[i + this->m_curSkinSection->m_boneComboIndex]];
+             constants[0] = bone.a0;
+             constants[1] = bone.b0;
+@@ -465,7 +473,7 @@ void CM2SceneRender::DrawBatch() {
+             constants += 12;
+         }
+ 
+-        g_theGxDevicePtr->ShaderConstantsUnlock(GxSh_Vertex, 31, 3 * this->m_curSkinSection->m_boneCount);
++        g_theGxDevicePtr->ShaderConstantsUnlock(GxSh_Vertex, 31, 3 * uploadedBones);
+     }
+ 
+     if (this->m_curElement->m_flags & 4) {
+@@ -674,6 +682,11 @@ void CM2SceneRender::DrawBatchDoodad(M2Element* elements, uint32_t* indices) {
+                 CM2Model* model = elements[indices[done + n]].m_model;
+ 
+                 for (uint32_t i = 0; i < this->m_curSkinSection->m_boneCount; i++) {
++                    if (!m2bones::BoneRegistersFit(registers)) {
++                        m2bones::ReportOverflow(model->m_shared->m_fileNameWithoutPath, this->m_curSkinSection->m_boneCount, instances);
++                        break;
++                    }
++
+                     const C44Matrix& bone = model->m_boneMatrices[this->m_data->m_boneCombos[i + this->m_curSkinSection->m_boneComboIndex]];
+                     constants[0] = bone.a0;
+                     constants[1] = bone.b0;
+diff --git a/Engine/Source/Model2/M2BoneRegisters.h b/Engine/Source/Model2/M2BoneRegisters.h
+new file mode 100644
+index 0000000..db34107
+--- /dev/null
++++ b/Engine/Source/Model2/M2BoneRegisters.h
+@@ -0,0 +1,30 @@
++#pragma once
++
++#include <cstdint>
++#include "Engine/Source/WXL/Log.h"
++
++// WXL: M2 bone palette limits.
++// The vertex shader constants are c0..c255 (CGxDevice::s_shadowConstants[1], 256 float4) and the bone palette starts at c31 with
++// 3 registers per bone, so at most (256 - 31) / 3 = 75 bones fit per upload. The shadow array is a plain static with no bounds
++// check and the device pointer sits right behind it, so a palette that runs past c255 silently overwrites g_theGxDevicePtr
++// (crash in CGxDevice::PoolCreate / BufCreate some draws later). Every palette upload checks BoneRegistersFit() first.
++namespace m2bones
++{
++    constexpr uint32_t kFirstRegister = 31;
++    constexpr uint32_t kRegisterLimit = 256;
++    constexpr uint32_t kRegistersPerBone = 3;
++
++    /// True if one more bone still fits after `bonesWritten` bones (counted over every instance of the upload).
++    inline bool BoneRegistersFit(uint32_t bonesWritten)
++    {
++        return kFirstRegister + kRegistersPerBone * (bonesWritten + 1) <= kRegisterLimit;
++    }
++
++    inline void ReportOverflow(const char* model, uint32_t sectionBones, uint32_t instances)
++    {
++        if (wxl::LogThrottle("m2.bonepalette")) {
++            wxl::Log("[M2] bone palette does not fit the vertex constants: model=%s section bones=%u instances=%u, limit %u bones per draw; extra bones dropped (the skin finalize bone-budget split should keep sections under it)",
++                     model ? model : "?", sectionBones, instances, (kRegisterLimit - kFirstRegister) / kRegistersPerBone);
++        }
++    }
++}
+diff --git a/Engine/Source/Model2/M2Model.cpp b/Engine/Source/Model2/M2Model.cpp
+index 1793b8c..ff418a4 100644
+--- a/Engine/Source/Model2/M2Model.cpp
++++ b/Engine/Source/Model2/M2Model.cpp
+@@ -13,6 +13,7 @@
+ #endif
+ #include "Engine/Source/Model2/ModernM2/ModernM2.h"
+ #include "Engine/Source/Model2/M2Model.h"
++#include "Engine/Source/Model2/M2BoneRegisters.h"
+ #include "Engine/Source/Base/Handle.h"
+ #include "Engine/Source/Base/ObjectAlloc.h"
+ #include "Engine/Source/Base/SIMD.h"
+@@ -2989,6 +2990,11 @@ void CM2Model::RenderBatchShadowMap(int32_t untextured, M2Batch* batch, const CM
+                 CM2Model* model = list.m_batches[done + index + n].m_model;
+ 
+                 for (uint32_t i = 0; i < section->m_boneCount; i++) {
++                    if (!m2bones::BoneRegistersFit(registers)) {
++                        m2bones::ReportOverflow(this->m_shared->m_fileNameWithoutPath, section->m_boneCount, instances);
++                        break;
++                    }
++
+                     const C44Matrix& bone = model->m_boneMatrices[this->m_shared->m_data->m_boneCombos[i + section->m_boneComboIndex]];
+                     constants[0] = bone.a0;
+                     constants[1] = bone.b0;
