@@ -390,6 +390,7 @@ models loaded afterwards for the blend keys.
 Shader23=1                 ; 1 = WMO materials of "shader 23" (listed in a <root>.s23 sidecar beside the root WMO: up to four blended layers, UV sets and weights) draw as a layer blend
 Shader23SinglePass=1       ; 1 = one draw per batch (pixel shader blends the layers) instead of one per layer
 Shader23SinglePassGuard=1  ; 1 = an exception inside the single pass is logged and falls back to the per-layer draw instead of crashing
+Shader23GpuLighting=1      ; 1 = the outdoor sun lighting of the single pass is done by the device (fixed-function light 0, as the stock path with shaders off); 0 = on the CPU (NumWMOSpecialS23 slots)
 Shader23Debug=0            ; 1 = also log buffer creation and the first draws
 NumWMOSpecialS23=2         ; 1..256 placement orientations of one group lit with the persistent outdoor-lighting path
 Shader23IdleMs=20000       ; a group's GPU buffers not drawn for this long are freed (0 = never; 1000..3600000)
@@ -399,6 +400,16 @@ GroupClusters=1            ; 1 = "<root>_csN" groups (split off by converters) a
 [World]
 DoodadListEarlyOut=0       ; 1 = stock behaviour: stop walking a chunk's size-sorted doodad list at the first one too small
 ```
+
+**Device sun lighting of the single pass** (`Shader23GpuLighting=1`): the outdoor groups of the single pass used to be lit on the CPU (`LitSlot`: per placement orientation `saturate(baked + 0x7F/255 * (ambient + sunDiffuse * max(0, N.L)))`, refilled when the sun moved,
+within a per-frame vertex budget) because the per-layer path keeps the layer weight in the vertex alpha, which device lighting would overwrite. The single pass has the weights in texture coordinates 4 and 5 and an alpha of 1, so
+`DrawSinglePass(gpuLit)` now binds a static position+normal buffer (`PosNormalBuffer`, the stock PN layout, so still three streams) and the static baked colours (`BaseColorBuffer`), and `ApplyDeviceSun` sets what the stock fixed-function
+`SetLighting` mode 1 sets: `GxRs_ColorMaterial` 2 (vertex colour = emissive), material diffuse `0xFF7F7F7F`, light 0 = the day/night sun with `m_light1` ambient and diffuse. The device computes the same formula per vertex, with the group's world matrix
+applied to the normals (`GxRs_NormalizeNormals` on, a placement can be scaled). The pixel shader and the fixed-function fog are unchanged. `CMapObj::s_lightingMode` is reset so the stock path sets its own light afterwards. If the batch cannot be drawn this way
+(no normals, no device buffer, an exception) the CPU lit path runs as before; the per-layer path is still CPU lit.
+
+
+**Sampling profiler** (`[Profiler] Enabled=1`, off by default): a helper thread suspends the main (render) thread for a few microseconds `IntervalMs` (default 2) apart, walks its stack and every `ReportSeconds` (default 10) writes a report to `WXL.log`, category `PROFILER`: the share of own time by module (client / d3d9 and the GPU driver / ntdll waits), then the `TopCount` (25) hottest functions by own time (`self`) and including their callees (`incl`), each as `module+0xOffset` of the function start. The client has no symbols; resolve the offsets against the exe (its `.pdata` gives the function bounds). `StackDepth` (32) is how many frames are walked per sample. Costs about 1% of the main thread; x64 MSVC builds only.
 
 The WMO patches also draw blended batches after the opaque ones (without writing depth), honour a material's own blend mode inside the
 transparency range of the batch list, and no longer hide later doodads of a chunk while an earlier doodad's model is still streaming in.

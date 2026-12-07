@@ -1,6 +1,7 @@
 #include "Engine/Source/WXL/WXL.h"
 #include "Engine/Source/WXL/Crash.h"
 #include "Engine/Source/WXL/Log.h"
+#include "Engine/Source/WXL/Profiler.h"
 
 namespace wxl
 {
@@ -8,6 +9,7 @@ namespace wxl
     {
         wxl::Log("InitModules: WXL core starting (event bus, storage layer, BLP transform)");
         wxl::InstallCrashLogger();
+        wxl::profiler::Start(); // [Profiler] Enabled=1 in WXLSetup.ini: samples this (the main) thread
         // In-tree modules are constructed here, e.g. equip extension:
         //     static wxl::scripts::equipextension::EquipExtension s_equip;
     }

@@ -116,12 +116,13 @@ namespace wxl::shader23
         LayerVB vb[16][S23_LAYERS];       // [layer mask][layer], built when first drawn with constant colours
         LayerVB blendGeom[16];            // [layer mask]: single pass UV sets + weights (BlendTexVertex), static
         LayerVB blendPos;                 // single pass: positions, static, shared by every layer mask
+        LayerVB posNormal;                // single pass lit by the device: positions and normals (the stock PN layout), static
         LayerVB baseColors;               // single pass: baked colours (alpha 1) for indoor groups / unlit materials, static
         uint32_t lastUsedMs = 0;          // last time one of the vb buffers was drawn (see Find: unused ones are freed)
 
-        std::vector<LitSlot> slot;        // outdoor lighting per placement orientation, NumWMOSpecialS23 of them
-
-        GroupData() : slot(NumLitSlots()) {}
+        // Outdoor lighting per placement orientation, NumWMOSpecialS23 of them. Created the first time a batch is lit on the CPU
+        // (AcquireLitSlot): with [WMO] Shader23GpuLighting=1 no group ever needs them (a LitSlot is about 2 KB, 256 of them half a MB).
+        std::vector<LitSlot> slot;
     };
 
     // One root WMO's sidecar. The file is read by the async file queue; the root is only used once `ready`.
@@ -482,6 +483,7 @@ namespace wxl::shader23
 
             FreeVB(gd.baseColors);
             FreeVB(gd.blendPos);
+            FreeVB(gd.posNormal);
 
             for (LitSlot& slot : gd.slot) {
                 FreeSlotBuffers(slot);
@@ -745,6 +747,10 @@ namespace wxl::shader23
         {
             const int32_t frame = g_theGxDevicePtr->m_frameCount;
             LitSlot* slot = nullptr;
+
+            if (gd.slot.empty()) {
+                gd.slot.resize(NumLitSlots());
+            }
 
             for (LitSlot& s : gd.slot) {
                 if (s.used && std::memcmp(s.rotKey, ls.rotKey, sizeof(s.rotKey)) == 0) {
@@ -1138,15 +1144,123 @@ namespace wxl::shader23
             return vb.buf;
         }
 
+        // Positions and normals interleaved (the stock PN layout: 24 bytes per vertex), for a single pass the device lights. Needs the group's
+        // normals for every stored vertex (the `lit` test of the caller checks it).
+        struct PosNormal
+        {
+            C3Vector p;
+            C3Vector n;
+        };
+
+        CGxBuf* PosNormalBuffer(GroupData& gd, const CMapObjGroup* group)
+        {
+            LayerVB& vb = gd.posNormal;
+            const uint32_t total = gd.first + gd.count;
+            Mark("PosNormalBuffer", gd.first, gd.count, 0, &vb);
+
+            if (!group->m_vertexList || group->m_vertexListCount < static_cast<int32_t>(total) || !group->m_normalList || group->m_normalListCount < static_cast<int32_t>(total)) {
+                return nullptr;
+            }
+
+            if (!vb.buf) {
+                const uint32_t bytes = total * static_cast<uint32_t>(sizeof(PosNormal));
+                vb.dev = g_theGxDevicePtr;
+                vb.pool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Static, static_cast<int32_t>(bytes + 4096), GxPoolHintBit_Unk3, "S23_posn");
+
+                if (!vb.pool) {
+                    return nullptr;
+                }
+
+                vb.buf = g_theGxDevicePtr->BufCreate(vb.pool, sizeof(PosNormal), total, 0);
+
+                if (!vb.buf) {
+                    wxl::Log("[Shader23] PosNormalBuffer: BufCreate failed (%u vertices)", total);
+                    FreeVB(vb);
+                    return nullptr;
+                }
+            }
+
+            gd.lastUsedMs = s_now;
+
+            if (!vb.buf->m_hasData || !vb.buf->m_valid) {
+                PosNormal* v = reinterpret_cast<PosNormal*>(g_theGxDevicePtr->BufLock(vb.buf));
+                Mark("PosNormalBuffer:locked", gd.first, total, 0, v);
+
+                if (!v) {
+                    return nullptr;
+                }
+
+                for (uint32_t i = gd.first; i < total; i++) {
+                    v[i].p = group->m_vertexList[i];
+                    v[i].n = group->m_normalList[i];
+                }
+
+                g_theGxDevicePtr->BufUnlock(vb.buf, 0);
+                vb.buf->m_hasData = 1;
+                vb.buf->m_valid = 1;
+            }
+
+            return vb.buf;
+        }
+
+        // [WMO] Shader23GpuLighting (default on): the outdoor sun lighting of the single pass is done by the device (fixed-function lights), the way the
+        // stock path lights a WMO when shaders are off, instead of on the CPU into per orientation colour buffers (LitSlot).
+        bool GpuLightingEnabled()
+        {
+            static const bool enabled = wxl::ini::GetBool("WMO", "Shader23GpuLighting", true);
+            return enabled;
+        }
+
+        // The stock "mode 1" lighting (CMapObjGroup::SetLighting, the fixed-function branch) for one draw: the vertex colour is the emissive term,
+        // the material is 0x7F7F7F, light 0 is the day/night sun with the group's ambient and diffuse. D3D then computes
+        //   saturate(vertex colour + 0x7F/255 * (ambient + sunDiffuse * max(0, N.L)))
+        // per vertex, which is what LightRange computes on the CPU. The vertex alpha comes out as the material's (1).
+        void ApplyDeviceSun()
+        {
+            DayNight::DNInfo* info = DayNight::GetInfo();
+            const float k = 0.0039215689f;
+            C3Vector diffuse(info->m_light1.m_diffuse.r * k, info->m_light1.m_diffuse.g * k, info->m_light1.m_diffuse.b * k);
+            C3Vector ambient(info->m_light1.m_ambient.r * k, info->m_light1.m_ambient.g * k, info->m_light1.m_ambient.b * k);
+
+            g_theGxDevicePtr->RsSet(GxRs_ColorMaterial, static_cast<int32_t>(2));
+            g_theGxDevicePtr->RsSet(GxRs_MatDiffuse, static_cast<int32_t>(0xFF7F7F7F));
+            g_theGxDevicePtr->RsSet(GxRs_NormalizeNormals, 1);                  // a placement can carry a scale
+            g_theGxDevicePtr->RsSet(GxRs_Lighting, 1);
+
+            CM2Light* light = &CMap::s_mapLight->m_light;
+
+            // The device only marks light 0 dirty when a value changed (CGxApiLight::operator=), so setting it again costs no D3D call, but
+            // building and copying the light for every batch is still work. Most batches find light 0 already holding this sun: skip then.
+            const CGxApiLight& deviceLight = g_theGxDevicePtr->m_lights[0];
+            const bool sunAlreadySet = deviceLight.m_enable != 0 && deviceLight.m_dir.w == 0.0f
+                && deviceLight.m_dir.x == light->m_dir.x && deviceLight.m_dir.y == light->m_dir.y && deviceLight.m_dir.z == light->m_dir.z
+                && deviceLight.m_dirColor.x == diffuse.x && deviceLight.m_dirColor.y == diffuse.y && deviceLight.m_dirColor.z == diffuse.z
+                && deviceLight.m_ambColor.x == ambient.x && deviceLight.m_ambColor.y == ambient.y && deviceLight.m_ambColor.z == ambient.z;
+
+            if (!sunAlreadySet) {
+                const C3Vector dirColor = light->m_dirColor;
+                const C3Vector ambColor = light->m_ambColor;
+                light->m_dirColor = diffuse;
+                light->m_ambColor = ambient;
+                light->GxLightSet(0);
+                light->m_dirColor = dirColor;
+                light->m_ambColor = ambColor;
+            }
+
+            // the stock path caches the mode it last set; light 0 holds mode 1 now, so make the next SetLighting set its own
+            CMapObj::s_lightingMode = -1;
+        }
+
         void RestoreFixedFunction();
 
         // The single pass draw of one batch. Returns false (nothing drawn, no render state left behind) when it cannot be used, so
         // the caller falls back to the per layer draw.
-        bool DrawSinglePass(GroupData& gd, const CMapObjGroup* group, uint32_t mask, bool lit, LitSlot* slot, CGxTex* const* gxTex, CGxShader* blend, CGxBatch& draw)
+        bool DrawSinglePass(GroupData& gd, const CMapObjGroup* group, uint32_t mask, bool lit, bool gpuLit, LitSlot* slot, CGxTex* const* gxTex, CGxShader* blend, CGxBatch& draw)
         {
-            CGxBuf* pos = BlendPositions(gd, group);
+            // gpuLit: positions + normals and the static baked colours, lit by the device; else positions and the CPU lit (or constant) colours
+            CGxBuf* pos = gpuLit ? PosNormalBuffer(gd, group) : BlendPositions(gd, group);
             CGxBuf* geom = pos ? BlendGeometry(gd, group, mask) : nullptr;
-            CGxBuf* col = geom ? (lit ? LitColorBuffer(gd, *slot) : BaseColorBuffer(gd, group)) : nullptr;
+            CGxBuf* col = geom ? ((lit && !gpuLit) ? LitColorBuffer(gd, *slot) : BaseColorBuffer(gd, group)) : nullptr;
 
             if (!pos || !geom || !col) {
                 return false;
@@ -1195,6 +1309,10 @@ namespace wxl::shader23
             // streams by the first attribute that uses a buffer, in attribute order, which is what keeps the declaration ordered by stream.
             const uint32_t texStride = static_cast<uint32_t>(sizeof(BlendTexVertex));
             const CGxVertexAttrib posAttrib = { GxVA_Position, 4, 0, static_cast<uint32_t>(sizeof(C3Vector)) };
+            const CGxVertexAttrib posNormalAttribs[2] = {
+                { GxVA_Position, 4, static_cast<uint32_t>(offsetof(PosNormal, p)), static_cast<uint32_t>(sizeof(PosNormal)) },
+                { GxVA_Normal, 4, static_cast<uint32_t>(offsetof(PosNormal, n)), static_cast<uint32_t>(sizeof(PosNormal)) }
+            };
             const CGxVertexAttrib colorAttrib = { GxVA_Color0, 0, 0, static_cast<uint32_t>(sizeof(CImVector)) };
             const CGxVertexAttrib texAttribs[6] = {
                 { GxVA_TexCoord0, 3, static_cast<uint32_t>(offsetof(BlendTexVertex, uv)), texStride },
@@ -1206,15 +1324,23 @@ namespace wxl::shader23
             };
 
             Mark("SP:format", 0, 0, 0, geom);
-            g_theGxDevicePtr->PrimVertexFormat(pos, &posAttrib, 1);
+            g_theGxDevicePtr->PrimVertexFormat(pos, gpuLit ? posNormalAttribs : &posAttrib, gpuLit ? 2 : 1);
             g_theGxDevicePtr->PrimVertexFormat(col, &colorAttrib, 1);
             g_theGxDevicePtr->PrimVertexFormat(geom, texAttribs, 6);
-            g_theGxDevicePtr->PrimVertexMask((1u << GxVA_Position) | (1u << GxVA_Color0) | (0x3Fu << GxVA_TexCoord0));
+            g_theGxDevicePtr->PrimVertexMask((1u << GxVA_Position) | (gpuLit ? (1u << GxVA_Normal) : 0u) | (1u << GxVA_Color0) | (0x3Fu << GxVA_TexCoord0));
+
+            if (gpuLit) {
+                ApplyDeviceSun();
+            }
 
             Mark("SP:draw", static_cast<uint32_t>(draw.m_start), static_cast<uint32_t>(draw.m_count), static_cast<uint32_t>(draw.m_maxIndex), col);
             wxl::gx::SetVertexDeclRejected(false);
             g_theGxDevicePtr->Draw(&draw, 1);
             Mark("SP:done");
+
+            if (gpuLit) {
+                g_theGxDevicePtr->RsSet(GxRs_Lighting, 0); // the rest of the batch's state is popped by the caller
+            }
 
             // The device skips a draw whose vertex declaration D3D9 refused. That is the self test of this layout: nothing was
             // drawn, so switch the single pass off for the session and let the caller draw this batch the per layer way.
@@ -1228,7 +1354,7 @@ namespace wxl::shader23
             }
 
             if (DebugOn() && wxl::LogThrottle("s23.sp.draw", 16, 5000)) {
-                wxl::Log("[Shader23] single pass draw: mask=%u lit=%d indices=%u..+%u vertices=%u..%u", mask, lit ? 1 : 0, static_cast<uint32_t>(draw.m_start),
+                wxl::Log("[Shader23] single pass draw: mask=%u lit=%d (%s) indices=%u..+%u vertices=%u..%u", mask, lit ? 1 : 0, gpuLit ? "device lighting" : "colours from the CPU", static_cast<uint32_t>(draw.m_start),
                          static_cast<uint32_t>(draw.m_count), static_cast<uint32_t>(draw.m_minIndex), static_cast<uint32_t>(draw.m_maxIndex));
             }
 
@@ -1238,6 +1364,7 @@ namespace wxl::shader23
         // Back to the fixed-function state the per layer path expects, after the single pass was abandoned half way.
         void RestoreFixedFunction()
         {
+            g_theGxDevicePtr->RsSet(GxRs_Lighting, 0);
             g_theGxDevicePtr->RsSet(GxRs_PixelShader, static_cast<void*>(nullptr));
             g_theGxDevicePtr->RsSet(GxRs_Texture1, static_cast<void*>(nullptr));
             g_theGxDevicePtr->RsSet(GxRs_Texture2, static_cast<void*>(nullptr));
@@ -1264,12 +1391,12 @@ namespace wxl::shader23
             return enabled;
         }
 
-        bool GuardedSinglePass(GroupData& gd, const CMapObjGroup* group, uint32_t mask, bool lit, LitSlot* slot, CGxTex* const* gxTex, CGxShader* blend, CGxBatch& draw)
+        bool GuardedSinglePass(GroupData& gd, const CMapObjGroup* group, uint32_t mask, bool lit, bool gpuLit, LitSlot* slot, CGxTex* const* gxTex, CGxShader* blend, CGxBatch& draw)
         {
 #ifdef _MSC_VER
             if (SinglePassGuardEnabled()) {
                 __try {
-                    return DrawSinglePass(gd, group, mask, lit, slot, gxTex, blend, draw);
+                    return DrawSinglePass(gd, group, mask, lit, gpuLit, slot, gxTex, blend, draw);
                 } __except (SinglePassFilter(GetExceptionCode(), GetExceptionInformation())) {
                     s_faulted = true;
                     s_blendShader = nullptr;
@@ -1278,7 +1405,7 @@ namespace wxl::shader23
                 }
             }
 #endif
-            return DrawSinglePass(gd, group, mask, lit, slot, gxTex, blend, draw);
+            return DrawSinglePass(gd, group, mask, lit, gpuLit, slot, gxTex, blend, draw);
         }
 
         void AsyncFailedCallback(CAsyncObject* object)
@@ -1547,11 +1674,28 @@ namespace wxl::shader23
         const uint32_t rangeCount = static_cast<uint32_t>(batch.m_vertexEnd) - firstVertex + 1;
         bool firstLayer = true;
 
+        // Single pass, outdoor, [WMO] Shader23GpuLighting: the device lights the batch (positions + normals + the static baked colours), so no per
+        // orientation colour buffers are built and nothing is refilled when the sun moves. If it cannot be drawn this way the CPU lit path below runs.
+        bool drawn = false;
+        CGxShader* blend = BlendShader();
+
+        if (blend && lit && GpuLightingEnabled()) {
+            Mark("DrawBatch:gpu", mask, gd.first, gd.count, group);
+            drawn = GuardedSinglePass(gd, group, mask, true, true, nullptr, gxTex, blend, draw);
+
+            static bool said = false;
+
+            if (drawn && !said) {
+                said = true;
+                wxl::Log("[Shader23] outdoor WMO sun lighting is done by the device (single pass); [WMO] Shader23GpuLighting=0 goes back to the CPU lit colours");
+            }
+        }
+
         // outdoor: lit colours for this placement orientation (rebuilt only when the light changed); only the alpha differs
         // per layer. With no free slot (more orientations than slots in one frame) just this batch is lit and streamed.
         LitSlot* slot = nullptr;
 
-        if (lit) {
+        if (lit && !drawn) {
             LightState ls;
             ComputeLightState(ls);
             const std::vector<CImVector>& baked = LayerColors(gd, group, mask, 0); // the group's baked colours (alpha unused)
@@ -1570,12 +1714,9 @@ namespace wxl::shader23
 
         // Single pass: one draw for the whole batch, the pixel shader blends the layers. Needs the shader, the batch's
         // geometry stream and a colour stream; otherwise (or with the caps missing) the layer loop below draws it.
-        bool drawn = false;
-        CGxShader* blend = BlendShader();
-
-        if (blend && (!lit || slot)) {
+        if (!drawn && blend && (!lit || slot)) {
             Mark("DrawBatch", mask, gd.first, gd.count, group);
-            drawn = GuardedSinglePass(gd, group, mask, lit, slot, gxTex, blend, draw);
+            drawn = GuardedSinglePass(gd, group, mask, lit, false, slot, gxTex, blend, draw);
         }
 
         for (uint32_t k = 0; k < S23_LAYERS && !drawn; k++) {

@@ -1,0 +1,487 @@
+diff --git a/Engine/Source/WXL/Profiler.cpp b/Engine/Source/WXL/Profiler.cpp
+new file mode 100644
+index 0000000..3cf2b5e
+--- /dev/null
++++ b/Engine/Source/WXL/Profiler.cpp
+@@ -0,0 +1,358 @@
++// WXL: opt-in sampling profiler of the main thread. See Profiler.h.
++
++#include "Engine/Source/WXL/Profiler.h"
++
++#include "Engine/Source/WXL/Ini.h"
++#include "Engine/Source/WXL/Log.h"
++
++#if defined(_WIN64) && defined(_MSC_VER)
++
++#include <windows.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
++#endif
++
++namespace wxl::profiler
++{
++    namespace
++    {
++        constexpr uint32_t kTableSize = 1u << 14; // distinct functions seen in one report window
++        constexpr uint32_t kMaxDepth = 48;
++
++        struct Entry
++        {
++            uint64_t function; // start address of the function, 0 = free slot
++            uint32_t self;     // samples whose innermost frame was this function
++            uint32_t incl;     // samples with this function anywhere on the stack
++        };
++
++        struct Settings
++        {
++            uint32_t intervalMs = 2;
++            uint32_t reportSeconds = 10;
++            uint32_t topCount = 25;
++            uint32_t depth = 32;
++        };
++
++        Entry g_table[kTableSize];
++        uint32_t g_entries = 0;
++        uint32_t g_samples = 0;
++        uint32_t g_noStack = 0;
++        uint32_t g_overflow = 0;
++        HANDLE g_target = nullptr;
++        Settings g_cfg;
++
++        Entry* Slot(uint64_t function)
++        {
++            uint32_t i = (static_cast<uint32_t>(function ^ (function >> 17)) * 2654435761u) >> (32 - 14);
++
++            for (uint32_t probe = 0; probe < kTableSize; probe++, i = (i + 1) & (kTableSize - 1)) {
++                Entry& e = g_table[i];
++
++                if (e.function == function) {
++                    return &e;
++                }
++
++                if (!e.function) {
++                    if (g_entries >= kTableSize / 4 * 3) {
++                        return nullptr;
++                    }
++
++                    e.function = function;
++                    g_entries++;
++                    return &e;
++                }
++            }
++
++            return nullptr;
++        }
++
++        void Record(const uint64_t* frames, uint32_t count)
++        {
++            g_samples++;
++
++            if (!count) {
++                g_noStack++;
++                return;
++            }
++
++            for (uint32_t k = 0; k < count; k++) {
++                bool seen = false;
++
++                for (uint32_t j = 0; j < k && !seen; j++) {
++                    seen = frames[j] == frames[k]; // recursion: count a function once per sample
++                }
++
++                if (seen) {
++                    continue;
++                }
++
++                Entry* e = Slot(frames[k]);
++
++                if (!e) {
++                    g_overflow++;
++                    continue;
++                }
++
++                e->incl++;
++
++                if (k == 0) {
++                    e->self++;
++                }
++            }
++        }
++
++        void ResetWindow()
++        {
++            std::memset(g_table, 0, sizeof(g_table));
++            g_entries = 0;
++            g_samples = 0;
++            g_noStack = 0;
++            g_overflow = 0;
++        }
++
++        // Walks the stack of a suspended thread: the function start of every frame, innermost first. Plain pointer reads, no allocation
++        // and no logging (the suspended thread may hold the heap or log lock).
++        uint32_t Walk(CONTEXT ctx, uint64_t* frames)
++        {
++            UNWIND_HISTORY_TABLE history;
++            std::memset(&history, 0, sizeof(history));
++            uint32_t n = 0;
++
++            while (n < g_cfg.depth && n < kMaxDepth) {
++                const DWORD64 pc = ctx.Rip;
++
++                if (!pc || !ctx.Rsp) {
++                    break;
++                }
++
++                DWORD64 base = 0;
++                PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(n ? pc - 1 : pc, &base, &history);
++
++                if (!entry) {
++                    // no unwind data: a leaf function, its return address is on top of the stack
++                    frames[n++] = pc;
++                    ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
++                    ctx.Rsp += 8;
++                    continue;
++                }
++
++                frames[n++] = base + entry->BeginAddress;
++                PVOID handlerData = nullptr;
++                DWORD64 establisher = 0;
++                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, entry, &ctx, &handlerData, &establisher, nullptr);
++            }
++
++            return n;
++        }
++
++        uint32_t SampleOnce(uint64_t* frames)
++        {
++            if (SuspendThread(g_target) == static_cast<DWORD>(-1)) {
++                return 0;
++            }
++
++            uint32_t n = 0;
++            CONTEXT ctx;
++            std::memset(&ctx, 0, sizeof(ctx));
++            ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
++
++            if (GetThreadContext(g_target, &ctx)) {
++                __try {
++                    n = Walk(ctx, frames);
++                } __except (EXCEPTION_EXECUTE_HANDLER) {
++                    n = 0;
++                }
++            }
++
++            ResumeThread(g_target);
++            return n;
++        }
++
++        struct Row
++        {
++            uint64_t function;
++            uint64_t rva;
++            uint32_t self;
++            uint32_t incl;
++            char module[40];
++        };
++
++        void Resolve(Row& row)
++        {
++            HMODULE module = nullptr;
++
++            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(row.function), &module) && module) {
++                char path[MAX_PATH] = {};
++                GetModuleFileNameA(module, path, MAX_PATH);
++                const char* slash = std::strrchr(path, '\\');
++                std::snprintf(row.module, sizeof(row.module), "%s", slash ? slash + 1 : path);
++                row.rva = row.function - reinterpret_cast<uint64_t>(module);
++            } else {
++                std::snprintf(row.module, sizeof(row.module), "(no module)");
++                row.rva = row.function;
++            }
++        }
++
++        void Report()
++        {
++            std::vector<Row> rows;
++            rows.reserve(g_entries);
++
++            for (uint32_t i = 0; i < kTableSize; i++) {
++                if (g_table[i].function) {
++                    Row row = {};
++                    row.function = g_table[i].function;
++                    row.self = g_table[i].self;
++                    row.incl = g_table[i].incl;
++                    Resolve(row);
++                    rows.push_back(row);
++                }
++            }
++
++            const double total = g_samples ? static_cast<double>(g_samples) : 1.0;
++            wxl::LogCat("PROFILER", "---- %u samples in %u s (every %u ms), %u without a stack, %u functions, %u dropped (table full) ----",
++                        g_samples, g_cfg.reportSeconds, g_cfg.intervalMs, g_noStack, g_entries, g_overflow);
++
++            // own time by module: client, d3d9 / driver, ntdll waits...
++            struct ModuleTotal
++            {
++                char name[40];
++                uint32_t self;
++            };
++
++            std::vector<ModuleTotal> modules;
++
++            for (const Row& row : rows) {
++                if (!row.self) {
++                    continue;
++                }
++
++                bool found = false;
++
++                for (ModuleTotal& m : modules) {
++                    if (std::strcmp(m.name, row.module) == 0) {
++                        m.self += row.self;
++                        found = true;
++                        break;
++                    }
++                }
++
++                if (!found) {
++                    ModuleTotal m = {};
++                    std::snprintf(m.name, sizeof(m.name), "%s", row.module);
++                    m.self = row.self;
++                    modules.push_back(m);
++                }
++            }
++
++            std::sort(modules.begin(), modules.end(), [](const ModuleTotal& a, const ModuleTotal& b) { return a.self > b.self; });
++
++            for (size_t i = 0; i < modules.size() && i < 8; i++) {
++                wxl::LogCat("PROFILER", "module  self %5.1f%%  %s", 100.0 * modules[i].self / total, modules[i].name);
++            }
++
++            std::vector<uint32_t> order(rows.size());
++
++            for (uint32_t i = 0; i < order.size(); i++) {
++                order[i] = i;
++            }
++
++            const size_t top = std::min<size_t>(g_cfg.topCount, rows.size());
++
++            std::partial_sort(order.begin(), order.begin() + top, order.end(), [&](uint32_t a, uint32_t b) { return rows[a].self > rows[b].self; });
++
++            for (size_t i = 0; i < top; i++) {
++                const Row& r = rows[order[i]];
++                wxl::LogCat("PROFILER", "self %2u  %5.1f%%  incl %5.1f%%  %s+0x%llX", static_cast<unsigned>(i + 1), 100.0 * r.self / total, 100.0 * r.incl / total, r.module, static_cast<unsigned long long>(r.rva));
++            }
++
++            std::partial_sort(order.begin(), order.begin() + top, order.end(), [&](uint32_t a, uint32_t b) { return rows[a].incl > rows[b].incl; });
++
++            for (size_t i = 0; i < top; i++) {
++                const Row& r = rows[order[i]];
++                wxl::LogCat("PROFILER", "incl %2u  %5.1f%%  self %5.1f%%  %s+0x%llX", static_cast<unsigned>(i + 1), 100.0 * r.incl / total, 100.0 * r.self / total, r.module, static_cast<unsigned long long>(r.rva));
++            }
++        }
++
++        DWORD WINAPI SamplerMain(LPVOID)
++        {
++            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); // keeps the sampling regular; each sample only holds the main thread for microseconds
++            HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
++            uint64_t frames[kMaxDepth];
++            ULONGLONG nextReport = GetTickCount64() + static_cast<ULONGLONG>(g_cfg.reportSeconds) * 1000;
++
++            for (;;) {
++                if (timer) {
++                    LARGE_INTEGER due;
++                    due.QuadPart = -static_cast<LONGLONG>(g_cfg.intervalMs) * 10000;
++                    SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
++                    WaitForSingleObject(timer, INFINITE);
++                } else {
++                    Sleep(g_cfg.intervalMs);
++                }
++
++                Record(frames, SampleOnce(frames));
++
++                if (GetTickCount64() >= nextReport) {
++                    Report();
++                    ResetWindow();
++                    nextReport = GetTickCount64() + static_cast<ULONGLONG>(g_cfg.reportSeconds) * 1000;
++                }
++            }
++
++            return 0;
++        }
++
++        uint32_t Clamped(const char* key, int fallback, int lo, int hi)
++        {
++            const int v = wxl::ini::GetInt("Profiler", key, fallback);
++            return static_cast<uint32_t>(v < lo ? lo : (v > hi ? hi : v));
++        }
++    }
++
++    void Start()
++    {
++        if (!wxl::ini::GetBool("Profiler", "Enabled", false)) {
++            return;
++        }
++
++        g_cfg.intervalMs = Clamped("IntervalMs", 2, 1, 50);
++        g_cfg.reportSeconds = Clamped("ReportSeconds", 10, 2, 600);
++        g_cfg.topCount = Clamped("TopCount", 25, 5, 100);
++        g_cfg.depth = Clamped("StackDepth", 32, 4, static_cast<int>(kMaxDepth));
++
++        if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_target, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0)) {
++            wxl::LogCat("PROFILER", "cannot open the main thread (error %lu), profiler off", GetLastError());
++            return;
++        }
++
++        HANDLE thread = CreateThread(nullptr, 0, SamplerMain, nullptr, 0, nullptr);
++
++        if (!thread) {
++            wxl::LogCat("PROFILER", "cannot start the sampler thread (error %lu), profiler off", GetLastError());
++            CloseHandle(g_target);
++            g_target = nullptr;
++            return;
++        }
++
++        CloseHandle(thread);
++        wxl::LogCat("PROFILER", "sampling the main thread every %u ms, a report every %u s (top %u, stack depth %u)", g_cfg.intervalMs, g_cfg.reportSeconds, g_cfg.topCount, g_cfg.depth);
++    }
++}
++
++#else
++
++namespace wxl::profiler
++{
++    void Start() {}
++}
++
++#endif
+diff --git a/Engine/Source/WXL/Profiler.h b/Engine/Source/WXL/Profiler.h
+new file mode 100644
+index 0000000..fd4a602
+--- /dev/null
++++ b/Engine/Source/WXL/Profiler.h
+@@ -0,0 +1,24 @@
++#ifndef WXL_PROFILER_H
++#define WXL_PROFILER_H
++
++// WXL: opt-in sampling profiler of the main (render) thread, for finding what a slow frame is made of.
++//
++//   [Profiler]
++//   Enabled=0          ; 1 = sample the main thread and log a report
++//   IntervalMs=2       ; 1..50, time between two samples (2 = about 500 samples per second)
++//   ReportSeconds=10   ; 2..600, how often a report is written to WXL.log (category PROFILER)
++//   TopCount=25        ; 5..100, rows per list
++//   StackDepth=32      ; 4..48, frames walked per sample (the "incl" column needs the callers)
++//
++// Each report has the share of samples by module (is the time in the client, in d3d9 / the GPU driver, or waiting in ntdll?),
++// then the hottest functions by own time ("self") and by time including their callees ("incl"), as module+offset of the function
++// start. The client has no symbols: resolve an offset against the exe with its .pdata (or a PDB if one exists).
++// x64 MSVC only; elsewhere Start() does nothing.
++
++namespace wxl::profiler
++{
++    /// Reads [Profiler] from WXLSetup.ini and, when enabled, starts sampling the calling thread. Call it once from the main thread.
++    void Start();
++}
++
++#endif
+diff --git a/Engine/Source/WXL/WXL.cpp b/Engine/Source/WXL/WXL.cpp
+index 18b4e2b..48e8abf 100644
+--- a/Engine/Source/WXL/WXL.cpp
++++ b/Engine/Source/WXL/WXL.cpp
+@@ -1,6 +1,7 @@
+ #include "Engine/Source/WXL/WXL.h"
+ #include "Engine/Source/WXL/Crash.h"
+ #include "Engine/Source/WXL/Log.h"
++#include "Engine/Source/WXL/Profiler.h"
+ 
+ namespace wxl
+ {
+@@ -8,6 +9,7 @@ namespace wxl
+     {
+         wxl::Log("InitModules: WXL core starting (event bus, storage layer, BLP transform)");
+         wxl::InstallCrashLogger();
++        wxl::profiler::Start(); // [Profiler] Enabled=1 in WXLSetup.ini: samples this (the main) thread
+         // In-tree modules are constructed here, e.g. equip extension:
+         //     static wxl::scripts::equipextension::EquipExtension s_equip;
+     }
+diff --git a/README.md b/README.md
+index ba97468..ed6f676 100644
+--- a/README.md
++++ b/README.md
+@@ -408,6 +408,8 @@ applied to the normals (`GxRs_NormalizeNormals` on, a placement can be scaled).
+ (no normals, no device buffer, an exception) the CPU lit path runs as before; the per-layer path is still CPU lit.
+ 
+ 
++**Sampling profiler** (`[Profiler] Enabled=1`, off by default): a helper thread suspends the main (render) thread for a few microseconds `IntervalMs` (default 2) apart, walks its stack and every `ReportSeconds` (default 10) writes a report to `WXL.log`, category `PROFILER`: the share of own time by module (client / d3d9 and the GPU driver / ntdll waits), then the `TopCount` (25) hottest functions by own time (`self`) and including their callees (`incl`), each as `module+0xOffset` of the function start. The client has no symbols; resolve the offsets against the exe (its `.pdata` gives the function bounds). `StackDepth` (32) is how many frames are walked per sample. Costs about 1% of the main thread; x64 MSVC builds only.
++
+ The WMO patches also draw blended batches after the opaque ones (without writing depth), honour a material's own blend mode inside the
+ transparency range of the batch list, and no longer hide later doodads of a chunk while an earlier doodad's model is still streaming in.
+ 
+diff --git a/WoW/Source/WorldClient/MapObjShader23.cpp b/WoW/Source/WorldClient/MapObjShader23.cpp
+index ce3a0c2..4cd4a2d 100644
+--- a/WoW/Source/WorldClient/MapObjShader23.cpp
++++ b/WoW/Source/WorldClient/MapObjShader23.cpp
+@@ -120,9 +120,9 @@ namespace wxl::shader23
+         LayerVB baseColors;               // single pass: baked colours (alpha 1) for indoor groups / unlit materials, static
+         uint32_t lastUsedMs = 0;          // last time one of the vb buffers was drawn (see Find: unused ones are freed)
+ 
+-        std::vector<LitSlot> slot;        // outdoor lighting per placement orientation, NumWMOSpecialS23 of them
+-
+-        GroupData() : slot(NumLitSlots()) {}
++        // Outdoor lighting per placement orientation, NumWMOSpecialS23 of them. Created the first time a batch is lit on the CPU
++        // (AcquireLitSlot): with [WMO] Shader23GpuLighting=1 no group ever needs them (a LitSlot is about 2 KB, 256 of them half a MB).
++        std::vector<LitSlot> slot;
+     };
+ 
+     // One root WMO's sidecar. The file is read by the async file queue; the root is only used once `ready`.
+@@ -748,6 +748,10 @@ namespace wxl::shader23
+             const int32_t frame = g_theGxDevicePtr->m_frameCount;
+             LitSlot* slot = nullptr;
+ 
++            if (gd.slot.empty()) {
++                gd.slot.resize(NumLitSlots());
++            }
++
+             for (LitSlot& s : gd.slot) {
+                 if (s.used && std::memcmp(s.rotKey, ls.rotKey, sizeof(s.rotKey)) == 0) {
+                     slot = &s;
+@@ -1224,13 +1228,24 @@ namespace wxl::shader23
+             g_theGxDevicePtr->RsSet(GxRs_Lighting, 1);
+ 
+             CM2Light* light = &CMap::s_mapLight->m_light;
+-            const C3Vector dirColor = light->m_dirColor;
+-            const C3Vector ambColor = light->m_ambColor;
+-            light->m_dirColor = diffuse;
+-            light->m_ambColor = ambient;
+-            light->GxLightSet(0);
+-            light->m_dirColor = dirColor;
+-            light->m_ambColor = ambColor;
++
++            // The device only marks light 0 dirty when a value changed (CGxApiLight::operator=), so setting it again costs no D3D call, but
++            // building and copying the light for every batch is still work. Most batches find light 0 already holding this sun: skip then.
++            const CGxApiLight& deviceLight = g_theGxDevicePtr->m_lights[0];
++            const bool sunAlreadySet = deviceLight.m_enable != 0 && deviceLight.m_dir.w == 0.0f
++                && deviceLight.m_dir.x == light->m_dir.x && deviceLight.m_dir.y == light->m_dir.y && deviceLight.m_dir.z == light->m_dir.z
++                && deviceLight.m_dirColor.x == diffuse.x && deviceLight.m_dirColor.y == diffuse.y && deviceLight.m_dirColor.z == diffuse.z
++                && deviceLight.m_ambColor.x == ambient.x && deviceLight.m_ambColor.y == ambient.y && deviceLight.m_ambColor.z == ambient.z;
++
++            if (!sunAlreadySet) {
++                const C3Vector dirColor = light->m_dirColor;
++                const C3Vector ambColor = light->m_ambColor;
++                light->m_dirColor = diffuse;
++                light->m_ambColor = ambient;
++                light->GxLightSet(0);
++                light->m_dirColor = dirColor;
++                light->m_ambColor = ambColor;
++            }
+ 
+             // the stock path caches the mode it last set; light 0 holds mode 1 now, so make the next SetLighting set its own
+             CMapObj::s_lightingMode = -1;
