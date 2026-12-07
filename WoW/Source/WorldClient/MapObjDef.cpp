@@ -1,4 +1,5 @@
 #include "MapObjDef.h"
+#include <cmath>
 #include "WoW/Source/LiquidSystem/Liquid.h"
 #include "WoW/Source/WorldClient/Map.h"
 #include "WoW/Source/WorldClient/MapLight.h"
@@ -7,6 +8,7 @@
 #include "WoW/Source/WorldClient/DayNight__DNInfo.h"
 #include "WoW/Source/WorldClient/MapObj.h"
 #include "WoW/Source/WorldClient/MapObjGroup.h"
+#include "WoW/Source/WorldClient/TerrainSidecar.h"
 #include "WoW/Source/WorldClient/Types.h"
 #include "WoW/Source/WorldClient/MapDoodadDef.h"
 #include "Engine/Source/BlizzardCore/SFile2-Core.h"
@@ -278,6 +280,13 @@ void CMapObjDef::UpdateMoved(CMapObjDef* mapObjDef) {
     box.t = C3Vector(0.0f, 0.0f, 0.0f);
     owner->GetBounds(mapObjDef->m_sphere);
     mapObjDef->m_sphere.c *= mapObjDef->m_mat;
+    {
+        const float scale = TerrainSidecar::MatrixScale(mapObjDef->m_mat.a0, mapObjDef->m_mat.a1, mapObjDef->m_mat.a2);
+
+        if (std::fabs(scale - 1.0f) > 0.0001f) {
+            mapObjDef->m_sphere.r *= scale;
+        }
+    }
     owner->GetBounds(&box);
     CWorldMath::TransformAABox(mapObjDef->m_mat, box, mapObjDef->m_bbox);
 
@@ -305,6 +314,13 @@ void CMapObjDef::UpdateMoved(CMapObjDef* mapObjDef) {
         groupBox.t = C3Vector(0.0f, 0.0f, 0.0f);
         owner->GetGroupBounds(&defGroup->m_sphere, defGroup->m_groupNum);
         defGroup->m_sphere.c *= mapObjDef->m_mat;
+        {
+            const float scale = TerrainSidecar::MatrixScale(mapObjDef->m_mat.a0, mapObjDef->m_mat.a1, mapObjDef->m_mat.a2);
+
+            if (std::fabs(scale - 1.0f) > 0.0001f) {
+                defGroup->m_sphere.r *= scale;
+            }
+        }
         owner->GetGroupBounds(&groupBox, defGroup->m_groupNum);
         CWorldMath::TransformAABox(mapObjDef->m_mat, groupBox, defGroup->m_bbox);
         defGroup->Update(mapObjDef->m_mat);

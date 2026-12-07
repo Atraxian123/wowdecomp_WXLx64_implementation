@@ -1,0 +1,235 @@
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+index eba2094..c3cf162 100644
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -362,5 +362,7 @@ Enabled=0
+ MaxExtraLayers=12
+ SpecularNameFix=1
+ AdditiveBlend=1
++WMOScale=1
++;1 = a WMO placed by the ADT is scaled by the scale its MODF entry holds (1024 = 1.0), models and collision alike; 0 = unscaled as the stock client
+ DebugMissingTextures=0
+ DebugTintExtra=0
+diff --git a/README.md b/README.md
+index 4c40d85..792c97b 100644
+--- a/README.md
++++ b/README.md
+@@ -319,6 +319,7 @@ DebugMissingTextures=0 ; 1 = log what stops a layer from being drawn (see below)
+ * `DebugMissingTextures=1` logs once per tile and texture (category `TERRAIN`, tag `[debug]`): a texture id the ADT's `MTEX` does not have, a texture the sidecar cannot name (FileDataID not in the listfile), an `MTEX` name that differs from the sidecar's, a texture file that is in no archive or data folder, a layer without a usable alpha map, and unresolved height textures. It also checks **every** texture in the tile's `MTEX` (not only the extra layers) against the archives and data folders when the tile arrives, ending with a `N of M MTEX textures are missing` line, reports textures that exist but are still not loaded 5 s after first use (heuristic, scanned every 2 s for visible tiles), and writes a per-tile summary on unload (chunks examined, chunks with extra layers, chunks where the extra pass actually ran). Green placeholders on layers 0-3 are therefore covered too. Three seconds after a tile is first drawn it also writes a **full listing of the tile's ground textures**, one line each: file found or not, BLP header (format, size, mips, truncation / unknown encoding flagged with `**`), the mean colour of the texture file itself (DXT only, from the smallest mip), how many ADT layers and sidecar-only layers use it, and the engine's state (loaded / NOT LOADED / no texture object), followed by a totals line. Every 5 s it also logs the terrain's lighting (map ambient / diffuse / specular, the sun constants the terrain vertex shader receives, fog colour) and flags a light that is almost a single colour (`** STRONGLY TINTED`), which colours every ground texture the same way regardless of its content.
+ * **`AdditiveBlend=1` (default): chunk-sized steps in the ground.** The retail alpha maps are additive weights (the base layer weighs 1 minus the sum of the others; on the sample the sum never exceeds 1). The 3.3.5 shaders blend as a lerp chain, which gives another colour for the same numbers as soon as two non-base layers overlap, and a different one in two neighbouring chunks that list their layers in another order: a visible step along the chunk border (measured on the sample: border mismatch 0.24 with the stock chain against 0.05 for additive, where the texel-to-texel baseline is 0.08). For every chunk with 3 or more sidecar layers the module converts the weights to the exact equivalent chain, `alpha'_i = w_i / (w_0 + ... + w_i)`, at 8 bit, gives the engine that as its blend texture for its own draw (swapped in around the stock draw, then restored) and blends layers beyond the ADT's with the same alphas. Such chunks are not merged with neighbours. `AdditiveBlend=0` restores the previous behaviour (raw alphas, extra layers only).
+ * **`SpecularNameFix=1` (default): ground that renders as one flat green.** With specular terrain on, the stock client does not load the `MTEX` name as given: it swaps `.blp` for `_s.blp`. Retroported ADTs already list the `_s.blp` files, so the client asked for `..._s_s.blp`, which does not exist, and drew its placeholder for every ground texture. With the fix a name that already ends in `_s.blp` (or has no `_s` variant on disk) is loaded as given. The debug listing shows the name the stock client requests and whether it exists.
++* **`WMOScale=1` (default): WMOs placed with a scale.** The MODF entry of a WMO placement has a scale (`SMMapObjDef::m_scale`, 1024 = 1.0; the 3.3.5 format has 0 there, read as 1.0), which the stock client never read (only the doodads' `MDDF` scale was applied): in the sample tiles 184 of 349 placements carry one (0.44 to 1.68). `CMap::CreateMapObjDef` now puts it into the placement matrix (`TerrainSidecar::WmoScale`), for the ADT placements, the low detail ones and the WDT's global WMO. What follows from the matrix: the model; the collision facets (`GetTrisFromQuery` hands the group's triangles to the world through that matrix and the normals are normalised there; the segment tests run in the WMO's local space and report a parameter along the segment, so they are scale independent); the culling box (rebuilt from the model bounds through the matrix); the doodads placed inside the WMO. The bounding sphere radii (the placement's and each group's) were the model's own and are now multiplied by the matrix's scale (`PrepareMapObjDef`, `CreateMapObjDefGroups`, `CMapObjDef::UpdateMoved`), and a scaled placement turns `GxRs_NormalizeNormals` on for the stock fixed-function lighting. Light radii of the WMO's own lights are not scaled. `WMOScale=0` ignores the field as before.
+ * `DebugTintExtra=1` draws every extra layer as a flat colour (layer 4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan) instead of its texture. Ground that keeps its look (or stays green) with it on is drawn by the engine's own layers 0-3; ground that turns into those colours is the extra pass.
+ * The sidecar is checked against the ADT (same texture ids for the first layers); a mismatch ignores that chunk and logs it (category `TERRAIN`).
+ * **Not done:** layers 0-3 keep the 4 bit precision of the converted ADT; height textures / MTXP height blending and the MTXP UV scale are parsed but not applied; the fixed function and big alpha (`MPHD` 0x4) terrain paths are left alone; `.mpx` is not used.
+diff --git a/WoW/Source/WorldClient/Map.cpp b/WoW/Source/WorldClient/Map.cpp
+index 52e5289..e0c41cd 100644
+--- a/WoW/Source/WorldClient/Map.cpp
++++ b/WoW/Source/WorldClient/Map.cpp
+@@ -62,6 +62,7 @@
+ #include "WoW/Source/WorldClient/FVBBList.h"
+ #include "WoW/Source/WorldClient/FrameTime.h"
+ #include "WoW/Source/WorldClient/MapArea.h"
++#include "WoW/Source/WorldClient/TerrainSidecar.h"
+ #include "WoW/Source/WorldClient/MapBaseObj.h"
+ #include "WoW/Source/WorldClient/MapChunk.h"
+ #include "WoW/Source/WorldClient/MapChunkLiquid.h"
+@@ -2105,6 +2106,14 @@ void CMap::PrepareMapObjDef(CMapObjDef* mapObjDef, CMapObj* mapObj) {
+     mapObjDef->m_flags = static_cast<MapObjFlag>(mapObjDef->m_flags | 0x80);
+     mapObj->GetBounds(mapObjDef->m_sphere);
+     mapObjDef->m_sphere.c *= mapObjDef->m_mat;
++    {
++        // the radius is the model's own: a scaled placement is as many times bigger (the box below is built through the matrix already)
++        const float scale = TerrainSidecar::MatrixScale(mapObjDef->m_mat.a0, mapObjDef->m_mat.a1, mapObjDef->m_mat.a2);
++
++        if (std::fabs(scale - 1.0f) > 0.0001f) {
++            mapObjDef->m_sphere.r *= scale;
++        }
++    }
+     mapObj->GetBounds(&bounds);
+     CWorldMath::TransformAABox(mapObjDef->m_mat, bounds, mapObjDef->m_bbox);
+     mapObjDef->m_argbColor = *reinterpret_cast<uint32_t*>(&mapObj->m_argbColor);
+@@ -2593,6 +2602,13 @@ void CMap::CreateMapObjDefGroups(CMapObj* mapObj, CMapObjDef* mapObjDef) {
+         CAaBox box;
+         mapObj->GetGroupBounds(&group->m_sphere, i);
+         group->m_sphere.c *= mapObjDef->m_mat;
++        {
++            const float scale = TerrainSidecar::MatrixScale(mapObjDef->m_mat.a0, mapObjDef->m_mat.a1, mapObjDef->m_mat.a2);
++
++            if (std::fabs(scale - 1.0f) > 0.0001f) {
++                group->m_sphere.r *= scale;
++            }
++        }
+         mapObj->GetGroupBounds(&box, i);
+         CWorldMath::TransformAABox(mapObjDef->m_mat, box, group->m_bbox);
+ 
+@@ -2807,6 +2823,15 @@ CMapObjDef* CMap::CreateMapObjDef(char* fileName, SMMapObjDef* mapObjectDef, C3V
+     mapObjDef->m_mat.RotateAroundZ(rotZ + 3.1415927f);
+     mapObjDef->m_mat.RotateAroundY(rotY);
+     mapObjDef->m_mat.RotateAroundX(rotX);
++
++    // the placement's scale (MODF m_scale, 1024 = 1.0), as the doodads get theirs: into the matrix, so the model, the collision facets built
++    // through it, the bounding box and the doodads of the WMO all follow (AffineInverse takes it into account)
++    const float wmoScale = TerrainSidecar::WmoScale(mapObjectDef->m_scale);
++
++    if (wmoScale != 1.0f) {
++        mapObjDef->m_mat.Scale(wmoScale);
++    }
++
+     mapObjDef->m_invMat = mapObjDef->m_mat.AffineInverse();
+ 
+     mapObjDef->m_bbox.b.x = -mapObjectDef->m_extents.t.z;
+@@ -2989,6 +3014,13 @@ void CMap::LoadWdt() {
+             mapObjDef->m_mat.RotateAroundZ(rotZ + 3.1415927f);
+             mapObjDef->m_mat.RotateAroundY(rotY);
+             mapObjDef->m_mat.RotateAroundX(rotX);
++
++            const float wmoScale = TerrainSidecar::WmoScale(def.m_scale);
++
++            if (wmoScale != 1.0f) {
++                mapObjDef->m_mat.Scale(wmoScale);
++            }
++
+             mapObjDef->m_invMat = mapObjDef->m_mat.AffineInverse();
+ 
+             mapObjDef->m_bbox.b.x = -def.m_extents.t.z;
+diff --git a/WoW/Source/WorldClient/MapObj.cpp b/WoW/Source/WorldClient/MapObj.cpp
+index 6a5ee0d..5dd05fa 100644
+--- a/WoW/Source/WorldClient/MapObj.cpp
++++ b/WoW/Source/WorldClient/MapObj.cpp
+@@ -50,6 +50,7 @@
+ #include "WoW/Source/WorldClient/Map.h"
+ #include "WoW/Source/WorldClient/MapChunk.h"
+ #include "WoW/Source/WorldClient/MapDoodadDef.h"
++#include "WoW/Source/WorldClient/TerrainSidecar.h"
+ #include "WoW/Source/WorldClient/MapLight.h"
+ #include "WoW/Source/WorldClient/MapObjDef.h"
+ #include "WoW/Source/WorldClient/MapObjGroup.h"
+@@ -235,6 +236,9 @@ void CMapObj::SetupMapObjDefCull(C44Matrix& mat, C44Matrix& invMat, C3Vector& wo
+     world = mat * world;
+     GxXformSet(GxXform_World, world);
+ 
++    // a scaled placement scales the normals of its fixed-function lighting too: have the device normalise them
++    GxRsSet(GxRs_NormalizeNormals, std::fabs(TerrainSidecar::MatrixScale(mat.a0, mat.a1, mat.a2) - 1.0f) > 0.0001f ? 1 : 0);
++
+     s_camPosLocal = worldPos * invMat;
+     s_camTargetLocal = camTarget * invMat;
+ 
+diff --git a/WoW/Source/WorldClient/MapObjDef.cpp b/WoW/Source/WorldClient/MapObjDef.cpp
+index 4dc3686..90435d2 100644
+--- a/WoW/Source/WorldClient/MapObjDef.cpp
++++ b/WoW/Source/WorldClient/MapObjDef.cpp
+@@ -1,4 +1,5 @@
+ #include "MapObjDef.h"
++#include <cmath>
+ #include "WoW/Source/LiquidSystem/Liquid.h"
+ #include "WoW/Source/WorldClient/Map.h"
+ #include "WoW/Source/WorldClient/MapLight.h"
+@@ -7,6 +8,7 @@
+ #include "WoW/Source/WorldClient/DayNight__DNInfo.h"
+ #include "WoW/Source/WorldClient/MapObj.h"
+ #include "WoW/Source/WorldClient/MapObjGroup.h"
++#include "WoW/Source/WorldClient/TerrainSidecar.h"
+ #include "WoW/Source/WorldClient/Types.h"
+ #include "WoW/Source/WorldClient/MapDoodadDef.h"
+ #include "Engine/Source/BlizzardCore/SFile2-Core.h"
+@@ -278,6 +280,13 @@ void CMapObjDef::UpdateMoved(CMapObjDef* mapObjDef) {
+     box.t = C3Vector(0.0f, 0.0f, 0.0f);
+     owner->GetBounds(mapObjDef->m_sphere);
+     mapObjDef->m_sphere.c *= mapObjDef->m_mat;
++    {
++        const float scale = TerrainSidecar::MatrixScale(mapObjDef->m_mat.a0, mapObjDef->m_mat.a1, mapObjDef->m_mat.a2);
++
++        if (std::fabs(scale - 1.0f) > 0.0001f) {
++            mapObjDef->m_sphere.r *= scale;
++        }
++    }
+     owner->GetBounds(&box);
+     CWorldMath::TransformAABox(mapObjDef->m_mat, box, mapObjDef->m_bbox);
+ 
+@@ -305,6 +314,13 @@ void CMapObjDef::UpdateMoved(CMapObjDef* mapObjDef) {
+         groupBox.t = C3Vector(0.0f, 0.0f, 0.0f);
+         owner->GetGroupBounds(&defGroup->m_sphere, defGroup->m_groupNum);
+         defGroup->m_sphere.c *= mapObjDef->m_mat;
++        {
++            const float scale = TerrainSidecar::MatrixScale(mapObjDef->m_mat.a0, mapObjDef->m_mat.a1, mapObjDef->m_mat.a2);
++
++            if (std::fabs(scale - 1.0f) > 0.0001f) {
++                defGroup->m_sphere.r *= scale;
++            }
++        }
+         owner->GetGroupBounds(&groupBox, defGroup->m_groupNum);
+         CWorldMath::TransformAABox(mapObjDef->m_mat, groupBox, defGroup->m_bbox);
+         defGroup->Update(mapObjDef->m_mat);
+diff --git a/WoW/Source/WorldClient/TerrainSidecar.cpp b/WoW/Source/WorldClient/TerrainSidecar.cpp
+index 2469f3f..94009d8 100644
+--- a/WoW/Source/WorldClient/TerrainSidecar.cpp
++++ b/WoW/Source/WorldClient/TerrainSidecar.cpp
+@@ -47,6 +47,7 @@ namespace
+         bool debugTintExtra = false;
+         bool specularNameFix = true;
+         bool additiveBlend = true;
++        bool wmoScale = true;
+     };
+ 
+     const Config& Cfg()
+@@ -62,6 +63,7 @@ namespace
+             cfg.debugTintExtra = wxl::ini::GetBool("TerrainSidecar", "DebugTintExtra", false);
+             cfg.specularNameFix = wxl::ini::GetBool("TerrainSidecar", "SpecularNameFix", true);
+             cfg.additiveBlend = wxl::ini::GetBool("TerrainSidecar", "AdditiveBlend", true);
++            cfg.wmoScale = wxl::ini::GetBool("TerrainSidecar", "WMOScale", true);
+         }
+         return cfg;
+     }
+@@ -874,6 +876,16 @@ namespace
+ 
+ namespace TerrainSidecar
+ {
++    float WmoScale(uint16_t raw)
++    {
++        if (!Cfg().wmoScale || raw == 0 || raw == 1024)
++        {
++            return 1.0f;
++        }
++
++        return std::clamp(static_cast<float>(raw) / 1024.0f, 0.01f, 32.0f);
++    }
++
+     void OnAreaLoad(CMapArea* area, const char* adtFileName)
+     {
+         if (!area) return;
+diff --git a/WoW/Source/WorldClient/TerrainSidecar.h b/WoW/Source/WorldClient/TerrainSidecar.h
+index 95e2e95..76974ab 100644
+--- a/WoW/Source/WorldClient/TerrainSidecar.h
++++ b/WoW/Source/WorldClient/TerrainSidecar.h
+@@ -33,10 +33,12 @@
+ //     DebugMissingTextures=0 ; 1 = log missing / unloadable textures and a per-tile summary
+ //     AdditiveBlend=1     ; 1 = blend the layers as the retail data means it (additive weights), not as a lerp chain of the raw alphas
+ //     SpecularNameFix=1   ; 1 = load a ground texture under the name the ADT gives when it already ends in _s.blp (or has no _s variant)
++//     WMOScale=1          ; 1 = a WMO placed by the ADT (MODF) is scaled by the scale the entry holds (1024 = 1.0; 0 = 1.0), models and collision alike
+ //     DebugTintExtra=0    ; 1 = draw the extra layers as flat colours (4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan)
+ // Log lines (WXL.log, [Log] Enabled=1) are in category TERRAIN.
+ #pragma once
+ 
++#include <cmath>
+ #include <cstdint>
+ 
+ class CMapArea;
+@@ -45,6 +47,17 @@ class CMapRenderChunk;
+ 
+ namespace TerrainSidecar
+ {
++    /// The scale of a WMO placement, from SMMapObjDef::m_scale (a MODF entry, 1024 = 1.0; the 3.3.5 format has 0 there: 1.0). 1.0 when
++    /// [TerrainSidecar] WMOScale is off. The factor goes into the placement's matrix (CMap::CreateMapObjDef), so the model, the collision
++    /// facets (which are built through that matrix), the culling box and the doodads placed inside the WMO all follow it.
++    float WmoScale(uint16_t raw);
++
++    /// The uniform scale a placement matrix carries: the length of its first row (a0, a1, a2). 1.0 for a matrix with no scale.
++    inline float MatrixScale(float a0, float a1, float a2)
++    {
++        return std::sqrt(a0 * a0 + a1 * a1 + a2 * a2);
++    }
++
+     /// CMapArea::Load: remembers which file the tile came from. No file access here.
+     void OnAreaLoad(CMapArea* area, const char* adtFileName);
+ 

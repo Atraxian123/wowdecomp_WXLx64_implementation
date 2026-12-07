@@ -33,10 +33,12 @@
 //     DebugMissingTextures=0 ; 1 = log missing / unloadable textures and a per-tile summary
 //     AdditiveBlend=1     ; 1 = blend the layers as the retail data means it (additive weights), not as a lerp chain of the raw alphas
 //     SpecularNameFix=1   ; 1 = load a ground texture under the name the ADT gives when it already ends in _s.blp (or has no _s variant)
+//     WMOScale=1          ; 1 = a WMO placed by the ADT (MODF) is scaled by the scale the entry holds (1024 = 1.0; 0 = 1.0), models and collision alike
 //     DebugTintExtra=0    ; 1 = draw the extra layers as flat colours (4 red, 5 blue, 6 yellow, 7 magenta, 8+ cyan)
 // Log lines (WXL.log, [Log] Enabled=1) are in category TERRAIN.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 class CMapArea;
@@ -45,6 +47,17 @@ class CMapRenderChunk;
 
 namespace TerrainSidecar
 {
+    /// The scale of a WMO placement, from SMMapObjDef::m_scale (a MODF entry, 1024 = 1.0; the 3.3.5 format has 0 there: 1.0). 1.0 when
+    /// [TerrainSidecar] WMOScale is off. The factor goes into the placement's matrix (CMap::CreateMapObjDef), so the model, the collision
+    /// facets (which are built through that matrix), the culling box and the doodads placed inside the WMO all follow it.
+    float WmoScale(uint16_t raw);
+
+    /// The uniform scale a placement matrix carries: the length of its first row (a0, a1, a2). 1.0 for a matrix with no scale.
+    inline float MatrixScale(float a0, float a1, float a2)
+    {
+        return std::sqrt(a0 * a0 + a1 * a1 + a2 * a2);
+    }
+
     /// CMapArea::Load: remembers which file the tile came from. No file access here.
     void OnAreaLoad(CMapArea* area, const char* adtFileName);
 

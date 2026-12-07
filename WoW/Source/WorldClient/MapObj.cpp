@@ -50,6 +50,7 @@
 #include "WoW/Source/WorldClient/Map.h"
 #include "WoW/Source/WorldClient/MapChunk.h"
 #include "WoW/Source/WorldClient/MapDoodadDef.h"
+#include "WoW/Source/WorldClient/TerrainSidecar.h"
 #include "WoW/Source/WorldClient/MapLight.h"
 #include "WoW/Source/WorldClient/MapObjDef.h"
 #include "WoW/Source/WorldClient/MapObjGroup.h"
@@ -234,6 +235,9 @@ void CMapObj::SetupMapObjDefCull(C44Matrix& mat, C44Matrix& invMat, C3Vector& wo
     world.Translate(offset);
     world = mat * world;
     GxXformSet(GxXform_World, world);
+
+    // a scaled placement scales the normals of its fixed-function lighting too: have the device normalise them
+    GxRsSet(GxRs_NormalizeNormals, std::fabs(TerrainSidecar::MatrixScale(mat.a0, mat.a1, mat.a2) - 1.0f) > 0.0001f ? 1 : 0);
 
     s_camPosLocal = worldPos * invMat;
     s_camTargetLocal = camTarget * invMat;

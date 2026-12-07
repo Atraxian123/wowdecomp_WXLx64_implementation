@@ -47,6 +47,7 @@ namespace
         bool debugTintExtra = false;
         bool specularNameFix = true;
         bool additiveBlend = true;
+        bool wmoScale = true;
     };
 
     const Config& Cfg()
@@ -62,6 +63,7 @@ namespace
             cfg.debugTintExtra = wxl::ini::GetBool("TerrainSidecar", "DebugTintExtra", false);
             cfg.specularNameFix = wxl::ini::GetBool("TerrainSidecar", "SpecularNameFix", true);
             cfg.additiveBlend = wxl::ini::GetBool("TerrainSidecar", "AdditiveBlend", true);
+            cfg.wmoScale = wxl::ini::GetBool("TerrainSidecar", "WMOScale", true);
         }
         return cfg;
     }
@@ -874,6 +876,16 @@ namespace
 
 namespace TerrainSidecar
 {
+    float WmoScale(uint16_t raw)
+    {
+        if (!Cfg().wmoScale || raw == 0 || raw == 1024)
+        {
+            return 1.0f;
+        }
+
+        return std::clamp(static_cast<float>(raw) / 1024.0f, 0.01f, 32.0f);
+    }
+
     void OnAreaLoad(CMapArea* area, const char* adtFileName)
     {
         if (!area) return;

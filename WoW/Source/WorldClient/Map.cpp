@@ -62,6 +62,7 @@
 #include "WoW/Source/WorldClient/FVBBList.h"
 #include "WoW/Source/WorldClient/FrameTime.h"
 #include "WoW/Source/WorldClient/MapArea.h"
+#include "WoW/Source/WorldClient/TerrainSidecar.h"
 #include "WoW/Source/WorldClient/MapBaseObj.h"
 #include "WoW/Source/WorldClient/MapChunk.h"
 #include "WoW/Source/WorldClient/MapChunkLiquid.h"
@@ -2105,6 +2106,14 @@ void CMap::PrepareMapObjDef(CMapObjDef* mapObjDef, CMapObj* mapObj) {
     mapObjDef->m_flags = static_cast<MapObjFlag>(mapObjDef->m_flags | 0x80);
     mapObj->GetBounds(mapObjDef->m_sphere);
     mapObjDef->m_sphere.c *= mapObjDef->m_mat;
+    {
+        // the radius is the model's own: a scaled placement is as many times bigger (the box below is built through the matrix already)
+        const float scale = TerrainSidecar::MatrixScale(mapObjDef->m_mat.a0, mapObjDef->m_mat.a1, mapObjDef->m_mat.a2);
+
+        if (std::fabs(scale - 1.0f) > 0.0001f) {
+            mapObjDef->m_sphere.r *= scale;
+        }
+    }
     mapObj->GetBounds(&bounds);
     CWorldMath::TransformAABox(mapObjDef->m_mat, bounds, mapObjDef->m_bbox);
     mapObjDef->m_argbColor = *reinterpret_cast<uint32_t*>(&mapObj->m_argbColor);
@@ -2593,6 +2602,13 @@ void CMap::CreateMapObjDefGroups(CMapObj* mapObj, CMapObjDef* mapObjDef) {
         CAaBox box;
         mapObj->GetGroupBounds(&group->m_sphere, i);
         group->m_sphere.c *= mapObjDef->m_mat;
+        {
+            const float scale = TerrainSidecar::MatrixScale(mapObjDef->m_mat.a0, mapObjDef->m_mat.a1, mapObjDef->m_mat.a2);
+
+            if (std::fabs(scale - 1.0f) > 0.0001f) {
+                group->m_sphere.r *= scale;
+            }
+        }
         mapObj->GetGroupBounds(&box, i);
         CWorldMath::TransformAABox(mapObjDef->m_mat, box, group->m_bbox);
 
@@ -2807,6 +2823,15 @@ CMapObjDef* CMap::CreateMapObjDef(char* fileName, SMMapObjDef* mapObjectDef, C3V
     mapObjDef->m_mat.RotateAroundZ(rotZ + 3.1415927f);
     mapObjDef->m_mat.RotateAroundY(rotY);
     mapObjDef->m_mat.RotateAroundX(rotX);
+
+    // the placement's scale (MODF m_scale, 1024 = 1.0), as the doodads get theirs: into the matrix, so the model, the collision facets built
+    // through it, the bounding box and the doodads of the WMO all follow (AffineInverse takes it into account)
+    const float wmoScale = TerrainSidecar::WmoScale(mapObjectDef->m_scale);
+
+    if (wmoScale != 1.0f) {
+        mapObjDef->m_mat.Scale(wmoScale);
+    }
+
     mapObjDef->m_invMat = mapObjDef->m_mat.AffineInverse();
 
     mapObjDef->m_bbox.b.x = -mapObjectDef->m_extents.t.z;
@@ -2989,6 +3014,13 @@ void CMap::LoadWdt() {
             mapObjDef->m_mat.RotateAroundZ(rotZ + 3.1415927f);
             mapObjDef->m_mat.RotateAroundY(rotY);
             mapObjDef->m_mat.RotateAroundX(rotX);
+
+            const float wmoScale = TerrainSidecar::WmoScale(def.m_scale);
+
+            if (wmoScale != 1.0f) {
+                mapObjDef->m_mat.Scale(wmoScale);
+            }
+
             mapObjDef->m_invMat = mapObjDef->m_mat.AffineInverse();
 
             mapObjDef->m_bbox.b.x = -def.m_extents.t.z;
