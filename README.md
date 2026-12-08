@@ -306,6 +306,31 @@ out on surfaces that curve less than this, 1 / yards, such as flags; 0 = off), `
 `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and it leaves the models to the client
 when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
 
+### WMO retail interior lighting (`.wlx`)
+
+The 3.3.5a client lights an interior WMO group (MOGP flag `0x2000`) from its baked vertex colours alone, modulated 2x, and ignores the light list. Interiors converted from a modern client have almost black vertex colours (the lighting lives in chunks the 3.3.5a format has no slot for), or the converter's flat brightness floor. With the converter's lighting sidecar option on it writes `<root>.wlx` beside the root WMO (format: `WMO_LIGHTING_SIDECAR.md`); this module reads it and rebuilds the vertex colours of every interior group, once, before the group is first drawn.
+
+```ini
+[WMO Retail Interior]
+WMORetailInterior=0  ; 1 = look for <root>.wlx beside every root WMO that loads (the spelling WMORetaiInterior also works)
+AmbientScale=1.0     ; multiplies the ambient term
+LightScale=1.0       ; multiplies the sum of the local lights (0 = none)
+MocvScale=1.0        ; weight of the source vertex colours (0 = ignore them)
+MaxBright=1.5        ; per channel cap on the lit result (1.0 = the texture's own colour, 2.0 = the client's limit)
+Wrap=0.25            ; Lambert wrap: 0 = hard terminator, 1 = flat
+SpotAsPoint=1        ; MNLD spot lights are lit as point lights (the cone is not decoded); 0 skips them
+DoodadSets=0         ; doodad sets whose MNLD lights are baked (comma separated)
+Doodads=1            ; 1 = the WMO's doodads in baked groups are lit by the same lights (0 = their stock MODD colour)
+Log=0                ; 1 = one line per sidecar and per baked group (category RETAILINT)
+```
+
+* **Model:** `colour(v) = ambient(normal) * AmbientScale + MocvScale * 2 * sourceMOCV(v) + LightScale * sum(lights)`. The ambient is the group's `MDAL` colour when it has one, else the root's `MAVG` volume (three colours blended by the vertex normal: colour 1 straight up, colour 2 sideways, colour 3 straight down), else `MOHD`'s ambient. The source MOCV is the un-fixed copy in the sidecar (the converted file's own MOCV has been boosted by the converter). The lights are the root's `MNLD` list: linear falloff between `attenStart` and `attenEnd`, Lambert on the vertex normal with a wrap. No shadows: a light reaches every vertex in range, through walls too, as the radii are authored for rooms.
+* **What is written:** the client's own vertex colour array (`CMapObjGroup::m_colorVertexList`, stored colour * 2 = what is shown), alpha untouched so the transition batches keep their blend weights, before the client's portal fade (`AttenTransVerts`) runs. The stock draw and shader 23 both read it. Exterior groups (flag `0x8`) keep the stock world lighting, and so does any group the sidecar has nothing for (no ambient volume, no `MDAL`, no lights) or whose vertex count does not match.
+* **Doodads (`Doodads=1`):** the stock client does not light a WMO's own doodads (the M2 models of `MODD`) from the vertex colours: each gets its ambient and diffuse colour from its `MODD` colour when it is created (`CMap::CreateDoodadDef`), which after the conversion no longer matches the room. For a doodad in an interior group the sidecar describes, `CMapObj::CreateRefs` now asks this module for the colour at the doodad's position: the group's ambient (all three `MAVG` colours, the sideways one counted twice) plus every `MNLD` light in range, weighted by falloff squared so the nearest lamp dominates, scaled by the brightest channel when the sum passes 1 (a sum of many lamps clamped per channel would turn white; this keeps the hue). That colour goes through the client's own `AdjustLightmap` with the limits `CreateDoodadDef` uses (diffuse at least 112 bright, ambient at most 96), so the brightness range of doodads is unchanged and only the colour follows the lights: a doodad under a blue lamp is lit blue, one by a warm lamp orange. Doodads made before the sidecar arrived are done when it does (every placement of the WMO in the placement table). Exterior groups and groups without sidecar data keep their `MODD` colour. The model's lighting direction is still the client's fixed interior sun direction: the lights give the colour, not a direction.
+* **Async:** the sidecar is read through the engine's async file queue like the `.s23`; a group drawn before it arrives is baked when it is there (its vertex buffers are refilled and shader 23's cached colours dropped).
+* **Limits:** the colours are shared by every placement of a WMO, so the doodad set list is global (`DoodadSets`), not per placement. The three `MAVG` colour roles, the `MNLD` field layout and the doodad-set field (offset `0x0C`) are read from one sample WMO and flagged `[HYP]` in the documentation: tune with the scales above. Day / night, material emissive (`F_SIDN`) and per-group fog are not done. The bake runs on the main thread when a group is first drawn (a few ms for a group of 13000 vertices and 33 lights).
+* Parser and bake: `WoW/Source/WorldClient/WmoRetailInterior.*`.
+
 ### Terrain sidecar (`.adx`): texture layers beyond the 4 of a 3.3.5a ADT
 
 The WarcraftXL converter keeps at most 4 layers per terrain chunk in the converted ADT. With its "Extract sidecar" option on it writes `<tile>.adx` beside `<tile>.adt`; this module reads that file and draws the layers the ADT could not carry (the sample map has up to 8 per chunk, 1283 chunks over 4).

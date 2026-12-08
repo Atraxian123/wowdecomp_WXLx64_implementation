@@ -1,0 +1,849 @@
+--- a/README.md
++++ b/README.md
+@@ -306,6 +306,29 @@
+ `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and it leaves the models to the client
+ when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
+ 
++### WMO retail interior lighting (`.wlx`)
++
++The 3.3.5a client lights an interior WMO group (MOGP flag `0x2000`) from its baked vertex colours alone, modulated 2x, and ignores the light list. Interiors converted from a modern client have almost black vertex colours (the lighting lives in chunks the 3.3.5a format has no slot for), or the converter's flat brightness floor. With the converter's lighting sidecar option on it writes `<root>.wlx` beside the root WMO (format: `WMO_LIGHTING_SIDECAR.md`); this module reads it and rebuilds the vertex colours of every interior group, once, before the group is first drawn.
++
++```ini
++[WMO Retail Interior]
++WMORetailInterior=0  ; 1 = look for <root>.wlx beside every root WMO that loads (the spelling WMORetaiInterior also works)
++AmbientScale=1.0     ; multiplies the ambient term
++LightScale=1.0       ; multiplies the sum of the local lights (0 = none)
++MocvScale=1.0        ; weight of the source vertex colours (0 = ignore them)
++MaxBright=1.5        ; per channel cap on the lit result (1.0 = the texture's own colour, 2.0 = the client's limit)
++Wrap=0.25            ; Lambert wrap: 0 = hard terminator, 1 = flat
++SpotAsPoint=1        ; MNLD spot lights are lit as point lights (the cone is not decoded); 0 skips them
++DoodadSets=0         ; doodad sets whose MNLD lights are baked (comma separated)
++Log=0                ; 1 = one line per sidecar and per baked group (category RETAILINT)
++```
++
++* **Model:** `colour(v) = ambient(normal) * AmbientScale + MocvScale * 2 * sourceMOCV(v) + LightScale * sum(lights)`. The ambient is the group's `MDAL` colour when it has one, else the root's `MAVG` volume (three colours blended by the vertex normal: colour 1 straight up, colour 2 sideways, colour 3 straight down), else `MOHD`'s ambient. The source MOCV is the un-fixed copy in the sidecar (the converted file's own MOCV has been boosted by the converter). The lights are the root's `MNLD` list: linear falloff between `attenStart` and `attenEnd`, Lambert on the vertex normal with a wrap. No shadows: a light reaches every vertex in range, through walls too, as the radii are authored for rooms.
++* **What is written:** the client's own vertex colour array (`CMapObjGroup::m_colorVertexList`, stored colour * 2 = what is shown), alpha untouched so the transition batches keep their blend weights, before the client's portal fade (`AttenTransVerts`) runs. The stock draw and shader 23 both read it. Exterior groups (flag `0x8`) keep the stock world lighting, and so does any group the sidecar has nothing for (no ambient volume, no `MDAL`, no lights) or whose vertex count does not match.
++* **Async:** the sidecar is read through the engine's async file queue like the `.s23`; a group drawn before it arrives is baked when it is there (its vertex buffers are refilled and shader 23's cached colours dropped).
++* **Limits:** the colours are shared by every placement of a WMO, so the doodad set list is global (`DoodadSets`), not per placement. The three `MAVG` colour roles, the `MNLD` field layout and the doodad-set field (offset `0x0C`) are read from one sample WMO and flagged `[HYP]` in the documentation: tune with the scales above. Day / night, material emissive (`F_SIDN`), per-group fog and doodad light colours are not done. The bake runs on the main thread when a group is first drawn (a few ms for a group of 13000 vertices and 33 lights).
++* Parser and bake: `WoW/Source/WorldClient/WmoRetailInterior.*`.
++
+ ### Terrain sidecar (`.adx`): texture layers beyond the 4 of a 3.3.5a ADT
+ 
+ The WarcraftXL converter keeps at most 4 layers per terrain chunk in the converted ADT. With its "Extract sidecar" option on it writes `<tile>.adx` beside `<tile>.adt`; this module reads that file and draws the layers the ADT could not carry (the sample map has up to 8 per chunk, 1283 chunks over 4).
+--- a/WoW/Source/WorldClient/MapObj.cpp
++++ b/WoW/Source/WorldClient/MapObj.cpp
+@@ -56,6 +56,7 @@
+ #include "WoW/Source/WorldClient/MapObjGroup.h"
+ #include "WoW/Source/WorldClient/MapObjClusters.h"
+ #include "WoW/Source/WorldClient/MapObjShader23.h"
++#include "WoW/Source/WorldClient/WmoRetailInterior.h"
+ #include "WoW/Source/WorldClient/MapRenderChunk.h"
+ #include "WoW/Source/WorldClient/Types.h"
+ #include "WoW/Source/WorldClient/World.h"
+@@ -1162,6 +1163,9 @@
+     CMapObjGroup* group = this->GetGroup(groupIndex, 0);
+     DebugLog("%s %s", this->m_wmoName, group->m_groupName);
+ 
++    // WXL: interior vertex colours from the root's .wlx sidecar, before the portal fade below works on them
++    wxl::retailint::PrepareGroup(this, group, groupIndex);
++
+     if (!(group->m_unkLoadedFlag & 0x2)) {
+         this->AttenTransVerts(group);
+     }
+@@ -1941,6 +1945,7 @@
+     // WXL: shader 23 sidecar data (textures, arrays) of this root
+     wxl::shader23::Unload(this);
+     wxl::wmocs::Unload(this);
++    wxl::retailint::Unload(this);
+ 
+     int32_t freeData = 1;
+ 
+--- a/WoW/Source/WorldClient/MapObjRead.cpp
++++ b/WoW/Source/WorldClient/MapObjRead.cpp
+@@ -13,6 +13,7 @@
+ #include "WoW/Source/WorldClient/MapObj.h"
+ #include "WoW/Source/WorldClient/MapObjGroup.h"
+ #include "WoW/Source/WorldClient/MapObjShader23.h"
++#include "WoW/Source/WorldClient/WmoRetailInterior.h"
+ 
+ // STATIC: 0x00ADFC4C
+ TSList<CMapObj, TSGetExplicitLink<CMapObj> > CMapObj::s_asyncLoadQueue = TSExplicitList<CMapObj, offsetof(CMapObj, m_asyncLoadLink)>();
+@@ -461,6 +462,9 @@
+     // WXL: "<root>.s23" beside the root WMO carries the layers, UV sets and weights of its shader 23 materials
+     wxl::shader23::Load(this, this->m_wmoName);
+ 
++    // WXL: "<root>.wlx" beside the root WMO carries the retail lighting data of its interiors (WmoRetailInterior.h)
++    wxl::retailint::Load(this, this->m_wmoName);
++
+     return true;
+ }
+ 
+@@ -538,7 +542,8 @@
+         mapObj->CreateMaterial(this->m_batchList[i].m_texture);
+     }
+ 
+-    this->m_unkLoadedFlag = (this->m_unkLoadedFlag & ~0x2) | 0x1;
++    // WXL: 0x10000 = the retail interior bake of the previous load of this group no longer applies to the fresh colours
++    this->m_unkLoadedFlag = (this->m_unkLoadedFlag & ~(0x2u | 0x10000u)) | 0x1;
+ 
+     if (mapObj->m_header->m_flags & 0x1) {
+         this->m_unkLoadedFlag |= 0x2;
+--- a/WoW/Source/WorldClient/MapObjShader23.cpp
++++ b/WoW/Source/WorldClient/MapObjShader23.cpp
+@@ -1553,6 +1553,38 @@
+         return Find(mapObj) != nullptr;
+     }
+ 
++    void InvalidateColors(const CMapObj* mapObj, const CMapObjGroup* group)
++    {
++        const auto it = s_roots.find(mapObj);
++
++        if (it == s_roots.end()) {
++            return;
++        }
++
++        Root& r = *it->second;
++        const int32_t groupNumber = GroupNumber(mapObj, group);
++
++        if (groupNumber < 0 || static_cast<size_t>(groupNumber) >= r.groupRecord.size()) {
++            return;
++        }
++
++        const int32_t record = r.groupRecord[groupNumber];
++
++        if (record < 0 || static_cast<size_t>(record) >= r.groupData.size() || !r.groupData[record]) {
++            return;
++        }
++
++        GroupData& gd = *r.groupData[record];
++
++        for (auto& perMask : gd.colors) {
++            for (std::vector<CImVector>& layer : perMask) {
++                layer.clear();
++            }
++        }
++
++        FreeLayerBuffers(gd, 0, 0);
++    }
++
+     bool DrawBatch(Root* root, CMapObj* mapObj, CMapObjGroup* group, const SMOBatch& batch, const SMOMaterial& material, int32_t fogMode)
+     {
+         if (!root) {
+--- a/WoW/Source/WorldClient/MapObjShader23.h
++++ b/WoW/Source/WorldClient/MapObjShader23.h
+@@ -44,6 +44,11 @@
+     /// True when this root has a usable sidecar.
+     bool HasData(const CMapObj* mapObj);
+ 
++    /// Drops the colours shader 23 cached from `group`'s vertex colours and frees its layer buffers, so the next draw reads
++    /// the group's current CMapObjGroup::m_colorVertexList (WMO retail interior lighting rewrites it after the first draw
++    /// when its sidecar arrives late). Does nothing when the root has no shader 23 data for the group.
++    void InvalidateColors(const CMapObj* mapObj, const CMapObjGroup* group);
++
+     /// Draws `batch` as a shader 23 blend when its material is in the sidecar and everything it needs is ready.
+     /// `root` comes from Find() (null returns false). Returns false (nothing drawn, no state changed) when the caller has
+     /// to draw the batch the stock way. `fogMode` is the one the stock loop uses (2 exterior fog, 1 interior fog).
+--- /dev/null
++++ b/WoW/Source/WorldClient/WmoRetailInterior.h
+@@ -0,0 +1,60 @@
++// WXL: retail-style interior lighting of WMOs, from the "<root name>.wlx" sidecar that wxl-converter writes beside a root WMO.
++// Format: docs/WMO_LIGHTING_SIDECAR.md (WlxHeader / WlxGroupSummary / WlxEntry, little endian). Nothing is copied from it
++// into the converted WMO; this module only reads the sidecar.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Event.h)
++//
++// The 3.3.5a client lights an INTERIOR group (MOGP flag 0x2000) from its baked vertex colours (MOCV) alone, modulated 2x, and
++// ignores the light list. Interiors converted from a modern client carry almost black MOCV (the lighting lives in chunks the
++// 3.3.5a format has no slot for), or the converter's flat "brightness floor" instead. With a sidecar this module rebuilds the
++// vertex colours of every interior group once, on the CPU, the way the retail data describes them:
++//
++//     colour(v) = ambient(normal(v)) * AmbientScale  +  MocvScale * 2 * sourceMOCV(v)  +  LightScale * sum over lights
++//
++//   ambient    the group's MDAL colour (a flat replacement) when it has one, else the root's MAVG volume, three colours
++//              blended by the vertex normal (colour1 straight up, colour2 sideways, colour3 straight down), else MOHD's ambient.
++//   sourceMOCV the un-fixed MOCV copied into the sidecar (the converted file's own MOCV has been boosted by the converter).
++//   lights     the root's MNLD list (modern light definitions, 184 bytes each: colour, position, attenuation start/end,
++//              intensity): linear falloff between attenStart and attenEnd, Lambert on the vertex normal (with a small wrap).
++//
++// The colours are stored the way the client reads them (displayed = stored * 2, alpha untouched, so the transition batches keep
++// their blend weights), written into CMapObjGroup::m_colorVertexList in place before the group is first drawn and before the
++// client's own portal fade (AttenTransVerts) runs on them. Exterior groups (0x8) keep the stock world lighting.
++//
++// Without a sidecar, or for a group the sidecar has nothing for (no ambient volume, no lights), nothing changes.
++//
++//     [WMO Retail Interior]
++//     WMORetailInterior=1      ; 1 = look for <root>.wlx beside every root WMO that is loaded (default 0). The spelling
++//                              ; WMORetaiInterior is accepted too. Read when a root WMO loads: reload the area to apply.
++//     AmbientScale=1.0         ; multiplies the ambient term
++//     LightScale=1.0           ; multiplies the sum of the MNLD lights (0 = no local lights)
++//     MocvScale=1.0            ; weight of the source vertex colours (0 = ignore them)
++//     MaxBright=1.5            ; per channel cap on the lit result (1.0 = the texture's own colour, 2.0 = the client's limit)
++//     Wrap=0.25                ; Lambert wrap: 0 = hard terminator, 1 = flat (light reaches faces turned away from it)
++//     SpotAsPoint=1            ; MNLD spot lights (type 1) are lit as point lights (their cone is not decoded); 0 skips them
++//     DoodadSets=0             ; MNLD lights belong to a doodad set; only these sets' lights are baked (comma separated).
++//                              ; The colours are shared by every placement of the WMO, so one set list serves all of them.
++//     Log=0                    ; 1 = one line per sidecar and per baked group (category RETAILINT)
++#pragma once
++
++#include <cstdint>
++
++class CMapObj;
++class CMapObjGroup;
++
++namespace wxl::retailint
++{
++    /// True when [WMO Retail Interior] WMORetailInterior=1.
++    bool Enabled();
++
++    /// Looks for "<root>.wlx" beside the root WMO and queues its read on the async file queue (same priority as the root WMO's
++    /// own read). Does nothing when the module is off or the file does not exist. Call once the root's name is final.
++    void Load(CMapObj* mapObj, const char* wmoName);
++
++    /// Frees what Load made for this root and cancels a read still in flight. Safe when nothing was loaded.
++    void Unload(CMapObj* mapObj);
++
++    /// Rebuilds the vertex colours of one interior group from the root's sidecar, once per load of the group. Call at the start
++    /// of CMapObj::RenderGroup, before the client's portal fade. Costs one empty() test while no root has a sidecar. A group
++    /// reached before its sidecar has arrived is baked as soon as it is there (its vertex buffers are refilled).
++    void PrepareGroup(CMapObj* mapObj, CMapObjGroup* group, int32_t groupIndex);
++}
+--- /dev/null
++++ b/WoW/Source/WorldClient/WmoRetailInterior.cpp
+@@ -0,0 +1,638 @@
++// See WmoRetailInterior.h.
++#include "WoW/Source/WorldClient/WmoRetailInterior.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "Engine/Source/Base/Handle.h"
++#include "Engine/Source/BlizzardCore/SFile2-Core.h"
++#include "Engine/Source/Gx/CGxBuf.h"
++#include "Engine/Source/Os/TimeManager.h"
++#include "Engine/Source/Services/AsyncFile.h"
++#include "Engine/Source/Storm/H/storm.h"
++#include "Engine/Source/Tempest/C3Vector.h"
++#include "Engine/Source/Tempest/CAaBox.h"
++#include "Engine/Source/Tempest/CImVector.h"
++#include "Engine/Source/WXL/Ini.h"
++#include "Engine/Source/WXL/Log.h"
++#include "WoW/Source/WorldClient/MapObj.h"
++#include "WoW/Source/WorldClient/MapObjGroup.h"
++#include "WoW/Source/WorldClient/MapObjShader23.h"
++
++namespace wxl::retailint
++{
++    namespace
++    {
++        // ---- the sidecar's binary layout (docs/WMO_LIGHTING_SIDECAR.md section 5, tools/read_wlx.py) --------------------------
++        constexpr uint32_t kMagic = 0x31584C57; // "WLX1"
++        constexpr uint32_t kVersion = 1;
++        constexpr uint32_t kNoColor = 0xFFFFFFFFu;
++        constexpr uint32_t kMaxGroups = 0x10000;
++        constexpr uint32_t kMaxEntries = 0x100000;
++        constexpr uint32_t kStatusInterior = 0x02;
++        constexpr uint32_t kMnldStride = 184;     // MNLD entry
++        constexpr uint32_t kMavgStride = 48;      // MAVG / MAVD entry
++
++        struct FileHeader
++        {
++            uint32_t magic, version, rootVersion, groupCount, groupsMissing;
++            uint32_t summaryCount, summaryOffset, entryCount, entryOffset, inventoryCount, inventoryOffset;
++            uint32_t reserved[5];
++        };
++        static_assert(sizeof(FileHeader) == 64, "WlxHeader is 64 bytes");
++
++        struct FileGroupSummary
++        {
++            uint32_t group, status, mogpFlags, mogiFlags, vertexCount, fixupSplitVertex, mocvCount[2];
++            uint16_t batchCount[3], moprIndex, moprCount, reserved;
++            uint8_t fogIds[4];
++            uint32_t wmoGroupId, flags2, mdalColor, reserved2;
++        };
++        static_assert(sizeof(FileGroupSummary) == 64, "WlxGroupSummary is 64 bytes");
++
++        struct FileEntry
++        {
++            char tag[4];
++            uint32_t scope, group, instance, offset, size;
++        };
++        static_assert(sizeof(FileEntry) == 24, "WlxEntry is 24 bytes");
++
++        // ---- what is kept of it -----------------------------------------------------------------------------------------
++        struct Light
++        {
++            C3Vector pos;
++            float r, g, b;                // 0..1, already multiplied by nothing
++            float start, end, intensity;
++        };
++
++        struct GroupInfo
++        {
++            bool present = false;
++            uint32_t status = 0;
++            uint32_t vertexCount = 0;
++            uint32_t mdal = kNoColor;
++            const CImVector* mocv = nullptr; // the un-fixed source MOCV, set 0
++            uint32_t mocvCount = 0;
++        };
++
++        struct Root
++        {
++            const CMapObj* owner = nullptr;
++            uint8_t* file = nullptr;          // SMemAlloc'd, filled by the async read
++            size_t fileSize = 0;
++            CAsyncObject* async = nullptr;    // pending read, null once it finished or was cancelled
++            bool ready = false;
++            bool hasMavg = false;
++            float mavg[3][3] = {};            // colour1..3, rgb 0..1
++            float mohdAmbient[3] = {};
++            std::vector<Light> lights;        // only the doodad sets asked for, spots only when SpotAsPoint
++            std::vector<GroupInfo> groups;    // by group number
++            uint32_t baked = 0;
++
++            Root() = default;
++            Root(const Root&) = delete;
++            Root& operator=(const Root&) = delete;
++
++            ~Root()
++            {
++                if (file) {
++                    SMemFree(file, __FILE__, __LINE__, 0);
++                }
++            }
++        };
++
++        std::unordered_map<const CMapObj*, std::unique_ptr<Root>> s_roots;
++
++        constexpr uint32_t kBakedBit = 0x10000; // CMapObjGroup::m_unkLoadedFlag: this load of the group is already baked
++
++        const char* const kSection = "WMO Retail Interior";
++
++        bool LogEnabled()
++        {
++            return wxl::ini::GetBool(kSection, "Log", false);
++        }
++
++        // Colour u32 as the sidecar stores it: bytes B,G,R,A, i.e. 0xAARRGGBB.
++        void ColorToFloat(uint32_t c, float* rgb)
++        {
++            rgb[0] = static_cast<float>((c >> 16) & 255u) / 255.0f;
++            rgb[1] = static_cast<float>((c >> 8) & 255u) / 255.0f;
++            rgb[2] = static_cast<float>(c & 255u) / 255.0f;
++        }
++
++        template <typename T>
++        bool ReadAt(const Root& r, uint64_t offset, T* out)
++        {
++            if (offset + sizeof(T) > r.fileSize) {
++                return false;
++            }
++
++            std::memcpy(out, r.file + offset, sizeof(T));
++            return true;
++        }
++
++        // "0,5,12" -> {0, 5, 12}
++        std::vector<uint32_t> ParseSetList(const std::string& text)
++        {
++            std::vector<uint32_t> out;
++            size_t i = 0;
++
++            while (i < text.size()) {
++                while (i < text.size() && (text[i] < '0' || text[i] > '9')) {
++                    i++;
++                }
++
++                if (i >= text.size()) {
++                    break;
++                }
++
++                uint64_t v = 0;
++
++                while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
++                    v = std::min<uint64_t>(v * 10 + static_cast<uint64_t>(text[i] - '0'), 0xFFFFFFu);
++                    i++;
++                }
++
++                out.push_back(static_cast<uint32_t>(v));
++            }
++
++            return out;
++        }
++
++        // MNLD, root scope: 46 x 184 bytes in the sample. Layout (verified against the sample's 46 lights, see the header):
++        //   +0x00 u32 type (0 point, 1 spot)   +0x04 u32 index   +0x0C u32 doodad set the light belongs to
++        //   +0x10 colour (B,G,R,A)             +0x14 position (WMO local)
++        //   +0x2C attenStart   +0x30 attenEnd   +0x34 intensity
++        // The spot cone (rotation at +0x20, angles further on) is not decoded.
++        void ParseLights(Root& r, const uint8_t* data, uint32_t size)
++        {
++            if (!size || size % kMnldStride) {
++                if (size) {
++                    wxl::LogCat("RETAILINT", "MNLD is %u bytes, not a multiple of %u: lights ignored", size, kMnldStride);
++                }
++
++                return;
++            }
++
++            const std::vector<uint32_t> sets = ParseSetList(wxl::ini::GetText(kSection, "DoodadSets", "0"));
++            const bool spotAsPoint = wxl::ini::GetBool(kSection, "SpotAsPoint", true);
++
++            for (uint32_t off = 0; off + kMnldStride <= size; off += kMnldStride) {
++                uint32_t type, doodadSet, color;
++                float pos[3], atten[3];
++                std::memcpy(&type, data + off + 0x00, 4);
++                std::memcpy(&doodadSet, data + off + 0x0C, 4);
++                std::memcpy(&color, data + off + 0x10, 4);
++                std::memcpy(pos, data + off + 0x14, 12);
++                std::memcpy(atten, data + off + 0x2C, 12);
++
++                if (std::find(sets.begin(), sets.end(), doodadSet) == sets.end()) {
++                    continue;
++                }
++
++                if (type != 0 && !(type == 1 && spotAsPoint)) {
++                    continue;
++                }
++
++                const bool finite = std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]) && std::isfinite(atten[0]) &&
++                                    std::isfinite(atten[1]) && std::isfinite(atten[2]);
++
++                if (!finite || atten[1] <= 0.0f || atten[2] <= 0.0f) {
++                    continue;
++                }
++
++                Light l;
++                l.pos = C3Vector(pos[0], pos[1], pos[2]);
++                float rgb[3];
++                ColorToFloat(color, rgb);
++                l.r = rgb[0];
++                l.g = rgb[1];
++                l.b = rgb[2];
++                l.start = std::max(atten[0], 0.0f);
++                l.end = atten[1];
++                l.intensity = atten[2];
++                r.lights.push_back(l);
++            }
++        }
++
++        // MAVG, root scope: 48 bytes: pos 3f, start f, end f, colour1..3 u32 at +0x14/+0x18/+0x1C, flags u32, doodad set u16 at +0x24.
++        // The "global" volume of the doodad set 0 is used (else the first one): the colours are shared by every placement.
++        void ParseAmbient(Root& r, const uint8_t* data, uint32_t size)
++        {
++            if (size < kMavgStride) {
++                return;
++            }
++
++            uint32_t pick = 0;
++            bool picked = false;
++
++            for (uint32_t off = 0; off + kMavgStride <= size; off += kMavgStride) {
++                uint16_t set;
++                std::memcpy(&set, data + off + 0x24, 2);
++
++                if (set == 0) {
++                    pick = off;
++                    picked = true;
++                    break;
++                }
++            }
++
++            const uint8_t* e = data + (picked ? pick : 0);
++            uint32_t c[3];
++            std::memcpy(&c[0], e + 0x14, 4);
++            std::memcpy(&c[1], e + 0x18, 4);
++            std::memcpy(&c[2], e + 0x1C, 4);
++
++            for (int i = 0; i < 3; i++) {
++                ColorToFloat(c[i], r.mavg[i]);
++            }
++
++            r.hasMavg = true;
++        }
++
++        bool Parse(Root& r)
++        {
++            FileHeader h;
++
++            if (!ReadAt(r, 0, &h) || h.magic != kMagic || h.version != kVersion) {
++                return false;
++            }
++
++            const uint64_t sumEnd = static_cast<uint64_t>(h.summaryOffset) + static_cast<uint64_t>(h.summaryCount) * sizeof(FileGroupSummary);
++            const uint64_t entEnd = static_cast<uint64_t>(h.entryOffset) + static_cast<uint64_t>(h.entryCount) * sizeof(FileEntry);
++
++            if (sumEnd > r.fileSize || entEnd > r.fileSize || h.entryCount > kMaxEntries || h.summaryCount > kMaxGroups) {
++                return false;
++            }
++
++            for (uint32_t i = 0; i < h.summaryCount; i++) {
++                FileGroupSummary s;
++
++                if (!ReadAt(r, static_cast<uint64_t>(h.summaryOffset) + static_cast<uint64_t>(i) * sizeof(s), &s) || s.group >= kMaxGroups) {
++                    return false;
++                }
++
++                if (r.groups.size() <= s.group) {
++                    r.groups.resize(static_cast<size_t>(s.group) + 1);
++                }
++
++                GroupInfo& g = r.groups[s.group];
++                g.present = true;
++                g.status = s.status;
++                g.vertexCount = s.vertexCount;
++                g.mdal = s.mdalColor;
++            }
++
++            for (uint32_t i = 0; i < h.entryCount; i++) {
++                FileEntry e;
++
++                if (!ReadAt(r, static_cast<uint64_t>(h.entryOffset) + static_cast<uint64_t>(i) * sizeof(e), &e)) {
++                    return false;
++                }
++
++                if (static_cast<uint64_t>(e.offset) + e.size > r.fileSize) {
++                    continue; // a bad entry costs only itself
++                }
++
++                const uint8_t* data = r.file + e.offset;
++
++                if (e.scope == 0) {
++                    if (!std::memcmp(e.tag, "MNLD", 4)) {
++                        ParseLights(r, data, e.size);
++                    } else if (!std::memcmp(e.tag, "MAVG", 4)) {
++                        ParseAmbient(r, data, e.size);
++                    } else if (!std::memcmp(e.tag, "MOHD", 4) && e.size >= 0x20) {
++                        uint32_t amb;
++                        std::memcpy(&amb, data + 0x1C, 4);
++                        ColorToFloat(amb, r.mohdAmbient);
++                    }
++                } else if (e.group < r.groups.size()) {
++                    GroupInfo& g = r.groups[e.group];
++
++                    if (!std::memcmp(e.tag, "MOCV", 4) && e.instance == 0 && !g.mocv && (e.offset % alignof(CImVector)) == 0) {
++                        g.mocv = reinterpret_cast<const CImVector*>(data);
++                        g.mocvCount = e.size / 4u;
++                    }
++                }
++            }
++
++            return true;
++        }
++
++        void AsyncFailedCallback(CAsyncObject* object)
++        {
++            void* buffer = object->m_buffer;
++            AsyncFileReadDestroyObject(object);
++            SMemFree(buffer, __FILE__, __LINE__, 0);
++        }
++
++        // Runs on the main thread from the async file poll handler once the read finished.
++        void PostloadCallback(void* arg)
++        {
++            Root* r = static_cast<Root*>(arg);
++            AsyncFileReadDestroyObject(r->async);
++            r->async = nullptr;
++
++            if (Parse(*r)) {
++                r->ready = true;
++
++                if (LogEnabled()) {
++                    wxl::LogCat("RETAILINT", "sidecar loaded: %zu light(s) used, ambient volume %s, %zu group record(s)", r->lights.size(), r->hasMavg ? "yes" : "no",
++                                r->groups.size());
++                }
++            } else {
++                wxl::LogCat("RETAILINT", "not a usable version %u sidecar, ignored", kVersion);
++                SMemFree(r->file, __FILE__, __LINE__, 0);
++                r->file = nullptr;
++            }
++        }
++
++        struct Settings
++        {
++            float ambientScale, lightScale, mocvScale, maxBright, wrap;
++        };
++
++        Settings ReadSettings()
++        {
++            Settings s;
++            s.ambientScale = std::max(0.0f, wxl::ini::GetFloat(kSection, "AmbientScale", 1.0f));
++            s.lightScale = std::max(0.0f, wxl::ini::GetFloat(kSection, "LightScale", 1.0f));
++            s.mocvScale = std::max(0.0f, wxl::ini::GetFloat(kSection, "MocvScale", 1.0f));
++            s.maxBright = std::clamp(wxl::ini::GetFloat(kSection, "MaxBright", 1.5f), 0.1f, 2.0f);
++            s.wrap = std::clamp(wxl::ini::GetFloat(kSection, "Wrap", 0.25f), 0.0f, 1.0f);
++            return s;
++        }
++
++        float Lerp(float a, float b, float t)
++        {
++            return a + (b - a) * t;
++        }
++
++        uint8_t ToStored(float displayed, float maxBright)
++        {
++            // the client modulates by stored * 2: stored 127.5 is the texture's own colour
++            const float v = std::clamp(displayed, 0.0f, maxBright) * 127.5f;
++            return static_cast<uint8_t>(std::min(v + 0.5f, 255.0f));
++        }
++
++        // Rebuilds group->m_colorVertexList. False when the sidecar has nothing usable for this group (it is left as it was).
++        bool Bake(Root& r, CMapObjGroup* group, int32_t groupIndex, uint32_t* lightsUsed)
++        {
++            if (groupIndex < 0 || static_cast<size_t>(groupIndex) >= r.groups.size()) {
++                return false;
++            }
++
++            const GroupInfo& info = r.groups[groupIndex];
++            const int32_t count = group->m_vertexListCount;
++
++            // the sidecar record must describe this very group: same vertex count in the sidecar, the client's arrays and the
++            // source MOCV, and the sidecar must call it an interior group
++            if (!info.present || !(info.status & kStatusInterior) || count <= 0 || info.vertexCount != static_cast<uint32_t>(count) || !group->m_colorVertexList ||
++                group->m_colorVertexListSize != count || !group->m_vertexList) {
++                return false;
++            }
++
++            const bool flatAmbient = info.mdal != kNoColor;
++            float flat[3] = {};
++
++            if (flatAmbient) {
++                ColorToFloat(info.mdal, flat);
++            }
++
++            // classic WMO: no ambient volume, no group colour, no lights; its MOCV is already the lighting
++            if (!flatAmbient && !r.hasMavg && r.lights.empty()) {
++                return false;
++            }
++
++            const Settings s = ReadSettings();
++            const bool haveMocv = info.mocv && info.mocvCount == static_cast<uint32_t>(count) && s.mocvScale > 0.0f;
++
++            // the lights that can reach this group at all
++            std::vector<const Light*> reach;
++            const CAaBox& box = group->m_bbox;
++
++            if (s.lightScale > 0.0f) {
++                for (const Light& l : r.lights) {
++                    const float cx = std::clamp(l.pos.x, box.b.x, box.t.x) - l.pos.x;
++                    const float cy = std::clamp(l.pos.y, box.b.y, box.t.y) - l.pos.y;
++                    const float cz = std::clamp(l.pos.z, box.b.z, box.t.z) - l.pos.z;
++
++                    if (cx * cx + cy * cy + cz * cz < l.end * l.end) {
++                        reach.push_back(&l);
++                    }
++                }
++            }
++
++            // baseline when the group has neither an MDAL colour nor an ambient volume: the root's own ambient
++            const float* mohd = r.mohdAmbient;
++
++            for (int32_t i = 0; i < count; i++) {
++                const C3Vector& p = group->m_vertexList[i];
++                C3Vector n(0.0f, 0.0f, 1.0f);
++
++                if (group->m_normalList && i < group->m_normalListCount) {
++                    n = group->m_normalList[i];
++                }
++
++                float rgb[3];
++
++                if (flatAmbient) {
++                    rgb[0] = flat[0];
++                    rgb[1] = flat[1];
++                    rgb[2] = flat[2];
++                } else if (r.hasMavg) {
++                    const float t = std::clamp(n.z, -1.0f, 1.0f);
++                    const float* edge = t >= 0.0f ? r.mavg[0] : r.mavg[2];
++                    const float w = std::fabs(t);
++
++                    for (int c = 0; c < 3; c++) {
++                        rgb[c] = Lerp(r.mavg[1][c], edge[c], w);
++                    }
++                } else {
++                    rgb[0] = mohd[0];
++                    rgb[1] = mohd[1];
++                    rgb[2] = mohd[2];
++                }
++
++                for (int c = 0; c < 3; c++) {
++                    rgb[c] *= s.ambientScale;
++                }
++
++                if (haveMocv) {
++                    const CImVector& m = info.mocv[i];
++                    rgb[0] += s.mocvScale * 2.0f * static_cast<float>(m.r) / 255.0f;
++                    rgb[1] += s.mocvScale * 2.0f * static_cast<float>(m.g) / 255.0f;
++                    rgb[2] += s.mocvScale * 2.0f * static_cast<float>(m.b) / 255.0f;
++                }
++
++                for (const Light* l : reach) {
++                    const float dx = l->pos.x - p.x;
++                    const float dy = l->pos.y - p.y;
++                    const float dz = l->pos.z - p.z;
++                    const float d2 = dx * dx + dy * dy + dz * dz;
++
++                    if (d2 >= l->end * l->end) {
++                        continue;
++                    }
++
++                    const float d = std::sqrt(d2);
++                    const float fall = d <= l->start ? 1.0f : (l->end - d) / (l->end - l->start);
++                    float facing = 1.0f;
++
++                    if (d > 1.0e-4f) {
++                        const float nl = (n.x * dx + n.y * dy + n.z * dz) / d;
++                        facing = std::clamp((nl + s.wrap) / (1.0f + s.wrap), 0.0f, 1.0f);
++                    }
++
++                    const float k = s.lightScale * l->intensity * std::clamp(fall, 0.0f, 1.0f) * facing;
++                    rgb[0] += l->r * k;
++                    rgb[1] += l->g * k;
++                    rgb[2] += l->b * k;
++                }
++
++                CImVector& out = group->m_colorVertexList[i];
++                out.r = ToStored(rgb[0], s.maxBright);
++                out.g = ToStored(rgb[1], s.maxBright);
++                out.b = ToStored(rgb[2], s.maxBright);
++                // out.a stays: it is the transition batches' exterior / interior blend weight
++            }
++
++            *lightsUsed = static_cast<uint32_t>(reach.size());
++            return true;
++        }
++    }
++
++    bool Enabled()
++    {
++        return wxl::ini::GetBool(kSection, "WMORetailInterior", wxl::ini::GetBool(kSection, "WMORetaiInterior", false));
++    }
++
++    void Load(CMapObj* mapObj, const char* wmoName)
++    {
++        Unload(mapObj);
++
++        if (!Enabled() || !wmoName) {
++            return;
++        }
++
++        std::string path(wmoName);
++        const size_t dot = path.find_last_of('.');
++
++        if (dot == std::string::npos) {
++            return;
++        }
++
++        path.replace(dot, std::string::npos, ".wlx");
++
++        SFileImpl* file = nullptr;
++
++        if (!SFileOpenFile(path.c_str(), &file) || !file) {
++            return; // no sidecar: an ordinary WMO
++        }
++
++        const uint32_t size = SFileGetFileSize(file, nullptr);
++
++        if (size < sizeof(FileHeader) || size >= (1u << 30)) {
++            SFileCloseFile(file);
++            return;
++        }
++
++        // Same protocol as the shader 23 sidecar: the read goes through the async file queue right behind the root WMO's own,
++        // and the sidecar is used once it is parsed in the postload callback on the main thread.
++        auto root = std::make_unique<Root>();
++        root->owner = mapObj;
++        root->fileSize = size;
++        root->file = static_cast<uint8_t*>(SMemAlloc(size, __FILE__, __LINE__, 0));
++
++        CAsyncObject* object = AsyncFileReadAllocObject();
++        object->m_file = file;
++        object->m_buffer = root->file;
++        object->m_size = size;
++        object->m_userArg = root.get();
++        object->m_userPostloadCallback = reinterpret_cast<void*>(PostloadCallback);
++        object->m_priority = 124;
++        root->async = object;
++
++        s_roots[mapObj] = std::move(root);
++        AsyncFileReadObject(object, 0);
++    }
++
++    void Unload(CMapObj* mapObj)
++    {
++        const auto it = s_roots.find(mapObj);
++
++        if (it == s_roots.end()) {
++            return;
++        }
++
++        Root& r = *it->second;
++
++        if (r.async) {
++            // same protocol as CMapObj::Clear: when the read is in flight the cancel callback frees the buffer later
++            const int32_t freeData = AsyncFile::Cancel(r.async, AsyncFailedCallback);
++            r.async = nullptr;
++
++            if (!freeData) {
++                r.file = nullptr;
++            }
++        }
++
++        s_roots.erase(it);
++    }
++
++    void PrepareGroup(CMapObj* mapObj, CMapObjGroup* group, int32_t groupIndex)
++    {
++        if (s_roots.empty() || (group->m_unkLoadedFlag & kBakedBit)) {
++            return;
++        }
++
++        const auto it = s_roots.find(mapObj);
++
++        if (it == s_roots.end() || !it->second->ready) {
++            return; // no sidecar, or still on its way: the group is baked when it is there
++        }
++
++        // exterior groups keep the stock world lighting; a group whose colours are not loaded yet is looked at again next frame
++        if (!(group->m_unkLoadedFlag & 0x1) || (group->m_flags & 0x8) || !(group->m_flags & 0x2000) || !group->m_colorVertexList) {
++            return;
++        }
++
++        Root& r = *it->second;
++        const auto start = OsGetAsyncTimeMs();
++        uint32_t lightsUsed = 0;
++        const bool baked = Bake(r, group, groupIndex, &lightsUsed);
++
++        // decided for this load of the group, either way (a reload of the group clears the bit, see CMapObjGroup::Create)
++        group->m_unkLoadedFlag |= kBakedBit;
++
++        if (!baked) {
++            return;
++        }
++
++        r.baked++;
++
++        // The group may have been drawn before its colours changed (the sidecar arrived late): refill the stock vertex buffer,
++        // drop shader 23's cached copies of the colours, and let the client's portal fade run again on the new colours.
++        if (group->m_vertsBlock && group->m_vertsBlock->m_buffer) {
++            group->m_vertsBlock->m_buffer->m_hasData = 0;
++        }
++
++        wxl::shader23::InvalidateColors(mapObj, group);
++
++        if (!(mapObj->m_header->m_flags & 0x1)) {
++            group->m_unkLoadedFlag &= ~0x2u;
++        }
++
++        if (LogEnabled()) {
++            wxl::LogCat("RETAILINT", "group %d '%s': %d vertices lit by %u light(s) in %u ms", groupIndex, group->m_groupName ? group->m_groupName : "", group->m_vertexListCount,
++                        lightsUsed, static_cast<uint32_t>(OsGetAsyncTimeMs() - start));
++        }
++    }
++}

@@ -1553,6 +1553,38 @@ namespace wxl::shader23
         return Find(mapObj) != nullptr;
     }
 
+    void InvalidateColors(const CMapObj* mapObj, const CMapObjGroup* group)
+    {
+        const auto it = s_roots.find(mapObj);
+
+        if (it == s_roots.end()) {
+            return;
+        }
+
+        Root& r = *it->second;
+        const int32_t groupNumber = GroupNumber(mapObj, group);
+
+        if (groupNumber < 0 || static_cast<size_t>(groupNumber) >= r.groupRecord.size()) {
+            return;
+        }
+
+        const int32_t record = r.groupRecord[groupNumber];
+
+        if (record < 0 || static_cast<size_t>(record) >= r.groupData.size() || !r.groupData[record]) {
+            return;
+        }
+
+        GroupData& gd = *r.groupData[record];
+
+        for (auto& perMask : gd.colors) {
+            for (std::vector<CImVector>& layer : perMask) {
+                layer.clear();
+            }
+        }
+
+        FreeLayerBuffers(gd, 0, 0);
+    }
+
     bool DrawBatch(Root* root, CMapObj* mapObj, CMapObjGroup* group, const SMOBatch& batch, const SMOMaterial& material, int32_t fogMode)
     {
         if (!root) {

@@ -1,0 +1,276 @@
+--- a/README.md
++++ b/README.md
+@@ -320,13 +320,15 @@
+ Wrap=0.25            ; Lambert wrap: 0 = hard terminator, 1 = flat
+ SpotAsPoint=1        ; MNLD spot lights are lit as point lights (the cone is not decoded); 0 skips them
+ DoodadSets=0         ; doodad sets whose MNLD lights are baked (comma separated)
++Doodads=1            ; 1 = the WMO's doodads in baked groups are lit by the same lights (0 = their stock MODD colour)
+ Log=0                ; 1 = one line per sidecar and per baked group (category RETAILINT)
+ ```
+ 
+ * **Model:** `colour(v) = ambient(normal) * AmbientScale + MocvScale * 2 * sourceMOCV(v) + LightScale * sum(lights)`. The ambient is the group's `MDAL` colour when it has one, else the root's `MAVG` volume (three colours blended by the vertex normal: colour 1 straight up, colour 2 sideways, colour 3 straight down), else `MOHD`'s ambient. The source MOCV is the un-fixed copy in the sidecar (the converted file's own MOCV has been boosted by the converter). The lights are the root's `MNLD` list: linear falloff between `attenStart` and `attenEnd`, Lambert on the vertex normal with a wrap. No shadows: a light reaches every vertex in range, through walls too, as the radii are authored for rooms.
+ * **What is written:** the client's own vertex colour array (`CMapObjGroup::m_colorVertexList`, stored colour * 2 = what is shown), alpha untouched so the transition batches keep their blend weights, before the client's portal fade (`AttenTransVerts`) runs. The stock draw and shader 23 both read it. Exterior groups (flag `0x8`) keep the stock world lighting, and so does any group the sidecar has nothing for (no ambient volume, no `MDAL`, no lights) or whose vertex count does not match.
++* **Doodads (`Doodads=1`):** the stock client does not light a WMO's own doodads (the M2 models of `MODD`) from the vertex colours: each gets its ambient and diffuse colour from its `MODD` colour when it is created (`CMap::CreateDoodadDef`), which after the conversion no longer matches the room. For a doodad in an interior group the sidecar describes, `CMapObj::CreateRefs` now asks this module for the colour at the doodad's position: the group's ambient (all three `MAVG` colours, the sideways one counted twice) plus every `MNLD` light in range, weighted by falloff squared so the nearest lamp dominates, scaled by the brightest channel when the sum passes 1 (a sum of many lamps clamped per channel would turn white; this keeps the hue). That colour goes through the client's own `AdjustLightmap` with the limits `CreateDoodadDef` uses (diffuse at least 112 bright, ambient at most 96), so the brightness range of doodads is unchanged and only the colour follows the lights: a doodad under a blue lamp is lit blue, one by a warm lamp orange. Doodads made before the sidecar arrived are done when it does (every placement of the WMO in the placement table). Exterior groups and groups without sidecar data keep their `MODD` colour. The model's lighting direction is still the client's fixed interior sun direction: the lights give the colour, not a direction.
+ * **Async:** the sidecar is read through the engine's async file queue like the `.s23`; a group drawn before it arrives is baked when it is there (its vertex buffers are refilled and shader 23's cached colours dropped).
+-* **Limits:** the colours are shared by every placement of a WMO, so the doodad set list is global (`DoodadSets`), not per placement. The three `MAVG` colour roles, the `MNLD` field layout and the doodad-set field (offset `0x0C`) are read from one sample WMO and flagged `[HYP]` in the documentation: tune with the scales above. Day / night, material emissive (`F_SIDN`), per-group fog and doodad light colours are not done. The bake runs on the main thread when a group is first drawn (a few ms for a group of 13000 vertices and 33 lights).
++* **Limits:** the colours are shared by every placement of a WMO, so the doodad set list is global (`DoodadSets`), not per placement. The three `MAVG` colour roles, the `MNLD` field layout and the doodad-set field (offset `0x0C`) are read from one sample WMO and flagged `[HYP]` in the documentation: tune with the scales above. Day / night, material emissive (`F_SIDN`) and per-group fog are not done. The bake runs on the main thread when a group is first drawn (a few ms for a group of 13000 vertices and 33 lights).
+ * Parser and bake: `WoW/Source/WorldClient/WmoRetailInterior.*`.
+ 
+ ### Terrain sidecar (`.adx`): texture layers beyond the 4 of a 3.3.5a ADT
+--- a/WoW/Source/WorldClient/MapObj.cpp
++++ b/WoW/Source/WorldClient/MapObj.cpp
+@@ -2791,6 +2791,9 @@
+             mapDoodadDef->m_flags = static_cast<MapObjFlag>((mapDoodadDef->m_flags & ~0x2) | 0x4);
+         } else {
+             mapDoodadDef->m_flags = static_cast<MapObjFlag>(mapDoodadDef->m_flags | 0x2);
++
++            // WXL: an interior doodad takes its colour from the room's lights (WmoRetailInterior.h) instead of its MODD colour
++            wxl::retailint::LightDoodad(mapObj, mapObjDefGroup->m_groupNum, doodadDef->m_position, mapDoodadDef);
+         }
+     }
+ 
+--- a/WoW/Source/WorldClient/WmoRetailInterior.h
++++ b/WoW/Source/WorldClient/WmoRetailInterior.h
+@@ -20,6 +20,12 @@
+ // their blend weights), written into CMapObjGroup::m_colorVertexList in place before the group is first drawn and before the
+ // client's own portal fade (AttenTransVerts) runs on them. Exterior groups (0x8) keep the stock world lighting.
+ //
++// The WMO's own doodads (the M2 models listed in MODD) are not lit from those vertex colours: the stock client lights one
++// from its MODD colour (CMap::CreateDoodadDef), which after the conversion no longer matches the room. For a doodad in a
++// group this module bakes, the colour comes from the same model at the doodad's position instead (ambient + the MNLD lights
++// reaching it, no facing term: the model has its own normals), through the client's own AdjustLightmap, so a doodad under a
++// blue lamp is lit blue and one by a torch orange, with the client's brightness limits for doodads unchanged.
++//
+ // Without a sidecar, or for a group the sidecar has nothing for (no ambient volume, no lights), nothing changes.
+ //
+ //     [WMO Retail Interior]
+@@ -33,11 +39,14 @@
+ //     SpotAsPoint=1            ; MNLD spot lights (type 1) are lit as point lights (their cone is not decoded); 0 skips them
+ //     DoodadSets=0             ; MNLD lights belong to a doodad set; only these sets' lights are baked (comma separated).
+ //                              ; The colours are shared by every placement of the WMO, so one set list serves all of them.
++//     Doodads=1                ; 1 = the WMO's doodads in baked groups take their colour from the same lights (0 = stock MODD colour)
+ //     Log=0                    ; 1 = one line per sidecar and per baked group (category RETAILINT)
+ #pragma once
+ 
+ #include <cstdint>
+ 
++class C3Vector;
++class CMapDoodadDef;
+ class CMapObj;
+ class CMapObjGroup;
+ 
+@@ -57,4 +66,10 @@
+     /// of CMapObj::RenderGroup, before the client's portal fade. Costs one empty() test while no root has a sidecar. A group
+     /// reached before its sidecar has arrived is baked as soon as it is there (its vertex buffers are refilled).
+     void PrepareGroup(CMapObj* mapObj, CMapObjGroup* group, int32_t groupIndex);
++
++    /// Sets the ambient and diffuse colour of one of the WMO's doodads from the sidecar's lights, when the doodad sits in an
++    /// interior group the sidecar describes. `localPos` is the doodad's position in WMO space (SMODoodadDef::m_position).
++    /// Call right after CMap::CreateDoodadDef has marked the doodad interior. Doodads made before the sidecar arrived are
++    /// done when it does. Does nothing without a usable sidecar or with Doodads=0.
++    void LightDoodad(CMapObj* mapObj, uint32_t groupNum, const C3Vector& localPos, CMapDoodadDef* doodad);
+ }
+--- a/WoW/Source/WorldClient/WmoRetailInterior.cpp
++++ b/WoW/Source/WorldClient/WmoRetailInterior.cpp
+@@ -22,9 +22,13 @@
+ #include "Engine/Source/Tempest/CImVector.h"
+ #include "Engine/Source/WXL/Ini.h"
+ #include "Engine/Source/WXL/Log.h"
++#include "WoW/Source/WorldClient/Map.h"
++#include "WoW/Source/WorldClient/MapDoodadDef.h"
+ #include "WoW/Source/WorldClient/MapObj.h"
++#include "WoW/Source/WorldClient/MapObjDef.h"
+ #include "WoW/Source/WorldClient/MapObjGroup.h"
+ #include "WoW/Source/WorldClient/MapObjShader23.h"
++#include "WoW/Source/WorldClient/Types.h"
+ 
+ namespace wxl::retailint
+ {
+@@ -326,6 +330,8 @@
+             return true;
+         }
+ 
++        void RelightDoodads(const Root& r); // below, once Settings is known
++
+         void AsyncFailedCallback(CAsyncObject* object)
+         {
+             void* buffer = object->m_buffer;
+@@ -347,6 +353,8 @@
+                     wxl::LogCat("RETAILINT", "sidecar loaded: %zu light(s) used, ambient volume %s, %zu group record(s)", r->lights.size(), r->hasMavg ? "yes" : "no",
+                                 r->groups.size());
+                 }
++
++                RelightDoodads(*r);
+             } else {
+                 wxl::LogCat("RETAILINT", "not a usable version %u sidecar, ignored", kVersion);
+                 SMemFree(r->file, __FILE__, __LINE__, 0);
+@@ -382,6 +390,147 @@
+             return static_cast<uint8_t>(std::min(v + 0.5f, 255.0f));
+         }
+ 
++        bool DoodadsEnabled()
++        {
++            return wxl::ini::GetBool(kSection, "Doodads", true);
++        }
++
++        // What reaches a doodad standing at `p` (WMO space) in group `groupIndex`, on the 0..255 scale the client's doodad
++        // lighting takes (what a MODD colour is): the ambient (all three MAVG colours, the sideways one twice, as a model is lit
++        // from every side) plus every light in range (falloff squared, so the nearest lamp dominates), scaled by the brightest channel when the sum passes 1 so the hue survives. No facing term: the model's own normals do that. False
++        // when the sidecar does not describe the group as an interior it has lighting data for.
++        bool DoodadColor(const Root& r, const Settings& s, int32_t groupIndex, const C3Vector& p, CImVector* out)
++        {
++            if (groupIndex < 0 || static_cast<size_t>(groupIndex) >= r.groups.size()) {
++                return false;
++            }
++
++            const GroupInfo& info = r.groups[groupIndex];
++
++            if (!info.present || !(info.status & kStatusInterior)) {
++                return false;
++            }
++
++            const bool flat = info.mdal != kNoColor;
++
++            if (!flat && !r.hasMavg && r.lights.empty()) {
++                return false;
++            }
++
++            float rgb[3];
++
++            if (flat) {
++                ColorToFloat(info.mdal, rgb);
++            } else if (r.hasMavg) {
++                for (int c = 0; c < 3; c++) {
++                    rgb[c] = (r.mavg[0][c] + 2.0f * r.mavg[1][c] + r.mavg[2][c]) * 0.25f;
++                }
++            } else {
++                rgb[0] = r.mohdAmbient[0];
++                rgb[1] = r.mohdAmbient[1];
++                rgb[2] = r.mohdAmbient[2];
++            }
++
++            for (int c = 0; c < 3; c++) {
++                rgb[c] *= s.ambientScale;
++            }
++
++            if (s.lightScale > 0.0f) {
++                for (const Light& l : r.lights) {
++                    const float dx = l.pos.x - p.x;
++                    const float dy = l.pos.y - p.y;
++                    const float dz = l.pos.z - p.z;
++                    const float d2 = dx * dx + dy * dy + dz * dz;
++
++                    if (d2 >= l.end * l.end) {
++                        continue;
++                    }
++
++                    const float d = std::sqrt(d2);
++                    const float fall = d <= l.start ? 1.0f : (l.end - d) / (l.end - l.start);
++                    // squared falloff: the nearest lights dominate, so a doodad takes the colour of the lamp it stands under
++                    const float f = std::clamp(fall, 0.0f, 1.0f);
++                    const float k = s.lightScale * l.intensity * f * f;
++                    rgb[0] += l.r * k;
++                    rgb[1] += l.g * k;
++                    rgb[2] += l.b * k;
++                }
++            }
++
++            // Many overlapping lights add up past 1 in every channel, and clamping each channel would turn that white. Scale by
++            // the brightest channel instead: the hue stays, and the client's AdjustLightmap sets the brightness of a doodad.
++            const float peak = std::max({rgb[0], rgb[1], rgb[2]});
++
++            if (peak > 1.0f) {
++                for (int c = 0; c < 3; c++) {
++                    rgb[c] /= peak;
++                }
++            }
++
++            out->r = static_cast<uint8_t>(std::clamp(rgb[0], 0.0f, 1.0f) * 255.0f + 0.5f);
++            out->g = static_cast<uint8_t>(std::clamp(rgb[1], 0.0f, 1.0f) * 255.0f + 0.5f);
++            out->b = static_cast<uint8_t>(std::clamp(rgb[2], 0.0f, 1.0f) * 255.0f + 0.5f);
++            out->a = 0xFF;
++            return true;
++        }
++
++        // The doodad's ambient and diffuse colour, from DoodadColor through the client's own AdjustLightmap with the limits
++        // CMap::CreateDoodadDef uses for a MODD colour (diffuse at least 112 bright, ambient at most 96).
++        bool ApplyToDoodad(const Root& r, const Settings& s, int32_t groupIndex, const C3Vector& localPos, CMapDoodadDef* doodad)
++        {
++            CImVector color;
++
++            if (!DoodadColor(r, s, groupIndex, localPos, &color)) {
++                return false;
++            }
++
++            color.a = doodad->m_m2DiffuseColor.a;
++            CImVector limit;
++            *reinterpret_cast<uint32_t*>(&limit) = 112;
++            doodad->AdjustLightmap(&color, &doodad->m_m2DiffuseColor, limit, &doodad->m_m2AmbientColor, 96);
++            return true;
++        }
++
++        // The sidecar arrived after the WMO's doodads were made: light the interior ones of every placement of this WMO now.
++        void RelightDoodads(const Root& r)
++        {
++            if (!DoodadsEnabled()) {
++                return;
++            }
++
++            const Settings s = ReadSettings();
++            uint32_t done = 0;
++
++            for (CMapObjDef* def = CMap::mapObjDefHash.m_fulllist.Head(); def; def = CMap::mapObjDefHash.m_fulllist.Next(def)) {
++                if (def->m_owner != r.owner) {
++                    continue;
++                }
++
++                for (CMapBaseObjLink* link = def->m_mapObjDefGroupLinkList.Head(); link; link = def->m_mapObjDefGroupLinkList.Next(link)) {
++                    CMapObjDefGroup* defGroup = static_cast<CMapObjDefGroup*>(link->m_owner);
++
++                    for (CMapBaseObjLink* dl = defGroup->m_doodadDefLinkList.Head(); dl; dl = defGroup->m_doodadDefLinkList.Next(dl)) {
++                        CMapDoodadDef* doodad = static_cast<CMapDoodadDef*>(dl->m_owner);
++
++                        if (!(doodad->m_flags & MAPOBJ_FLAG_INTERIOR)) {
++                            continue;
++                        }
++
++                        // the doodad's own matrix holds its position in WMO space (CMap::CreateDoodadDef)
++                        const C3Vector local(doodad->m_identity.d0, doodad->m_identity.d1, doodad->m_identity.d2);
++
++                        if (ApplyToDoodad(r, s, static_cast<int32_t>(defGroup->m_groupNum), local, doodad)) {
++                            done++;
++                        }
++                    }
++                }
++            }
++
++            if (done && LogEnabled()) {
++                wxl::LogCat("RETAILINT", "%u doodad(s) lit from the sidecar's lights", done);
++            }
++        }
++
+         // Rebuilds group->m_colorVertexList. False when the sidecar has nothing usable for this group (it is left as it was).
+         bool Bake(Root& r, CMapObjGroup* group, int32_t groupIndex, uint32_t* lightsUsed)
+         {
+@@ -587,6 +736,21 @@
+         s_roots.erase(it);
+     }
+ 
++    void LightDoodad(CMapObj* mapObj, uint32_t groupNum, const C3Vector& localPos, CMapDoodadDef* doodad)
++    {
++        if (s_roots.empty() || !DoodadsEnabled()) {
++            return;
++        }
++
++        const auto it = s_roots.find(mapObj);
++
++        if (it == s_roots.end() || !it->second->ready) {
++            return; // done by RelightDoodads when the sidecar is there
++        }
++
++        ApplyToDoodad(*it->second, ReadSettings(), static_cast<int32_t>(groupNum), localPos, doodad);
++    }
++
+     void PrepareGroup(CMapObj* mapObj, CMapObjGroup* group, int32_t groupIndex)
+     {
+         if (s_roots.empty() || (group->m_unkLoadedFlag & kBakedBit)) {

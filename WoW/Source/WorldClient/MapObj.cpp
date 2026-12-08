@@ -56,6 +56,7 @@
 #include "WoW/Source/WorldClient/MapObjGroup.h"
 #include "WoW/Source/WorldClient/MapObjClusters.h"
 #include "WoW/Source/WorldClient/MapObjShader23.h"
+#include "WoW/Source/WorldClient/WmoRetailInterior.h"
 #include "WoW/Source/WorldClient/MapRenderChunk.h"
 #include "WoW/Source/WorldClient/Types.h"
 #include "WoW/Source/WorldClient/World.h"
@@ -1162,6 +1163,9 @@ void CMapObj::RenderGroup(int32_t groupIndex, C44Matrix& matrix, TSExplicitList<
     CMapObjGroup* group = this->GetGroup(groupIndex, 0);
     DebugLog("%s %s", this->m_wmoName, group->m_groupName);
 
+    // WXL: interior vertex colours from the root's .wlx sidecar, before the portal fade below works on them
+    wxl::retailint::PrepareGroup(this, group, groupIndex);
+
     if (!(group->m_unkLoadedFlag & 0x2)) {
         this->AttenTransVerts(group);
     }
@@ -1941,6 +1945,7 @@ void CMapObj::Clear() {
     // WXL: shader 23 sidecar data (textures, arrays) of this root
     wxl::shader23::Unload(this);
     wxl::wmocs::Unload(this);
+    wxl::retailint::Unload(this);
 
     int32_t freeData = 1;
 
@@ -2786,6 +2791,9 @@ void CMapObj::CreateRefs(CMapObj* mapObj, CMapObjGroup* mapObjGroup, CMapObjDef*
             mapDoodadDef->m_flags = static_cast<MapObjFlag>((mapDoodadDef->m_flags & ~0x2) | 0x4);
         } else {
             mapDoodadDef->m_flags = static_cast<MapObjFlag>(mapDoodadDef->m_flags | 0x2);
+
+            // WXL: an interior doodad takes its colour from the room's lights (WmoRetailInterior.h) instead of its MODD colour
+            wxl::retailint::LightDoodad(mapObj, mapObjDefGroup->m_groupNum, doodadDef->m_position, mapDoodadDef);
         }
     }
 

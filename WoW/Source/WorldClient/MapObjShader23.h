@@ -44,6 +44,11 @@ namespace wxl::shader23
     /// True when this root has a usable sidecar.
     bool HasData(const CMapObj* mapObj);
 
+    /// Drops the colours shader 23 cached from `group`'s vertex colours and frees its layer buffers, so the next draw reads
+    /// the group's current CMapObjGroup::m_colorVertexList (WMO retail interior lighting rewrites it after the first draw
+    /// when its sidecar arrives late). Does nothing when the root has no shader 23 data for the group.
+    void InvalidateColors(const CMapObj* mapObj, const CMapObjGroup* group);
+
     /// Draws `batch` as a shader 23 blend when its material is in the sidecar and everything it needs is ready.
     /// `root` comes from Find() (null returns false). Returns false (nothing drawn, no state changed) when the caller has
     /// to draw the batch the stock way. `fogMode` is the one the stock loop uses (2 exterior fog, 1 interior fog).

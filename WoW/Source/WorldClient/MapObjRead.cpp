@@ -13,6 +13,7 @@
 #include "WoW/Source/WorldClient/MapObj.h"
 #include "WoW/Source/WorldClient/MapObjGroup.h"
 #include "WoW/Source/WorldClient/MapObjShader23.h"
+#include "WoW/Source/WorldClient/WmoRetailInterior.h"
 
 // STATIC: 0x00ADFC4C
 TSList<CMapObj, TSGetExplicitLink<CMapObj> > CMapObj::s_asyncLoadQueue = TSExplicitList<CMapObj, offsetof(CMapObj, m_asyncLoadLink)>();
@@ -461,6 +462,9 @@ bool CMapObj::Read(char* fileName) {
     // WXL: "<root>.s23" beside the root WMO carries the layers, UV sets and weights of its shader 23 materials
     wxl::shader23::Load(this, this->m_wmoName);
 
+    // WXL: "<root>.wlx" beside the root WMO carries the retail lighting data of its interiors (WmoRetailInterior.h)
+    wxl::retailint::Load(this, this->m_wmoName);
+
     return true;
 }
 
@@ -538,7 +542,8 @@ void CMapObjGroup::Create() {
         mapObj->CreateMaterial(this->m_batchList[i].m_texture);
     }
 
-    this->m_unkLoadedFlag = (this->m_unkLoadedFlag & ~0x2) | 0x1;
+    // WXL: 0x10000 = the retail interior bake of the previous load of this group no longer applies to the fresh colours
+    this->m_unkLoadedFlag = (this->m_unkLoadedFlag & ~(0x2u | 0x10000u)) | 0x1;
 
     if (mapObj->m_header->m_flags & 0x1) {
         this->m_unkLoadedFlag |= 0x2;
