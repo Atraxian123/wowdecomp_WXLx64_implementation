@@ -102,6 +102,7 @@
 #include "WoW/Source/Game/GameClient/ProjectTex.h"
 #include "Engine/Source/WXL/WaterHooks.h"
 #include "Engine/Source/WXL/Ini.h"
+#include "WoW/Source/WorldClient/WmoDoodadHide.h"
 #include "WoW/Source/WorldClient/TerrainSidecar.h"
 
 // STATIC: 0x00ADEE48
@@ -3834,7 +3835,7 @@ CSortEntry::CSortEntry() {
 // VERIFY: 8dcf7c04 manual
 // OFFSET: 0x007998A0
 void CWorldScene::AddDoodadDefs(TSList<CMapBaseObjLink, TSGetExplicitLink<CMapBaseObjLink> >* linkList, uint32_t index) {
-    if (!(CWorld::enables & Enable_Doodads)) {
+    if (!(CWorld::enables & Enable_Doodads) || wxl::wmodoodads::Hidden()) { // WXL: [WMO] HideDoodads (only WMO groups come through here)
         return;
     }
 
@@ -3921,6 +3922,10 @@ void CWorldScene::CullDoodadsExterior(TSList<CMapBaseObjLink, TSGetExplicitLink<
 // VERIFY: c1e21c79 manual
 // OFFSET: 0x00799B70
 void CWorldScene::CullDoodadsInterior(TSList<CMapBaseObjLink, TSGetExplicitLink<CMapBaseObjLink> >* linkList, CWFrustum* frustum, uint16_t fadeLevel, int32_t interior) {
+    if (wxl::wmodoodads::Hidden()) { // WXL: [WMO] HideDoodads (only WMO groups come through here)
+        return;
+    }
+
     for (CMapBaseObjLink* link = linkList->Head(); link; link = linkList->Next(link)) {
         CMapDoodadDef* doodadDef = static_cast<CMapDoodadDef*>(link->m_owner);
 

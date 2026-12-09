@@ -1,0 +1,83 @@
+diff --git a/Example config files/WXLSetup WMO doodads.ini b/Example config files/WXLSetup WMO doodads.ini
+new file mode 100644
+index 0000000..7461f12
+--- /dev/null
++++ b/Example config files/WXLSetup WMO doodads.ini	
+@@ -0,0 +1,6 @@
++; Paste this key into the [WMO] section of WXLSetup.ini.
++; It can be changed while playing (the ini is polled).
++
++[WMO]
++HideDoodads=0    ; 1 = the doodads of WMOs (lamps, banners, props standing in the WMO groups) are not drawn.
++                 ;     They still load. Terrain doodads, creatures and game objects are not affected.
+diff --git a/WoW/Source/WorldClient/WmoDoodadHide.h b/WoW/Source/WorldClient/WmoDoodadHide.h
+new file mode 100644
+index 0000000..4e82c62
+--- /dev/null
++++ b/WoW/Source/WorldClient/WmoDoodadHide.h
+@@ -0,0 +1,33 @@
++// WXL: switch that stops the doodads of WMOs (the models standing inside WMO groups: lamps, banners, props) from being drawn.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Event.h)
++//
++//   [WMO]
++//   HideDoodads=0      ; 1 = no doodad of any WMO is drawn
++//
++// Read on every call (cheap: the ini is an in-memory snapshot), so it can be flipped while playing, including for WMOs that are
++// already loaded. The doodads still load; they are only left out of the draw lists. That means no draw submission, no animation
++// update, no lights and no mouse picking for them (CWorldScene::AddDoodadDefs and CWorldScene::CullDoodadsInterior, the only two
++// ways a WMO group's doodads reach the scene, return at once). Doodads of the terrain (ADT) and creatures / game objects are
++// not touched.
++#pragma once
++
++#include <cstdint>
++
++#include "Engine/Source/WXL/Ini.h"
++
++namespace wxl::wmodoodads
++{
++    inline bool Hidden()
++    {
++        static uint32_t s_generation = ~0u;
++        static bool s_hidden = false;
++        const uint32_t generation = wxl::ini::Generation();
++
++        if (generation != s_generation) {
++            s_generation = generation;
++            s_hidden = wxl::ini::GetBool("WMO", "HideDoodads", false);
++        }
++
++        return s_hidden;
++    }
++}
+diff --git a/WoW/Source/WorldClient/World.cpp b/WoW/Source/WorldClient/World.cpp
+index f5899b7..b446f53 100644
+--- a/WoW/Source/WorldClient/World.cpp
++++ b/WoW/Source/WorldClient/World.cpp
+@@ -102,6 +102,7 @@
+ #include "WoW/Source/Game/GameClient/ProjectTex.h"
+ #include "Engine/Source/WXL/WaterHooks.h"
+ #include "Engine/Source/WXL/Ini.h"
++#include "WoW/Source/WorldClient/WmoDoodadHide.h"
+ #include "WoW/Source/WorldClient/TerrainSidecar.h"
+ 
+ // STATIC: 0x00ADEE48
+@@ -3831,7 +3832,7 @@ CSortEntry::CSortEntry() {
+ // VERIFY: 8dcf7c04 manual
+ // OFFSET: 0x007998A0
+ void CWorldScene::AddDoodadDefs(TSList<CMapBaseObjLink, TSGetExplicitLink<CMapBaseObjLink> >* linkList, uint32_t index) {
+-    if (!(CWorld::enables & Enable_Doodads)) {
++    if (!(CWorld::enables & Enable_Doodads) || wxl::wmodoodads::Hidden()) { // WXL: [WMO] HideDoodads (only WMO groups come through here)
+         return;
+     }
+ 
+@@ -3918,6 +3919,10 @@ void CWorldScene::CullDoodadsExterior(TSList<CMapBaseObjLink, TSGetExplicitLink<
+ // VERIFY: c1e21c79 manual
+ // OFFSET: 0x00799B70
+ void CWorldScene::CullDoodadsInterior(TSList<CMapBaseObjLink, TSGetExplicitLink<CMapBaseObjLink> >* linkList, CWFrustum* frustum, uint16_t fadeLevel, int32_t interior) {
++    if (wxl::wmodoodads::Hidden()) { // WXL: [WMO] HideDoodads (only WMO groups come through here)
++        return;
++    }
++
+     for (CMapBaseObjLink* link = linkList->Head(); link; link = linkList->Next(link)) {
+         CMapDoodadDef* doodadDef = static_cast<CMapDoodadDef*>(link->m_owner);
+ 
