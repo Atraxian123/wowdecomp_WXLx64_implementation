@@ -1,0 +1,12 @@
+diff --git a/Engine/Source/Model2/M2Diag.cpp b/Engine/Source/Model2/M2Diag.cpp
+index 21c8ce9..693ef8b 100644
+--- a/Engine/Source/Model2/M2Diag.cpp
++++ b/Engine/Source/Model2/M2Diag.cpp
+@@ -10,6 +10,7 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++#include "Engine/Source/Model2/M2Cache.h"
+ #include "Engine/Source/Model2/ModernM2/ModernM2.h"
+ #include "Engine/Source/WXL/Ini.h"
+ #include "Engine/Source/WXL/Log.h"

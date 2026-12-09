@@ -5,6 +5,10 @@
 #include "Engine/Source/Storm/H/storm.h"
 #include "Engine/Source/ShaderEffect/ShaderEffect.h"
 #include <cmath>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+#include "Engine/Source/WXL/Log.h"
 #include "WoW/Source/WorldClient/Types.h"
 #include "WoW/Source/WorldClient/DayNight.h"
 #include "Engine/Source/Services/AsyncFile.h"
@@ -380,6 +384,29 @@ void CMapObjGroup::CreateOptionalDataPointers(SIffChunk* dataChunk) {
     }
 }
 
+namespace {
+    // WXL: the per vertex lists of a group are read by index up to the vertex count (the vertex buffer builders, the primitive pointers). A group whose
+    // normal, texture coordinate or colour list is shorter than its vertex list (a file cut short, or chunks the fixed reading order does not expect) made
+    // them read past the end of the file buffer: an access violation. The missing entries are padded here instead (zero texture coordinates, an up normal,
+    // the neutral colour) and the group is named in the log, so the bad file can be found. The copies live here until the group is cleared.
+    struct GroupPadding {
+        std::vector<C3Vector> normals;
+        std::vector<C2Vector> uvs;
+        std::vector<uint32_t> colors;
+        std::vector<uint32_t> colorsExtra;
+    };
+
+    std::unordered_map<const CMapObjGroup*, GroupPadding> s_groupPadding;
+}
+
+namespace wxl {
+    void ReleaseGroupPadding(const CMapObjGroup* group) {
+        if (!s_groupPadding.empty()) {
+            s_groupPadding.erase(group);
+        }
+    }
+}
+
 // VERIFY: 182a9a50 manual
 // OFFSET: 0x007D7F50
 void CMapObjGroup::CreateDataPointers(SIffChunk* dataChunk) {
@@ -408,6 +435,72 @@ void CMapObjGroup::CreateDataPointers(SIffChunk* dataChunk) {
     this->m_batchListCount = chunk->m_size / sizeof(SMOBatch);
 
     this->CreateOptionalDataPointers(reinterpret_cast<SIffChunk*>(reinterpret_cast<uint8_t*>(&chunk->m_data) + chunk->m_size));
+
+    // WXL: lists shorter than the vertex list are padded (see GroupPadding)
+    const int32_t vertices = this->m_vertexListCount;
+
+    if (vertices > 0 && (this->m_normalListCount < vertices || this->m_textureVertexListCount < vertices ||
+                         (this->m_colorVertexList && this->m_colorVertexListSize < vertices) ||
+                         (this->m_textureVertexList2 && this->m_textureVertexList2Count < vertices) ||
+                         (this->m_colorVertexListExtra && this->m_colorVertexListExtraSize < vertices))) {
+        const char* wmo = this->m_parent ? this->m_parent->m_wmoName : "?";
+        wxl::Log("[WMO] %s group '%s': %d vertices but %d normals, %d texture coordinates (%d second set), %d colours (%d second set): file cut short or malformed; the missing entries are padded",
+                 wmo, this->m_groupName ? this->m_groupName : "?", vertices, this->m_normalListCount, this->m_textureVertexListCount, this->m_textureVertexList2Count,
+                 this->m_colorVertexListSize, this->m_colorVertexListExtraSize);
+
+        GroupPadding& pad = s_groupPadding[this];
+        const size_t n = static_cast<size_t>(vertices);
+
+        if (this->m_normalListCount < vertices) {
+            pad.normals.assign(n, C3Vector(0.0f, 0.0f, 1.0f));
+
+            for (int32_t i = 0; i < this->m_normalListCount && this->m_normalList; i++) {
+                pad.normals[i] = this->m_normalList[i];
+            }
+
+            this->m_normalList = pad.normals.data();
+            this->m_normalListCount = vertices;
+        }
+
+        if (this->m_textureVertexListCount < vertices) {
+            pad.uvs.assign(n, C2Vector(0.0f, 0.0f));
+
+            for (int32_t i = 0; i < this->m_textureVertexListCount && this->m_textureVertexList; i++) {
+                pad.uvs[i] = this->m_textureVertexList[i];
+            }
+
+            this->m_textureVertexList = pad.uvs.data();
+            this->m_textureVertexListCount = vertices;
+        }
+
+        if (this->m_textureVertexList2 && this->m_textureVertexList2Count < vertices) {
+            // a second set that is cut short is dropped: the builders draw a missing second set as zero coordinates
+            this->m_textureVertexList2 = nullptr;
+            this->m_textureVertexList2Count = 0;
+        }
+
+        if (this->m_colorVertexList && this->m_colorVertexListSize < vertices) {
+            pad.colors.assign(n, 0xFF7F7F7Fu);
+
+            for (int32_t i = 0; i < this->m_colorVertexListSize; i++) {
+                pad.colors[i] = reinterpret_cast<const uint32_t*>(this->m_colorVertexList)[i];
+            }
+
+            this->m_colorVertexList = reinterpret_cast<CImVector*>(pad.colors.data());
+            this->m_colorVertexListSize = vertices;
+        }
+
+        if (this->m_colorVertexListExtra && this->m_colorVertexListExtraSize < vertices) {
+            pad.colorsExtra.assign(n, 0xFF7F7F7Fu);
+
+            for (int32_t i = 0; i < this->m_colorVertexListExtraSize; i++) {
+                pad.colorsExtra[i] = reinterpret_cast<const uint32_t*>(this->m_colorVertexListExtra)[i];
+            }
+
+            this->m_colorVertexListExtra = reinterpret_cast<CImVector*>(pad.colorsExtra.data());
+            this->m_colorVertexListExtraSize = vertices;
+        }
+    }
 }
 
 // VERIFY: aea1ef5e manual

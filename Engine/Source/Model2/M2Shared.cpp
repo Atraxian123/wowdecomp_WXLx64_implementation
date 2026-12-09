@@ -17,6 +17,7 @@
 #include "Engine/Source/Model2/M2Cache.h"
 #include "Engine/Source/Model2/M2Model.h"
 #include "Engine/Source/Model2/ModernM2/ModernM2.h"
+#include "Engine/Source/Model2/M2Diag.h"
 #include "Engine/Source/Os/TimeManager.h"
 #include "Engine/Source/Services/AsyncFile.h"
 #include "Engine/Source/Services/Texture.h"
@@ -1331,6 +1332,9 @@ int32_t CM2Shared::FinishLoadingSkinProfile(uint32_t size) {
 
     // WXL: bone-budget split, modern contract rebuild, wide index starts (may re-seat m_skinData).
     wxl::modernm2::FinalizeSkin(this, size);
+
+    // WXL: log a model whose skin or bones are broken (see M2Diag.h)
+    wxl::m2diag::CheckSkin(this);
 
     if (!this->InitializeSkinProfile()) {
         DebugLog("Failed to initialize model skin profile: %s", this->m_fileName);

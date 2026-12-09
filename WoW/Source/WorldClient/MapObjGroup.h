@@ -547,4 +547,9 @@ void CAaBsp_Query_AaBox<T>::GetFaceIndices(uint32_t nodeIndex, const CAaBox& que
     }
 }
 
+namespace wxl {
+    /// Frees what CMapObjGroup::CreateDataPointers padded a malformed group with (see MapObjRead.cpp). Called when the group is cleared.
+    void ReleaseGroupPadding(const CMapObjGroup* group);
+}
+
 #endif

@@ -1535,6 +1535,7 @@ void CMapObjGroup::Clear() {
         this->m_liquidVertArray = nullptr;
     }
 
+    wxl::ReleaseGroupPadding(this);
     this->InitPtrs();
 
     if (this->m_filePtr) {

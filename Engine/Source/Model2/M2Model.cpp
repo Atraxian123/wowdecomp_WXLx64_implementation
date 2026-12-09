@@ -14,6 +14,7 @@
 #include "Engine/Source/Model2/ModernM2/ModernM2.h"
 #include "Engine/Source/Model2/M2Model.h"
 #include "Engine/Source/Model2/M2BoneRegisters.h"
+#include "Engine/Source/Model2/M2Diag.h"
 #include "Engine/Source/Base/Handle.h"
 #include "Engine/Source/Base/ObjectAlloc.h"
 #include "Engine/Source/Base/SIMD.h"
@@ -2995,7 +2996,7 @@ void CM2Model::RenderBatchShadowMap(int32_t untextured, M2Batch* batch, const CM
                         break;
                     }
 
-                    const C44Matrix& bone = model->m_boneMatrices[this->m_shared->m_data->m_boneCombos[i + section->m_boneComboIndex]];
+                    const C44Matrix& bone = wxl::m2diag::CheckedBone(model, this->m_shared->m_data, i + section->m_boneComboIndex);
                     constants[0] = bone.a0;
                     constants[1] = bone.b0;
                     constants[2] = bone.c0;

@@ -5,6 +5,7 @@
 #include "Engine/Source/Model2/ModernM2/ModernM2.h"
 #include "Engine/Source/Model2/CM2SceneRender.h"
 #include "Engine/Source/Model2/M2BoneRegisters.h"
+#include "Engine/Source/Model2/M2Diag.h"
 #include "Engine/Source/Gx/CGxBuf.h"
 #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
 #include "Engine/Source/Gx/Gx.h"
@@ -336,7 +337,7 @@ void CM2SceneRender::SetupMaterial() {
         } else if (this->m_curSkinSection->m_boneCount != 1) {
             GxRsSet(GxRs_NormalizeNormals, 1);
         } else {
-            const C44Matrix& bone = this->m_curModel->m_boneMatrices[this->m_data->m_boneCombos[this->m_curSkinSection->m_boneComboIndex]];
+            const C44Matrix& bone = wxl::m2diag::CheckedBone(this->m_curModel, this->m_data, this->m_curSkinSection->m_boneComboIndex);
             normalize = fabsf(bone.a2 * bone.a2 + bone.a1 * bone.a1 + bone.a0 * bone.a0 - 1.0f) > 0.001f;
             GxRsSet(GxRs_NormalizeNormals, normalize);
         }
@@ -457,7 +458,7 @@ void CM2SceneRender::DrawBatch() {
             }
 
             uploadedBones++;
-            const C44Matrix& bone = this->m_curModel->m_boneMatrices[this->m_data->m_boneCombos[i + this->m_curSkinSection->m_boneComboIndex]];
+            const C44Matrix& bone = wxl::m2diag::CheckedBone(this->m_curModel, this->m_data, i + this->m_curSkinSection->m_boneComboIndex);
             constants[0] = bone.a0;
             constants[1] = bone.b0;
             constants[2] = bone.c0;
@@ -687,7 +688,7 @@ void CM2SceneRender::DrawBatchDoodad(M2Element* elements, uint32_t* indices) {
                         break;
                     }
 
-                    const C44Matrix& bone = model->m_boneMatrices[this->m_data->m_boneCombos[i + this->m_curSkinSection->m_boneComboIndex]];
+                    const C44Matrix& bone = wxl::m2diag::CheckedBone(model, this->m_data, i + this->m_curSkinSection->m_boneComboIndex);
                     constants[0] = bone.a0;
                     constants[1] = bone.b0;
                     constants[2] = bone.c0;
@@ -735,7 +736,7 @@ void CM2SceneRender::DrawBatchDoodad(M2Element* elements, uint32_t* indices) {
                 vertices += 32 * section->m_vertexCount;
 
                 if (!normalize) {
-                    const C44Matrix& bone = model->m_boneMatrices[this->m_data->m_boneCombos[section->m_boneComboIndex]];
+                    const C44Matrix& bone = wxl::m2diag::CheckedBone(model, this->m_data, section->m_boneComboIndex);
                     normalize = fabsf(bone.a2 * bone.a2 + bone.a1 * bone.a1 + bone.a0 * bone.a0 - 1.0f) > 0.001f;
                 }
             }
