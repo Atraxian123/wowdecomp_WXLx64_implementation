@@ -88,6 +88,7 @@
 #include <cfloat>
 #include <cmath>
 #include "Engine/Source/WXL/WaterHooks.h"
+#include "WoW/Source/Ui/WmoDoodadHover.h"
 #include "Engine/Source/WXLApi/SpellAreaRender.h"
 #include "WoW/Source/Ui/SpellBookFrame.h"
 
@@ -1363,6 +1364,14 @@ int32_t CGWorldFrame::Update(const void* data, void* param) {
 
     if (player) {
         player->UpdateActiveMoverDisplay(OsGetAsyncTimeMs());
+
+        // WXL: names the WMO doodad under the cursor in the chat frame ([WMO Doodad Hover], WmoDoodadHover.h). This is a static
+        // event callback: the frame is the pointer it was registered with (see the constructor), not `this`.
+        CGWorldFrame* worldFrame = param ? static_cast<CGWorldFrame*>(param) : CGWorldFrame::s_currentWorldFrame;
+
+        if (worldFrame) {
+            wxl::doodadhover::Update(worldFrame);
+        }
     }
 
     return 1;

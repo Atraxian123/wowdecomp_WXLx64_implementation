@@ -306,6 +306,22 @@ out on surfaces that curve less than this, 1 / yards, such as flags; 0 = off), `
 `FresnelIntensity` (1.5) (the defaults of an effect that leaves them empty), `Debug` (0). It does nothing while no unit has an effect, and it leaves the models to the client
 when the client is not drawing them with its vertex shaders. See `Engine/Source/WXLModules/Ghost/README.md`.
 
+### WMO doodad hover name
+
+A debugging aid for finding which model file a piece of a building is made of (a doodad that renders distorted, a wrong texture, a misplaced prop). With the toggle on, resting the cursor on a doodad that belongs to a WMO puts one system message in the chat frame, `[WMO doodad] <model path>`, each time the cursor lands on another doodad.
+
+```ini
+[WMO Doodad Hover]
+WMODoodadHover=0  ; 1 = name the WMO doodad under the cursor in the chat frame
+IntervalMs=100    ; how often the cursor is tested
+FullPath=1        ; 1 = the model's path in the archive, 0 = the file name only
+ShowWmo=0         ; 1 = add the WMO file and the group number the doodad is in
+```
+
+* The doodad is found the way the client finds what a click would hit: the cursor's line is cast through the WMO placements (`CMap::VectorIntersect`, with the flags `CGWorldFrame::HitTest` uses for objects), so a doodad behind a wall or hidden by another is not reported, and doodads that are culled are not tested. Doodads of the terrain, units and game objects are not named. The model is measured by its visible triangles.
+* It is read live (`PollMs` applies): switch it with `wxl set "WMO Doodad Hover" WMODoodadHover 1`. While the cursor is over the interface, or while the toggle is off, nothing is tested.
+* The query leaves the client's state as it found it (the scene's last hit and the last collision object are put back). Code: `WoW/Source/Ui/WmoDoodadHover.*`, called from `CGWorldFrame::Update`.
+
 ### WMO retail interior lighting (`.wlx`)
 
 The 3.3.5a client lights an interior WMO group (MOGP flag `0x2000`) from its baked vertex colours alone, modulated 2x, and ignores the light list. Interiors converted from a modern client have almost black vertex colours (the lighting lives in chunks the 3.3.5a format has no slot for), or the converter's flat brightness floor. With the converter's lighting sidecar option on it writes `<root>.wlx` beside the root WMO (format: `WMO_LIGHTING_SIDECAR.md`); this module reads it and rebuilds the vertex colours of every interior group, once, before the group is first drawn.
