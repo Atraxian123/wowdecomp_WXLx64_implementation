@@ -446,6 +446,77 @@ static void TestExtendedStart()
     SIMD::FreeA16(sh->m_skinData); SIMD::FreeA16(sh->m_data); std::free(sh);
 }
 
+static void TestExtendedStartFromData()
+{
+    std::printf("skin finalize: extended index start found from the data\n");
+
+    auto make = [](const char* name, uint32_t indices, uint32_t sections, SkinFixture& sf)
+    {
+        std::vector<uint8_t> stock(64, 0); Put32(stock, 0, 0x3032444D);
+        CM2Shared* sh = MakeShared(stock, name);
+        std::free(sh->m_data);
+        sh->m_data = static_cast<M2Data*>(SIMD::AllocA16(sizeof(M2Data) + 64, __FILE__, __LINE__));
+        std::memset(sh->m_data, 0, sizeof(M2Data) + 64);
+        sf = BuildSkin(300, indices, sections, 0);
+        return sh;
+    };
+    auto finish = [](CM2Shared* sh, SkinFixture& sf)
+    {
+        sh->m_skinData = static_cast<M2SkinProfile*>(SIMD::AllocA16(static_cast<uint32_t>(sf.block.size()), __FILE__, __LINE__));
+        std::memcpy(sh->m_skinData, sf.block.data(), sf.block.size());
+        wxl::modernm2::FinalizeSkin(sh, static_cast<uint32_t>(sf.block.size()));
+    };
+    auto setSection = [](M2SkinProfile* sk, uint32_t i, uint32_t count, uint16_t start, uint16_t level, uint16_t id)
+    {
+        M2SkinSection& s = sk->m_skinSections.Data()[i];
+        s.m_indexCount = static_cast<uint16_t>(count); s.m_indexStart = start; s.m_skinSectionId = (static_cast<uint32_t>(level) << 16) | id;
+        s.m_boneCount = 10; s.m_boneInfluences = 4;
+    };
+
+    {
+        // a doodad: three submeshes tile 73000 indices, the last starts at 70000 = 65536 + 4464 (level 1). 40000 and 30000 are counts above the
+        // 16 bit count limit only in sum, so the counts are kept at 16 bits: 40000 + 25000 + 5000 + 3000
+        SkinFixture sf;
+        CM2Shared* sh = make("World\\Generic\\Doodad\\BigRock.m2", 73000, 4, sf);
+        auto* sk = reinterpret_cast<M2SkinProfile*>(sf.block.data());
+        setSection(sk, 0, 40000, 0, 0, 1);
+        setSection(sk, 1, 25000, 40000, 0, 2);       // ends at 65000
+        setSection(sk, 2, 5000, 65000, 0, 3);         // 65000 fits 16 bits; ends at 70000
+        setSection(sk, 3, 3000, 4464, 1, 4);          // 65536 + 4464 = 70000; ends at 73000
+        finish(sh, sf);
+        CHECK(sh->m_wxl && sh->m_wxl->sourceStart.size() == 4, "a doodad whose submeshes tile the indices through the level is expanded");
+        CHECK(sh->m_wxl && sh->m_wxl->sourceStart[3] == 70000u && sh->m_wxl->sourceStart[2] == 65000u && sh->m_wxl->sourceStart[0] == 0u, "the full starts are the running sums");
+        CHECK((sh->m_skinData->m_skinSections.Data()[3].m_skinSectionId >> 16) == 0 && (sh->m_skinData->m_skinSections.Data()[3].m_skinSectionId & 0xFFFF) == 4,
+              "the level is taken out of the section id");
+        wxl::modernm2::Destroy(sh);
+        SIMD::FreeA16(sh->m_skinData); SIMD::FreeA16(sh->m_data); std::free(sh);
+    }
+    {
+        // a legacy LOD skin: the level > 0 sub-batch restarts inside the section it refines; it does not tile, so the old reading stays
+        SkinFixture sf;
+        CM2Shared* sh = make("World\\Generic\\Doodad\\Torch.m2", 600, 2, sf);
+        auto* sk = reinterpret_cast<M2SkinProfile*>(sf.block.data());
+        setSection(sk, 0, 300, 0, 0, 1);
+        setSection(sk, 1, 100, 16, 1, 1);             // (1 << 16) | 16 is not where section 0 ends
+        finish(sh, sf);
+        CHECK(!sh->m_wxl || sh->m_wxl->sourceStart.empty(), "a level > 0 sub-batch that does not tile is left as a LOD marker");
+        wxl::modernm2::Destroy(sh);
+        SIMD::FreeA16(sh->m_skinData); SIMD::FreeA16(sh->m_data); std::free(sh);
+    }
+    {
+        // sections that tile with no level at all are an ordinary skin: nothing to expand
+        SkinFixture sf;
+        CM2Shared* sh = make("World\\Generic\\Doodad\\Plain.m2", 600, 2, sf);
+        auto* sk = reinterpret_cast<M2SkinProfile*>(sf.block.data());
+        setSection(sk, 0, 300, 0, 0, 1);
+        setSection(sk, 1, 300, 300, 0, 2);
+        finish(sh, sf);
+        CHECK(!sh->m_wxl || sh->m_wxl->sourceStart.empty(), "no level, nothing to expand");
+        wxl::modernm2::Destroy(sh);
+        SIMD::FreeA16(sh->m_skinData); SIMD::FreeA16(sh->m_data); std::free(sh);
+    }
+}
+
 static void TestFlightChoice()
 {
     std::printf("flight animation choice\n");
@@ -522,6 +593,7 @@ int main(int argc, char** argv)
     TestLoad();
     TestSkinSplit();
     TestExtendedStart();
+    TestExtendedStartFromData();
     TestAnimAndCaps();
     TestFlightChoice();
     if (auto shutdown = reinterpret_cast<ShutdownFn>(dlsym(g_moduleHandle, "WxlModuleShutdown"))) shutdown();

@@ -59,6 +59,36 @@ namespace wxl::m2mod
             return name && (StartsWithCI(name, "character\\") || StartsWithCI(name, "item\\objectcomponents\\"));
         }
 
+        /// Data-driven form of the same encoding, for models that are neither a character nor an item component: a skin whose sections, in order,
+        /// tile the index list exactly when each start is read as (level << 16) | start. Retail skins with more than 65535 indices store the high half
+        /// of a start in the level, so for them every section starts where the sections before it end, and the last one ends at the index count. A legacy
+        /// LOD skin's level > 0 sub-batches restart their ranges inside the sections they refine, so they never tile and keep the old reading.
+        /// Empty sections (no indices) say nothing and are skipped. At least one section must have a level, or there is nothing to expand.
+        bool SectionsTileIndicesWithLevel(const M2SkinProfile* skin, uint32_t* sectionCount = nullptr, uint32_t* indexCount = nullptr)
+        {
+            const M2SkinSection* sections = skin->m_skinSections.Data();
+            const uint32_t count = skin->m_skinSections.m_count;
+            bool anyLevel = false;
+            uint64_t running = 0;
+            uint32_t used = 0;
+
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const M2SkinSection& s = sections[i];
+                if (s.m_indexCount == 0) continue;
+                const uint64_t full = (static_cast<uint64_t>(Level(s)) << 16) | s.m_indexStart;
+                if (full != running) return false;
+                if (Level(s) != 0) anyLevel = true;
+                running += s.m_indexCount;
+                ++used;
+            }
+
+            if (!anyLevel || running != skin->m_indices.m_count) return false;
+            if (sectionCount) *sectionCount = used;
+            if (indexCount) *indexCount = static_cast<uint32_t>(running);
+            return true;
+        }
+
         inline uint32_t FullIndexStart(const M2SkinSection& s, bool extended)
         {
             return extended ? ((static_cast<uint32_t>(Level(s)) << 16) | s.m_indexStart) : s.m_indexStart;
@@ -801,7 +831,17 @@ namespace wxl::m2mod
 
         const char* name = job->name ? job->name : "?";
         const bool modern = job->modern != 0;
-        const bool extended = UsesExtendedIndexStart(name);
+        bool extended = UsesExtendedIndexStart(name);
+
+        if (!extended)
+        {
+            uint32_t tiled = 0, total = 0;
+            if (SectionsTileIndicesWithLevel(sk, &tiled, &total))
+            {
+                extended = true;
+                wxl::LogCat("M2", "'%s': %u submeshes tile the %u indices only with their level as the high half of the start: expanded", name, tiled, total);
+            }
+        }
 
         bool anyLevel = false;
         if (extended)

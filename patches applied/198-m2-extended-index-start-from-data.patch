@@ -1,0 +1,163 @@
+diff --git a/Engine/Source/WXLModules/ModernM2/README.md b/Engine/Source/WXLModules/ModernM2/README.md
+index 140da55..20337e2 100644
+--- a/Engine/Source/WXLModules/ModernM2/README.md
++++ b/Engine/Source/WXLModules/ModernM2/README.md
+@@ -15,7 +15,7 @@ Reads models from later builds (an `MD21` container, inner version 272-274) and
+ | `CM2Shared::FinishLoading`, before the walk: `prepareLoad` | demuxes the container, seats the body in a block the client allocates (with spare room after it), applies the in-place field deltas, rewrites particle / camera records that grew to the client's shape, files the later-era flight sequences under the client's flight ids, harvests the `TXID` file ids |
+ | after the walk: `finishWalk` | clamps ribbon texture / material indices and camera lookup sentinels |
+ | `CM2Shared::Initialize`: `textureName` | names a hardcoded texture the file leaves unnamed by its `TXID` file id, through the listfile module (`wxl.listfile.v1`); an id the listfile does not know comes back as the listfile's not-found name, so the client shows its own missing texture |
+-| `CM2Shared::FinishLoadingSkinProfile`: `finalizeSkin` | the bone-budget split (64 bones per draw, for every model), the material / texture-unit contract rebuild a modern model needs, `boneInfluences` fix, full 32-bit index starts for models that use the extended encoding |
++| `CM2Shared::FinishLoadingSkinProfile`: `finalizeSkin` | the bone-budget split (64 bones per draw, for every model), the material / texture-unit contract rebuild a modern model needs, `boneInfluences` fix, full 32-bit index starts for models that use the extended encoding: `character\` and `item\objectcomponents\` by name, and any other model whose submeshes tile the index list exactly when each start is read as `(level << 16) \| start` (the high half of a start rides in the section level; a legacy LOD sub-batch never tiles, so it keeps the old reading) |
+ | external animation files: `unwrapAnim` | slides the payload out of the one-chunk `AFM2` wrapper |
+ 
+ A split-skeleton model (`SKID`, a `.skel` file) is refused like an absent file: there is no skeleton splice.
+diff --git a/Engine/Source/WXLModules/ModernM2/Skin.cpp b/Engine/Source/WXLModules/ModernM2/Skin.cpp
+index 2f8bc29..4f652c9 100644
+--- a/Engine/Source/WXLModules/ModernM2/Skin.cpp
++++ b/Engine/Source/WXLModules/ModernM2/Skin.cpp
+@@ -59,6 +59,36 @@ namespace wxl::m2mod
+             return name && (StartsWithCI(name, "character\\") || StartsWithCI(name, "item\\objectcomponents\\"));
+         }
+ 
++        /// Data-driven form of the same encoding, for models that are neither a character nor an item component: a skin whose sections, in order,
++        /// tile the index list exactly when each start is read as (level << 16) | start. Retail skins with more than 65535 indices store the high half
++        /// of a start in the level, so for them every section starts where the sections before it end, and the last one ends at the index count. A legacy
++        /// LOD skin's level > 0 sub-batches restart their ranges inside the sections they refine, so they never tile and keep the old reading.
++        /// Empty sections (no indices) say nothing and are skipped. At least one section must have a level, or there is nothing to expand.
++        bool SectionsTileIndicesWithLevel(const M2SkinProfile* skin, uint32_t* sectionCount = nullptr, uint32_t* indexCount = nullptr)
++        {
++            const M2SkinSection* sections = skin->m_skinSections.Data();
++            const uint32_t count = skin->m_skinSections.m_count;
++            bool anyLevel = false;
++            uint64_t running = 0;
++            uint32_t used = 0;
++
++            for (uint32_t i = 0; i < count; ++i)
++            {
++                const M2SkinSection& s = sections[i];
++                if (s.m_indexCount == 0) continue;
++                const uint64_t full = (static_cast<uint64_t>(Level(s)) << 16) | s.m_indexStart;
++                if (full != running) return false;
++                if (Level(s) != 0) anyLevel = true;
++                running += s.m_indexCount;
++                ++used;
++            }
++
++            if (!anyLevel || running != skin->m_indices.m_count) return false;
++            if (sectionCount) *sectionCount = used;
++            if (indexCount) *indexCount = static_cast<uint32_t>(running);
++            return true;
++        }
++
+         inline uint32_t FullIndexStart(const M2SkinSection& s, bool extended)
+         {
+             return extended ? ((static_cast<uint32_t>(Level(s)) << 16) | s.m_indexStart) : s.m_indexStart;
+@@ -801,7 +831,17 @@ namespace wxl::m2mod
+ 
+         const char* name = job->name ? job->name : "?";
+         const bool modern = job->modern != 0;
+-        const bool extended = UsesExtendedIndexStart(name);
++        bool extended = UsesExtendedIndexStart(name);
++
++        if (!extended)
++        {
++            uint32_t tiled = 0, total = 0;
++            if (SectionsTileIndicesWithLevel(sk, &tiled, &total))
++            {
++                extended = true;
++                wxl::LogCat("M2", "'%s': %u submeshes tile the %u indices only with their level as the high half of the start: expanded", name, tiled, total);
++            }
++        }
+ 
+         bool anyLevel = false;
+         if (extended)
+diff --git a/Tools/WxlModuleTest/modernm2_test.cpp b/Tools/WxlModuleTest/modernm2_test.cpp
+index 2008595..54c7d20 100644
+--- a/Tools/WxlModuleTest/modernm2_test.cpp
++++ b/Tools/WxlModuleTest/modernm2_test.cpp
+@@ -446,6 +446,77 @@ static void TestExtendedStart()
+     SIMD::FreeA16(sh->m_skinData); SIMD::FreeA16(sh->m_data); std::free(sh);
+ }
+ 
++static void TestExtendedStartFromData()
++{
++    std::printf("skin finalize: extended index start found from the data\n");
++
++    auto make = [](const char* name, uint32_t indices, uint32_t sections, SkinFixture& sf)
++    {
++        std::vector<uint8_t> stock(64, 0); Put32(stock, 0, 0x3032444D);
++        CM2Shared* sh = MakeShared(stock, name);
++        std::free(sh->m_data);
++        sh->m_data = static_cast<M2Data*>(SIMD::AllocA16(sizeof(M2Data) + 64, __FILE__, __LINE__));
++        std::memset(sh->m_data, 0, sizeof(M2Data) + 64);
++        sf = BuildSkin(300, indices, sections, 0);
++        return sh;
++    };
++    auto finish = [](CM2Shared* sh, SkinFixture& sf)
++    {
++        sh->m_skinData = static_cast<M2SkinProfile*>(SIMD::AllocA16(static_cast<uint32_t>(sf.block.size()), __FILE__, __LINE__));
++        std::memcpy(sh->m_skinData, sf.block.data(), sf.block.size());
++        wxl::modernm2::FinalizeSkin(sh, static_cast<uint32_t>(sf.block.size()));
++    };
++    auto setSection = [](M2SkinProfile* sk, uint32_t i, uint32_t count, uint16_t start, uint16_t level, uint16_t id)
++    {
++        M2SkinSection& s = sk->m_skinSections.Data()[i];
++        s.m_indexCount = static_cast<uint16_t>(count); s.m_indexStart = start; s.m_skinSectionId = (static_cast<uint32_t>(level) << 16) | id;
++        s.m_boneCount = 10; s.m_boneInfluences = 4;
++    };
++
++    {
++        // a doodad: three submeshes tile 73000 indices, the last starts at 70000 = 65536 + 4464 (level 1). 40000 and 30000 are counts above the
++        // 16 bit count limit only in sum, so the counts are kept at 16 bits: 40000 + 25000 + 5000 + 3000
++        SkinFixture sf;
++        CM2Shared* sh = make("World\\Generic\\Doodad\\BigRock.m2", 73000, 4, sf);
++        auto* sk = reinterpret_cast<M2SkinProfile*>(sf.block.data());
++        setSection(sk, 0, 40000, 0, 0, 1);
++        setSection(sk, 1, 25000, 40000, 0, 2);       // ends at 65000
++        setSection(sk, 2, 5000, 65000, 0, 3);         // 65000 fits 16 bits; ends at 70000
++        setSection(sk, 3, 3000, 4464, 1, 4);          // 65536 + 4464 = 70000; ends at 73000
++        finish(sh, sf);
++        CHECK(sh->m_wxl && sh->m_wxl->sourceStart.size() == 4, "a doodad whose submeshes tile the indices through the level is expanded");
++        CHECK(sh->m_wxl && sh->m_wxl->sourceStart[3] == 70000u && sh->m_wxl->sourceStart[2] == 65000u && sh->m_wxl->sourceStart[0] == 0u, "the full starts are the running sums");
++        CHECK((sh->m_skinData->m_skinSections.Data()[3].m_skinSectionId >> 16) == 0 && (sh->m_skinData->m_skinSections.Data()[3].m_skinSectionId & 0xFFFF) == 4,
++              "the level is taken out of the section id");
++        wxl::modernm2::Destroy(sh);
++        SIMD::FreeA16(sh->m_skinData); SIMD::FreeA16(sh->m_data); std::free(sh);
++    }
++    {
++        // a legacy LOD skin: the level > 0 sub-batch restarts inside the section it refines; it does not tile, so the old reading stays
++        SkinFixture sf;
++        CM2Shared* sh = make("World\\Generic\\Doodad\\Torch.m2", 600, 2, sf);
++        auto* sk = reinterpret_cast<M2SkinProfile*>(sf.block.data());
++        setSection(sk, 0, 300, 0, 0, 1);
++        setSection(sk, 1, 100, 16, 1, 1);             // (1 << 16) | 16 is not where section 0 ends
++        finish(sh, sf);
++        CHECK(!sh->m_wxl || sh->m_wxl->sourceStart.empty(), "a level > 0 sub-batch that does not tile is left as a LOD marker");
++        wxl::modernm2::Destroy(sh);
++        SIMD::FreeA16(sh->m_skinData); SIMD::FreeA16(sh->m_data); std::free(sh);
++    }
++    {
++        // sections that tile with no level at all are an ordinary skin: nothing to expand
++        SkinFixture sf;
++        CM2Shared* sh = make("World\\Generic\\Doodad\\Plain.m2", 600, 2, sf);
++        auto* sk = reinterpret_cast<M2SkinProfile*>(sf.block.data());
++        setSection(sk, 0, 300, 0, 0, 1);
++        setSection(sk, 1, 300, 300, 0, 2);
++        finish(sh, sf);
++        CHECK(!sh->m_wxl || sh->m_wxl->sourceStart.empty(), "no level, nothing to expand");
++        wxl::modernm2::Destroy(sh);
++        SIMD::FreeA16(sh->m_skinData); SIMD::FreeA16(sh->m_data); std::free(sh);
++    }
++}
++
+ static void TestFlightChoice()
+ {
+     std::printf("flight animation choice\n");
+@@ -522,6 +593,7 @@ int main(int argc, char** argv)
+     TestLoad();
+     TestSkinSplit();
+     TestExtendedStart();
++    TestExtendedStartFromData();
+     TestAnimAndCaps();
+     TestFlightChoice();
+     if (auto shutdown = reinterpret_cast<ShutdownFn>(dlsym(g_moduleHandle, "WxlModuleShutdown"))) shutdown();
