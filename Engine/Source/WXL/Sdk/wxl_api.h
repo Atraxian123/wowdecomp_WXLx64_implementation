@@ -492,21 +492,27 @@ typedef struct WxlSpellVisualPlay
 #define WXL_GHOST_KEEP_FADE     3u    /* overlay, and the model underneath follows the effect's alpha and ramp, as far as the effect has faded in (2 is not assigned) */
 /* The application point of an effect (WxlGhostEffect::applicationPoint, the ApplicationPoint column of VisualEffectsExtra.csv) is a bitmask of the parts of a unit's
    model tree the effect is on. 0 = the whole tree: mount, rider, gear and everything attached, as it always was. */
-#define WXL_GHOST_POINT_MOUNT     1u    /* bit 0: the mount (the root model of a mounted unit) */
-#define WXL_GHOST_POINT_BODY      2u    /* bit 1: the body of the character, plus the armor models attached to it: belt buckle, collections, helms and shoulders */
-#define WXL_GHOST_POINT_MAINHAND  4u    /* bit 2: the main-hand and two-handed weapon models */
-#define WXL_GHOST_POINT_OFFHAND   8u    /* bit 3: the shield or other off-hand model */
-#define WXL_GHOST_POINT_RANGED    16u   /* bit 4: the ranged weapon model */
-#define WXL_GHOST_POINT_MASK      31u   /* every bit that is assigned; higher bits are dropped (and said) when the csv is read */
+#define WXL_GHOST_POINT_MOUNT     1u            /* bit 0: the mount (the root model of a mounted unit) */
+#define WXL_GHOST_POINT_BODY      2u            /* bit 1: the body of the character, plus the armor models attached to it: belt buckle, collections, helms and shoulders */
+#define WXL_GHOST_POINT_MAINHAND  4u            /* bit 2: the main-hand and two-handed weapon models */
+#define WXL_GHOST_POINT_OFFHAND   8u            /* bit 3: the off-hand weapon model (held in the left hand, or on its sheath) */
+#define WXL_GHOST_POINT_RANGED    16u           /* bit 4: the ranged weapon model */
+#define WXL_GHOST_POINT_SHIELD    32u           /* bit 5: the shield model (held, or on its sheath) */
+#define WXL_GHOST_POINT_QUIVER    64u           /* bit 6: the quiver or ammo model */
+#define WXL_GHOST_POINT_OTHER     0x80000000u   /* bit 31, the last one: every other model of the unit's tree (a pet's, an unknown attachment's ...), which are only reached by this bit or by an effect of the whole unit */
+#define WXL_GHOST_POINT_MASK      (WXL_GHOST_POINT_MOUNT | WXL_GHOST_POINT_BODY | WXL_GHOST_POINT_MAINHAND | WXL_GHOST_POINT_OFFHAND | WXL_GHOST_POINT_RANGED | \
+                                   WXL_GHOST_POINT_SHIELD | WXL_GHOST_POINT_QUIVER | WXL_GHOST_POINT_OTHER)   /* every bit that is assigned; the others are dropped (and said) when the csv is read */
 /* Which batches of a unit's model tree a WxlGhostState layer is for: WXL_GHOST_SCOPE_ALL (0) = every batch; otherwise a bitmask of the parts below (the same bits as
-   WXL_GHOST_POINT_*, plus OTHER for a model of the tree that is none of those, which only a whole-unit effect reaches). The layers of a part are only the effects that are on it. */
+   WXL_GHOST_POINT_*). The layers of a part are only the effects that are on it. */
 #define WXL_GHOST_SCOPE_ALL       0u
 #define WXL_GHOST_SCOPE_MOUNT     WXL_GHOST_POINT_MOUNT
 #define WXL_GHOST_SCOPE_BODY      WXL_GHOST_POINT_BODY
 #define WXL_GHOST_SCOPE_MAINHAND  WXL_GHOST_POINT_MAINHAND
 #define WXL_GHOST_SCOPE_OFFHAND   WXL_GHOST_POINT_OFFHAND
 #define WXL_GHOST_SCOPE_RANGED    WXL_GHOST_POINT_RANGED
-#define WXL_GHOST_SCOPE_OTHER     32u
+#define WXL_GHOST_SCOPE_SHIELD    WXL_GHOST_POINT_SHIELD
+#define WXL_GHOST_SCOPE_QUIVER    WXL_GHOST_POINT_QUIVER
+#define WXL_GHOST_SCOPE_OTHER     WXL_GHOST_POINT_OTHER
 typedef struct WxlGhostEffect
 {
     uint32_t id;                /* the effect's id (VisualEffectsExtra.csv) */

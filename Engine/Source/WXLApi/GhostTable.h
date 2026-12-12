@@ -21,7 +21,7 @@ namespace wxl::api
         /// what the layers drawn after it leave. A unit's layers come oldest first and their weights add up to at most 1: the rest is the unit's
         /// own, normal look. While one effect hands over to another the two are both there, one growing as the other shrinks.
         /// `scope` (WXL_GHOST_SCOPE_*) says which batches of the unit's model tree the layer is for: ALL (0) while no effect with an application point shows on the
-        /// unit, else a bitmask of the parts (mount, body and armor, main hand, off hand, ranged, and OTHER for the rest of the tree). Each part has its own set of
+        /// unit, else a bitmask of the parts (mount, body and armor, main hand, off hand, ranged, shield, quiver, and OTHER, the last bit, for the rest of the tree). Each part has its own set of
         /// layers: the effects with an application point that includes the part take their share first, then the effects of the whole unit with what is left. Parts
         /// that end up with the same layers share them (one Shown, the union of their bits). The host is the one that knows whether the unit is mounted (a unit that
         /// is not has no mount part).
@@ -118,7 +118,8 @@ namespace wxl::api
                 // one list per part: the specific effects that are on the part (newest first), then the whole-unit ones; parts with the same list are one group
                 struct Group { std::vector<size_t> order; uint32_t scope; };
                 std::vector<Group> groups;
-                for (uint32_t part : { WXL_GHOST_SCOPE_MOUNT, WXL_GHOST_SCOPE_BODY, WXL_GHOST_SCOPE_MAINHAND, WXL_GHOST_SCOPE_OFFHAND, WXL_GHOST_SCOPE_RANGED, WXL_GHOST_SCOPE_OTHER })
+                for (uint32_t part : { WXL_GHOST_SCOPE_MOUNT, WXL_GHOST_SCOPE_BODY, WXL_GHOST_SCOPE_MAINHAND, WXL_GHOST_SCOPE_OFFHAND, WXL_GHOST_SCOPE_RANGED, WXL_GHOST_SCOPE_SHIELD,
+                                      WXL_GHOST_SCOPE_QUIVER, WXL_GHOST_SCOPE_OTHER })
                 {
                     std::vector<size_t> order;
                     for (size_t i : specific) if (PointOf(m_entries[i].effect) & part) order.push_back(i);

@@ -93,12 +93,13 @@ int main()
     Check(n == 1 && t[1].overlayScrollY == 0.2f && t[1].textureMode == 1, "no header: TextureMode follows OverlayScrollY, as the last column");
 
     std::printf("ApplicationPoint\n");
-    n = ParseEffects("ID;StateTransparency;ApplicationPoint\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n6;50;20\n7;50;18\n8;50;31\n9;50;17\n10;50;36\n11;50;4\n12;50;8\n13;50;16\n", t, prob);
-    Check(n == 13 && t[1].applicationPoint == 1 && t[2].applicationPoint == 0 && t[3].applicationPoint == 0, "1 is the mount, 0 and empty are the whole unit");
-    Check(t[4].applicationPoint == 2 && t[11].applicationPoint == 4 && t[12].applicationPoint == 8 && t[13].applicationPoint == 16, "2 is the body and armor, 4 main hand, 8 off hand, 16 ranged");
+    n = ParseEffects("ID;StateTransparency;ApplicationPoint\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n6;50;20\n7;50;18\n8;50;31\n9;50;17\n10;50;132\n11;50;4\n12;50;8\n13;50;16\n14;50;32\n15;50;64\n16;50;2147483648\n17;50;2147483652\n", t, prob);
+    Check(n == 17 && t[1].applicationPoint == 1 && t[2].applicationPoint == 0 && t[3].applicationPoint == 0, "1 is the mount, 0 and empty are the whole unit");
+    Check(t[4].applicationPoint == 2 && t[11].applicationPoint == 4 && t[12].applicationPoint == 8 && t[13].applicationPoint == 16, "2 is the body and armor, 4 main hand, 8 off-hand weapon, 16 ranged");
+    Check(t[14].applicationPoint == 32 && t[15].applicationPoint == 64 && t[16].applicationPoint == 0x80000000u && t[17].applicationPoint == 0x80000004u, "32 is the shield, 64 the quiver, bit 31 everything else, and they combine");
     Check(t[6].applicationPoint == 20 && t[7].applicationPoint == 18 && t[8].applicationPoint == 31 && t[9].applicationPoint == 17, "bits are added together: 20 is main hand + ranged, 18 body + ranged, 17 mount + ranged");
     Check(t[5].applicationPoint == 0 && prob.find("ApplicationPoint 'x'") != std::string::npos, "text is read as empty, and named");
-    Check(t[10].applicationPoint == 4 && prob.find("ApplicationPoint 36 has bits above 16") != std::string::npos, "bits that are not assigned are dropped, and said (36 keeps its 4)");
+    Check(t[10].applicationPoint == 4 && prob.find("ApplicationPoint 132 has bits that are not assigned") != std::string::npos, "bits that are not assigned are dropped, and said (132 keeps its 4)");
     n = ParseEffects("ID;StateTransparency\n1;50\n", t, prob);
     Check(n == 1 && t[1].applicationPoint == 0, "a file with no ApplicationPoint column: the whole unit");
     n = ParseEffects("ID;StateTransparency;MountOnly\n1;50;1\n2;50;0\n", t, prob);

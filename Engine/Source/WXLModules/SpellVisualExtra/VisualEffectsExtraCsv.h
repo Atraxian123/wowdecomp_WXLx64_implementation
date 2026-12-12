@@ -38,8 +38,12 @@ namespace wxl::spellvisualextra
         float overlayScrollY = 0.0f;
         uint32_t textureMode = 0;            // TextureMode: 0 or empty = the overlay texture is an additive layer of the effect; 1 = it replaces the model's environment maps
         uint32_t applicationPoint = 0;   // ApplicationPoint: a bitmask of WXL_GHOST_POINT_*. 0 = the effect is on the whole unit; else only on the parts whose bits are set, ahead of the unit's other effects there:
-                                         // 1 the mount, 2 the body and its armor (belt buckle, collections, helms, shoulders), 4 main-hand and two-handed weapons, 8 shield or off hand, 16 ranged weapon
+                                         // 1 the mount, 2 the body and its armor (belt buckle, collections, helms, shoulders), 4 main-hand and two-handed weapons, 8 off-hand weapon, 16 ranged weapon,
+                                         // 32 shield, 64 quiver or ammo, 2147483648 (bit 31) every other model of the unit
     };
+
+    /// The assigned bits of ApplicationPoint (WXL_GHOST_POINT_MASK in wxl_api.h): 1 mount, 2 body, 4 main hand, 8 off hand, 16 ranged, 32 shield, 64 quiver, bit 31 everything else.
+    constexpr uint32_t kApplicationPointMask = 0x8000007Fu;
 
     using EffectTable = std::unordered_map<uint32_t, EffectRow>;
 
@@ -232,8 +236,8 @@ namespace wxl::spellvisualextra
                     if (!csv::ParseUInt(c, v)) problem(lineNo, "ApplicationPoint '" + c + "' is not a whole number: read as empty");
                     else
                     {
-                        if (v & ~31u) problem(lineNo, "ApplicationPoint " + std::to_string(v) + " has bits above 16 (the bits are 1 mount, 2 body and armor, 4 main hand, 8 off hand, 16 ranged): they are dropped");
-                        row.applicationPoint = v & 31u;
+                        if (v & ~kApplicationPointMask) problem(lineNo, "ApplicationPoint " + std::to_string(v) + " has bits that are not assigned (the bits are 1 mount, 2 body and armor, 4 main hand, 8 off-hand weapon, 16 ranged, 32 shield, 64 quiver, 2147483648 everything else): they are dropped");
+                        row.applicationPoint = v & kApplicationPointMask;
                     }
                 }
             }

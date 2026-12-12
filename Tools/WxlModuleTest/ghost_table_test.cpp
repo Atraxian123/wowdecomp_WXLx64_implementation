@@ -138,7 +138,8 @@ int main()
 
     std::printf("application points\n");
     {
-        const uint32_t MOUNT = WXL_GHOST_POINT_MOUNT, BODY = WXL_GHOST_POINT_BODY, MAIN = WXL_GHOST_POINT_MAINHAND, OFF = WXL_GHOST_POINT_OFFHAND, RANGED = WXL_GHOST_POINT_RANGED;
+        const uint32_t MOUNT = WXL_GHOST_POINT_MOUNT, BODY = WXL_GHOST_POINT_BODY, MAIN = WXL_GHOST_POINT_MAINHAND, OFF = WXL_GHOST_POINT_OFFHAND, RANGED = WXL_GHOST_POINT_RANGED,
+                       SHIELD = WXL_GHOST_POINT_SHIELD, QUIVER = WXL_GHOST_POINT_QUIVER, OTHER = WXL_GHOST_POINT_OTHER;
         // 1, 2: whole unit, no fade   7: mount only (1), fades in over 1000 ms   8: mount only, no fade   10: 20 = main hand + ranged   11: 18 = body + ranged
         WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.6f, 0), Fx(7, 0.9f, 1000, 0, MOUNT), Fx(8, 0.8f, 0, 0, MOUNT), Fx(10, 0.7f, 0, 0, 20), Fx(11, 0.4f, 0, 0, 18) };
         t.Clear();
@@ -202,7 +203,7 @@ int main()
         t.Apply(903, 2, 10, 0, 100000);           // 20: main hand and ranged
         n = t.Resolve(100100, shown, 8);
         Check(has(n, MAIN, 10, 0.999f) && has(n, RANGED, 10, 0.999f) && layers(n, MAIN) == 1 && layers(n, RANGED) == 1, "20: the main hand and the ranged weapon have the effect, and it comes ahead of the whole-unit one");
-        Check(has(n, BODY, 1, 0.999f) && has(n, OFF, 1, 0.999f) && has(n, MOUNT, 1, 0.999f) && has(n, WXL_GHOST_SCOPE_OTHER, 1, 0.999f) &&
+        Check(has(n, BODY, 1, 0.999f) && has(n, OFF, 1, 0.999f) && has(n, MOUNT, 1, 0.999f) && has(n, OTHER, 1, 0.999f) &&
               !has(n, BODY, 10, 0.0f) && !has(n, OFF, 10, 0.0f) && !has(n, MOUNT, 10, 0.0f), "the body, the shield, the mount and the rest keep the whole-unit effect and do not get it");
         Check(n == 2, "main hand and ranged are one group, the others another");
         t.Release(903, 1, 100200); t.Release(903, 2, 100200);
@@ -222,8 +223,25 @@ int main()
         t.Release(904, 1, 111000); t.Release(904, 2, 111000);
         t.Resolve(111100, shown, 8);
 
+        // shield (32), off-hand weapon (8), quiver (64) and everything else (bit 31) are parts of their own
+        t.Clear();
+        { WxlGhostEffect sx[] = { Fx(1, 0.5f, 0), Fx(40, 0.5f, 0, 0, SHIELD), Fx(41, 0.5f, 0, 0, QUIVER | OTHER) }; t.SetEffects(sx, 3); }
+        t.Apply(908, 1, 1, 0, 150000);
+        t.Apply(908, 2, 40, 0, 150000);
+        t.Apply(908, 3, 41, 0, 150000);
+        n = t.Resolve(150100, shown, 16);
+        Check(has(n, SHIELD, 40, 0.999f) && !has(n, OFF, 40, 0.0f) && has(n, OFF, 1, 0.999f), "32 is the shield alone: the off-hand weapon keeps the whole-unit effect");
+        Check(has(n, QUIVER, 41, 0.999f) && has(n, OTHER, 41, 0.999f) && !has(n, BODY, 41, 0.0f) && has(n, BODY, 1, 0.999f), "64 + bit 31: the quiver and the rest of the tree, not the body");
+        Check(!has(n, QUIVER, 1, 0.0f) && !has(n, SHIELD, 1, 0.0f), "and they are not shared with the whole-unit effect");
+        t.Clear();
+        { WxlGhostEffect sx[] = { Fx(42, 0.5f, 0, 0, OFF) }; t.SetEffects(sx, 1); }
+        t.Apply(909, 1, 42, 0, 160000);
+        n = t.Resolve(160000, shown, 16);
+        Check(has(n, OFF, 42, 0.999f) && layers(n, SHIELD) == 0 && layers(n, OTHER) == 0, "8 is the off-hand weapon, with nothing on the shield or the rest");
+        t.SetEffects(fx, 6);
+
         // bits that are not assigned do nothing
-        { WxlGhostEffect hi[] = { Fx(20, 0.5f, 0, 0, 64) }; t.SetEffects(hi, 1); }
+        { WxlGhostEffect hi[] = { Fx(20, 0.5f, 0, 0, 128) }; t.SetEffects(hi, 1); }
         t.Clear(); t.Apply(905, 1, 20, 0, 120000);
         Check(t.Resolve(120000, shown, 8) == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL, "a point with only unassigned bits is the whole unit");
         t.SetEffects(fx, 6);

@@ -436,12 +436,12 @@ namespace wxl::ghost
             hands_.push_back({ a.model, a.invSlot, a.attachLink });
         }
 
-        static uint32_t PartOfSlot(uint32_t invSlot)
+        static uint32_t PartOfSlot(uint32_t invSlot, uint32_t link)
         {
             switch (invSlot)
             {
             case 15: return WXL_GHOST_SCOPE_MAINHAND;      // main hand, and a two-handed weapon
-            case 16: return WXL_GHOST_SCOPE_OFFHAND;       // off hand, and a shield
+            case 16: return (link == 0 || link == 28) ? WXL_GHOST_SCOPE_SHIELD : WXL_GHOST_SCOPE_OFFHAND;   // the off-hand slot holds a shield (attachment 0, its sheath 28) or a weapon
             case 17: return WXL_GHOST_SCOPE_RANGED;
             default: return WXL_GHOST_SCOPE_OTHER;
             }
@@ -451,11 +451,14 @@ namespace wxl::ghost
         uint32_t PartOfAttachment(void* wearer, uint32_t attachId) const
         {
             for (const HandRec& h : hands_)
-                if (h.wearer == wearer && static_cast<uint32_t>(h.link) == attachId) return PartOfSlot(h.slot);
+                if (h.wearer == wearer && static_cast<uint32_t>(h.link) == attachId) return PartOfSlot(h.slot, attachId);
             // no held item reported there (a creature's weapons, a model made before the module was there): by the attachment point (M2 attachment ids of this client)
             switch (attachId)
             {
-            case 0:  case 2:  case 27: case 28: case 33: return WXL_GHOST_SCOPE_OFFHAND;      // shield, left hand, the off-hand and shield sheaths, the left hip
+            case 0:  case 28: return WXL_GHOST_SCOPE_SHIELD;                                   // the shield, and its sheath
+            case 2:  case 27: case 33: return WXL_GHOST_SCOPE_OFFHAND;                         // left hand, the off-hand sheath, the left hip
+            case 3:  return WXL_GHOST_SCOPE_RANGED;                                            // the ranged weapon of the extended equipment (bow, gun)
+            case 4:  return WXL_GHOST_SCOPE_QUIVER;                                            // the quiver or ammo model of the extended equipment
             case 1:  case 26: case 30: case 31: case 32: return WXL_GHOST_SCOPE_MAINHAND;     // right hand, the main-hand sheath, the large-weapon points, the right hip
             case 5:  case 6:  case 11: case 19: case 53: return WXL_GHOST_SCOPE_BODY;         // shoulders, helm, the root (collections and capes), the waist (belt buckle)
             default: return WXL_GHOST_SCOPE_OTHER;

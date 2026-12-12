@@ -29,7 +29,8 @@
 # ApplicationPoint   a bitmask of where on the unit the effect is. 0 or empty = the whole unit (mount, rider, gear and everything attached), as usual. Otherwise
 #                    only the parts whose bits are set, added together:
 #                      1 = the mount      2 = the body, plus its armor models (belt buckle, collections, helms, shoulders)      4 = main-hand and two-handed weapons
-#                      8 = the shield or other off-hand model      16 = the ranged weapon
+#                      8 = the off-hand weapon      16 = the ranged weapon      32 = the shield      64 = the quiver or ammo model
+#                      2147483648 (bit 31) = every other model of the unit's tree (a pet's, an unknown attachment's)
 #                    e.g. 20 = main hand + ranged weapon, 18 = body and armor + ranged weapon, 1 = the mount alone (what the column, then called MountOnly, did).
 #                    On the parts it names the effect comes ahead of the unit's other effects (it takes its share first, they get what is left, so it fades in over
 #                    them and gives the part back when it ends); the other parts keep their own effects. Does nothing while none of its parts is there (the mount of a
