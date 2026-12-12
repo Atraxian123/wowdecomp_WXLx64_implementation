@@ -399,7 +399,7 @@ namespace wxl::spellvisualextra
                     e.fadeMs = r.fadeMs;
                     e.durationMs = r.durationMs;
                     e.keepModel = r.keepModel < 0 ? defKeep : static_cast<uint32_t>(r.keepModel);
-                    e.mountOnly = r.mountOnly ? 1u : 0u;
+                    e.applicationPoint = r.applicationPoint & WXL_GHOST_POINT_MASK;
                     std::strncpy(e.overlayTexture, r.overlayTexture.c_str(), sizeof(e.overlayTexture) - 1);
                     e.overlayTexture[sizeof(e.overlayTexture) - 1] = 0;
                     e.overlayIntensity = r.overlayIntensity;

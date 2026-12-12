@@ -37,7 +37,8 @@ namespace wxl::spellvisualextra
         float overlayScrollX = 0.0f;         // OverlayScrollX / Y: the texture moves over the surface, in texture lengths per second (either sign)
         float overlayScrollY = 0.0f;
         uint32_t textureMode = 0;            // TextureMode: 0 or empty = the overlay texture is an additive layer of the effect; 1 = it replaces the model's environment maps
-        uint32_t mountOnly    = 0;       // MountOnly: 0 = the effect is on the whole unit; 1 = only on its mount, ahead of the unit's other effects there (the rider and the gear are not touched)
+        uint32_t applicationPoint = 0;   // ApplicationPoint: a bitmask of WXL_GHOST_POINT_*. 0 = the effect is on the whole unit; else only on the parts whose bits are set, ahead of the unit's other effects there:
+                                         // 1 the mount, 2 the body and its armor (belt buckle, collections, helms, shoulders), 4 main-hand and two-handed weapons, 8 shield or off hand, 16 ranged weapon
     };
 
     using EffectTable = std::unordered_map<uint32_t, EffectRow>;
@@ -90,10 +91,10 @@ namespace wxl::spellvisualextra
 
         // the cells in the order of a file with no header; the two ...ShiftTime columns come right after the ...ColorSlot ones
         enum Cell { kId, kTransparency, kRampUp, kColor, kColorLevel, kColorSlot, kColorShift, kType, kFresnelPower, kFresnelIntensity, kFade, kDuration, kKeep,
-                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kMountOnly, kOverlayTexture, kOverlayIntensity, kOverlayScrollX, kOverlayScrollY, kTextureMode, kCellCount };
+                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kApplicationPoint, kOverlayTexture, kOverlayIntensity, kOverlayScrollX, kOverlayScrollY, kTextureMode, kCellCount };
         static const char* const kNames[kCellCount] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "ColorShiftTime", "EffectType",
                                                         "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel",
-                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime", "MountOnly",
+                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime", "ApplicationPoint",
                                                         "OverlayTexture", "OverlayIntensity", "OverlayScrollX", "OverlayScrollY", "TextureMode" };
         int col[kCellCount];                                                     // the cell each is in, -1 = no column
         for (int i = 0; i < kCellCount; ++i) col[i] = i;
@@ -127,6 +128,7 @@ namespace wxl::spellvisualextra
                     {
                         const std::string k = csv::Key(cells[i]);
                         if (k == "effectid") { col[0] = static_cast<int>(i); continue; }
+                        if (k == "mountonly") { col[kApplicationPoint] = static_cast<int>(i); continue; }     // the column's old name: 0 and 1 mean the same as they did
                         for (int f = 0; f < kCellCount; ++f)
                             if (k == csv::Key(kNames[f])) col[f] = static_cast<int>(i);
                     }
@@ -223,13 +225,16 @@ namespace wxl::spellvisualextra
                 }
             }
             {
-                const std::string c = cell(col[kMountOnly]);
+                const std::string c = cell(col[kApplicationPoint]);
                 if (!c.empty())
                 {
                     uint32_t v = 0;
-                    if (!csv::ParseUInt(c, v)) problem(lineNo, "MountOnly '" + c + "' is not a whole number: read as empty");
-                    else if (v > 1) problem(lineNo, "MountOnly " + std::to_string(v) + " is not 0 or 1: read as empty");
-                    else row.mountOnly = v;
+                    if (!csv::ParseUInt(c, v)) problem(lineNo, "ApplicationPoint '" + c + "' is not a whole number: read as empty");
+                    else
+                    {
+                        if (v & ~31u) problem(lineNo, "ApplicationPoint " + std::to_string(v) + " has bits above 16 (the bits are 1 mount, 2 body and armor, 4 main hand, 8 off hand, 16 ranged): they are dropped");
+                        row.applicationPoint = v & 31u;
+                    }
                 }
             }
 

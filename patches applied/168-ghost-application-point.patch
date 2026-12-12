@@ -1,0 +1,817 @@
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -250,7 +250,11 @@
+     void*       scene;             /* opaque: the scene that owns the instance (createModel is called on it) */
+     void*       parent;            /* opaque: the instance this one is attached to; NULL for a root */
+     const void* palette;           /* opaque: the live bone palette, NULL before it exists. Never dereference it */
++    /* Appended: filled only when structSize covers it (a module built before it passes the smaller size and is answered as before). */
++    uint32_t    attachId;          /* the attachment point of `parent` the instance hangs on (0 shield, 1 right hand, 2 left hand, 5/6 shoulders, 11 head, 53 waist ...);
++                                      0xFFFFFFFF when it has no parent or the id is unknown */
+ } WxlModelInfo;
++#define WXL_MODELINFO_V1_SIZE  (offsetof(WxlModelInfo, palette) + sizeof(((WxlModelInfo*)0)->palette))   /* the size before attachId */
+ 
+ typedef struct WxlBoneInfo
+ {
+@@ -486,10 +490,23 @@
+ #define WXL_GHOST_KEEP_REPLACE  0u    /* the effect replaces the model */
+ #define WXL_GHOST_KEEP_OVERLAY  1u    /* the model stays, the effect is blended over it */
+ #define WXL_GHOST_KEEP_FADE     3u    /* overlay, and the model underneath follows the effect's alpha and ramp, as far as the effect has faded in (2 is not assigned) */
+-/* Which batches of a unit's model tree a WxlGhostState layer is for. A unit that is not mounted, or has no mount-only effect, only has WXL_GHOST_SCOPE_ALL layers. */
+-#define WXL_GHOST_SCOPE_ALL     0u    /* every batch of the tree (mount, rider, gear) */
+-#define WXL_GHOST_SCOPE_MOUNT   1u    /* only the batches of the root model: the mount (a mounted unit with a mount-only effect) */
+-#define WXL_GHOST_SCOPE_RIDER   2u    /* every batch of the tree but the root model: the rider and the gear (the same unit, the layers its mount-only effects leave alone) */
++/* The application point of an effect (WxlGhostEffect::applicationPoint, the ApplicationPoint column of VisualEffectsExtra.csv) is a bitmask of the parts of a unit's
++   model tree the effect is on. 0 = the whole tree: mount, rider, gear and everything attached, as it always was. */
++#define WXL_GHOST_POINT_MOUNT     1u    /* bit 0: the mount (the root model of a mounted unit) */
++#define WXL_GHOST_POINT_BODY      2u    /* bit 1: the body of the character, plus the armor models attached to it: belt buckle, collections, helms and shoulders */
++#define WXL_GHOST_POINT_MAINHAND  4u    /* bit 2: the main-hand and two-handed weapon models */
++#define WXL_GHOST_POINT_OFFHAND   8u    /* bit 3: the shield or other off-hand model */
++#define WXL_GHOST_POINT_RANGED    16u   /* bit 4: the ranged weapon model */
++#define WXL_GHOST_POINT_MASK      31u   /* every bit that is assigned; higher bits are dropped (and said) when the csv is read */
++/* Which batches of a unit's model tree a WxlGhostState layer is for: WXL_GHOST_SCOPE_ALL (0) = every batch; otherwise a bitmask of the parts below (the same bits as
++   WXL_GHOST_POINT_*, plus OTHER for a model of the tree that is none of those, which only a whole-unit effect reaches). The layers of a part are only the effects that are on it. */
++#define WXL_GHOST_SCOPE_ALL       0u
++#define WXL_GHOST_SCOPE_MOUNT     WXL_GHOST_POINT_MOUNT
++#define WXL_GHOST_SCOPE_BODY      WXL_GHOST_POINT_BODY
++#define WXL_GHOST_SCOPE_MAINHAND  WXL_GHOST_POINT_MAINHAND
++#define WXL_GHOST_SCOPE_OFFHAND   WXL_GHOST_POINT_OFFHAND
++#define WXL_GHOST_SCOPE_RANGED    WXL_GHOST_POINT_RANGED
++#define WXL_GHOST_SCOPE_OTHER     32u
+ typedef struct WxlGhostEffect
+ {
+     uint32_t id;                /* the effect's id (VisualEffectsExtra.csv) */
+@@ -509,9 +526,10 @@
+     uint32_t colorCycleArgb[3]; /* the three colors of that round, 0xAARRGGBB */
+     uint32_t fresnelColorShiftMs;       /* the same for the sheen (only when fresnelColorArgb is set; else the sheen follows the shifting tint) */
+     uint32_t fresnelColorCycleArgb[3];
+-    /* Appended: 0 = the effect is on the whole unit (mount, rider and gear); 1 = only on the unit's mount, where it takes priority over the other effects of the unit
+-       (it never touches the rider or the gear, and does nothing while the unit is not mounted). A core without this field treats the effect as 0. */
+-    uint32_t mountOnly;
++    /* Appended: WXL_GHOST_POINT_* bits: 0 = the effect is on the whole unit (mount, rider, gear and everything attached); otherwise only on the parts whose bits are set
++       (a mount-only effect is 1). On those parts it takes priority over the effects of the whole unit, and it does nothing while none of its parts is there (the mount
++       of a unit that is not mounted, say). A core without this field treats the effect as 0. (Named mountOnly, 0 or 1, before it became a mask.) */
++    uint32_t applicationPoint;
+     /* Appended: a texture that takes the place of the model's own environment maps (the texture units the client reads by the direction the surface faces, as a
+        metal or glass shine; ghostBatchEnvUnits says which units of a batch they are). Nothing is laid over the model. "" = none. A core without these fields has none. */
+     char     overlayTexture[96];        /* path of the texture (a .blp the client can open) */
+@@ -539,7 +557,7 @@
+     float       fade;           /* the layer's weight on the unit, 0..1 (how far it has faded in or out, and its share while one effect hands over to another): alpha is the
+                                    effect's own alpha times this. Appended: read it only from a core that has it (it is in every core that has WXL_GHOST_KEEP_FADE) */
+     uint32_t    fresnelColorArgb;   /* the effect's fresnelColorArgb: 0 = the default, the tint half way to white */
+-    uint32_t    scope;              /* WXL_GHOST_SCOPE_*: which batches of the unit the layer is for. Appended: read it only from a core that has it */
++    uint32_t    scope;              /* WXL_GHOST_SCOPE_*: which batches of the unit the layer is for (0 = all, else a bitmask of parts). Appended: read it only from a core that has it */
+     /* Appended: the layer's environment texture (see WxlGhostEffect: the overlay* fields). overlayTexture is the client's IDirect3DBaseTexture9*, NULL when the effect has none or it is not loaded
+        (yet): never release it. overlayIntensity already has the layer's fade in it; overlayU / overlayV are where the texture has moved to (0..1, wrapped). */
+     void*       overlayTexture;
+@@ -547,6 +565,7 @@
+     float       overlayU, overlayV;
+     uint32_t    keepColors;         /* the effect's keepColors. Appended: read it only from a core that has it */
+     uint32_t    textureMode;        /* the effect's textureMode. Appended: read it only from a core that has it */
++    const void* mount;              /* the unit's mount (then it is `model` too), NULL when the unit is not mounted: `model` is then the character itself. Appended */
+ } WxlGhostState;
+ /* A visible unit that carries an aura of one of the asked spells. */
+ typedef struct WxlGhostAuraHolder
+--- a/Engine/Source/WXLApi/GhostHost.cpp
++++ b/Engine/Source/WXLApi/GhostHost.cpp
+@@ -160,8 +160,8 @@
+     uint32_t States(WxlGhostState* out, uint32_t max)
+     {
+         if (!out || !max) return 0;
+-        GhostTable::Shown shown[128];
+-        const uint32_t n = g_table.Resolve(OsGetAsyncTimeMs(), shown, std::min<uint32_t>(max, 128));
++        GhostTable::Shown shown[256];
++        const uint32_t n = g_table.Resolve(OsGetAsyncTimeMs(), shown, std::min<uint32_t>(max, 256));
+ 
+         uint32_t count = 0;
+         for (uint32_t i = 0; i < n; ++i)
+@@ -169,24 +169,19 @@
+             CGUnit_C* unit = Unit(shown[i].unit);
+             const void* root = RootModel(unit);
+             if (!root) continue;                                   // not visible (or no model yet): nothing to draw this frame
+-            // a unit with a mount-only effect has two sets of layers (see GhostTable::Shown): for the mount and for the rider and gear while it is mounted; with no
+-            // mount there is nothing for a mount-only effect to be on, and the unit shows what its ordinary effects give it
+-            // For the split sets the layer names the MOUNT itself as its model (not the root of the tree): the module then picks the mount's batches by that
+-            // exact model, and the rider's and the gear's as the models that hang on it.
++            // a unit with effects that have an application point has a set of layers for each group of its parts (see GhostTable::Shown); the layer names the root of the
++            // tree as its model, and the mount (when there is one) beside it, so that the module can tell which part a batch's model is. With no mount there is no mount
++            // part: a layer that was only for it has nothing to be on, and one that was for it and for other parts loses that bit.
+             uint32_t scope = shown[i].scope;
+-            const void* model = root;
+-            if (scope != WXL_GHOST_SCOPE_ALL)
++            const CM2Model* mount = MountOf(unit);
++            if (scope != WXL_GHOST_SCOPE_ALL && !mount)
+             {
+-                const CM2Model* mount = MountOf(unit);
+-                if (wxl::LogThrottle("ghost.mountscope", 6, 3000))
+-                    wxl::LogCat("GHOST", "mount-only: unit %llx effect %u scope %u mount %p root %p", static_cast<unsigned long long>(shown[i].unit), shown[i].fx->id, scope, static_cast<const void*>(mount), root);
+-                if (!mount)
+-                {
+-                    if (scope == WXL_GHOST_SCOPE_MOUNT) continue;
+-                    scope = WXL_GHOST_SCOPE_ALL;
+-                }
+-                else model = mount;
++                scope &= ~WXL_GHOST_SCOPE_MOUNT;
++                if (scope == WXL_GHOST_SCOPE_ALL) continue;
+             }
++            if (scope != WXL_GHOST_SCOPE_ALL && wxl::LogThrottle("ghost.scope", 6, 3000))
++                wxl::LogCat("GHOST", "application point: unit %llx effect %u (point %u) scope %u mount %p root %p", static_cast<unsigned long long>(shown[i].unit), shown[i].fx->id, shown[i].fx->applicationPoint, scope, static_cast<const void*>(mount), root);
++            const void* model = root;
+             const WxlGhostEffect& fx = *shown[i].fx;
+             // a color that shifts over time is worked out here, for this frame, from how long the effect has been on the unit
+             const uint32_t tint = fx.colorShiftMs ? ShiftedColor(fx.colorCycleArgb, fx.colorShiftMs, shown[i].ageMs) : fx.colorArgb;
+@@ -195,7 +190,7 @@
+             void* overlay = fx.overlayTexture[0] ? OverlayD3d(fx.overlayTexture) : nullptr;
+             const float overlayIntensity = overlay ? (fx.overlayIntensity > 0.0f ? fx.overlayIntensity : 1.0f) * shown[i].fade : 0.0f;
+             out[count++] = { model, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen, scope,
+-                             overlay, overlayIntensity, ScrollOffset(fx.overlayScrollX, shown[i].ageMs), ScrollOffset(fx.overlayScrollY, shown[i].ageMs), fx.keepColors, fx.textureMode };
++                             overlay, overlayIntensity, ScrollOffset(fx.overlayScrollX, shown[i].ageMs), ScrollOffset(fx.overlayScrollY, shown[i].ageMs), fx.keepColors, fx.textureMode, static_cast<const void*>(mount) };
+         }
+         return count;
+     }
+--- a/Engine/Source/WXLApi/EquipHost.cpp
++++ b/Engine/Source/WXLApi/EquipHost.cpp
+@@ -54,7 +54,7 @@
+ 
+         // ---- no C++ objects in a function with __try: each guarded step is its own tiny function ----
+ 
+-        bool SafeModelInfo(void* instance, WxlModelInfo* out) noexcept
++        bool SafeModelInfo(void* instance, WxlModelInfo* out, bool wantAttach) noexcept
+         {
+             __try
+             {
+@@ -63,6 +63,7 @@
+                 out->scene   = m->m_scene;
+                 out->parent  = m->m_attachParent;
+                 out->palette = m->m_boneMatrices;
++                if (wantAttach) out->attachId = m->m_attachParent ? m->m_attachmentId : 0xFFFFFFFFu;
+                 CM2Shared* shared = m->m_shared;
+                 out->shared  = shared;
+                 if (shared)
+@@ -450,16 +451,20 @@
+ 
+     int ModelInfo(void* instance, WxlModelInfo* out)
+     {
+-        if (!out || out->structSize < sizeof(WxlModelInfo)) return WXL_READ_NO_MODEL;
++        // a module built before attachId has the smaller struct: it is answered with what it knows, and attachId is only written for one that has it
++        if (!out || out->structSize < WXL_MODELINFO_V1_SIZE) return WXL_READ_NO_MODEL;
++        const bool wantAttach = out->structSize >= sizeof(WxlModelInfo);
+         out->flags = out->boneCount = out->parsed = 0;
+         out->shared = out->scene = out->parent = nullptr;
+         out->palette = nullptr;
++        if (wantAttach) out->attachId = 0xFFFFFFFFu;
+         if (!instance) return WXL_READ_NO_MODEL;
+-        if (!SafeModelInfo(instance, out))
++        if (!SafeModelInfo(instance, out, wantAttach))
+         {
+             out->flags = out->boneCount = out->parsed = 0;
+             out->shared = out->scene = out->parent = nullptr;
+             out->palette = nullptr;
++            if (wantAttach) out->attachId = 0xFFFFFFFFu;
+             return WXL_READ_NO_MODEL;
+         }
+         return WXL_READ_OK;
+--- a/Engine/Source/WXLApi/GhostTable.h
++++ b/Engine/Source/WXLApi/GhostTable.h
+@@ -20,10 +20,11 @@
+         /// One layer of what shows on one unit at a moment: the effect and its weight (0..1), which is how far it has faded in or out, cut down to
+         /// what the layers drawn after it leave. A unit's layers come oldest first and their weights add up to at most 1: the rest is the unit's
+         /// own, normal look. While one effect hands over to another the two are both there, one growing as the other shrinks.
+-        /// `scope` (WXL_GHOST_SCOPE_*) says which batches of the unit's model tree the layer is for. A unit with no mount-only effect showing has its layers in
+-        /// scope ALL. A unit with one has two sets: RIDER (what the unit's ordinary effects give the rider and the gear) and MOUNT (the mount-only effects, which
+-        /// take their share first, then the ordinary ones with what is left); the host is the one that knows whether the unit is mounted, and uses the sets as
+-        /// its own: mounted, MOUNT goes to the mount and RIDER to the rider and the gear; not mounted, RIDER is the whole unit and MOUNT is dropped.
++        /// `scope` (WXL_GHOST_SCOPE_*) says which batches of the unit's model tree the layer is for: ALL (0) while no effect with an application point shows on the
++        /// unit, else a bitmask of the parts (mount, body and armor, main hand, off hand, ranged, and OTHER for the rest of the tree). Each part has its own set of
++        /// layers: the effects with an application point that includes the part take their share first, then the effects of the whole unit with what is left. Parts
++        /// that end up with the same layers share them (one Shown, the union of their bits). The host is the one that knows whether the unit is mounted (a unit that
++        /// is not has no mount part).
+         struct Shown { uint64_t unit; const WxlGhostEffect* fx; float fade; uint32_t ageMs; uint32_t scope; };     // ageMs: since the entry began on the unit (what a shifting color is measured from)
+ 
+         void SetEffects(const WxlGhostEffect* effects, uint32_t count)
+@@ -81,10 +82,10 @@
+                 if (e.unit == unit && e.token == token && !e.released)
+                 {
+                     e.released = nowMs ? nowMs : 1u;
+-                    // an effect of the same kind (mount-only or not) that started after this one and is still fading in takes over from it: this one stays until
+-                    // that is done
++                    // an effect that competes with this one for a part of the unit (see Interact) and started after it is still fading in: it takes over, and this one stays
++                    // until that is done
+                     for (const Entry& n : m_entries)
+-                        if (n.unit == unit && &n != &e && Newer(n, e) && MountOnlyOf(n.effect) == MountOnlyOf(e.effect)) Extend(e.hold, n.start + FadeMsOf(n.effect));
++                        if (n.unit == unit && &n != &e && Newer(n, e) && Interact(n.effect, e.effect)) Extend(e.hold, n.start + FadeMsOf(n.effect));
+                 }
+         }
+ 
+@@ -92,9 +93,9 @@
+         /// takes as much as it has faded in; what is left goes to the entry before it, and so on, so the layers of a unit add up to 1 (or less
+         /// when the effects themselves fade to nothing) whatever hands over to what, and the unit is never left bare in between. The layers of
+         /// a unit come oldest first, which is the order to draw them in.
+-        /// Mount-only effects (WxlGhostEffect::mountOnly) are a second kind on the same unit: for the mount they come before the ordinary ones, whenever they
+-        /// started (they are the first to take their share, the ordinary effects get what is left, so one fading in hands the mount over to it and one fading
+-        /// out hands it back), and the ordinary ones are all the rider and the gear get. See Shown::scope.
++        /// Effects with an application point (WxlGhostEffect::applicationPoint != 0) are a second kind on the same unit: on the parts they name they come before the
++        /// effects of the whole unit, whenever they started (they are the first to take their share, the whole-unit effects get what is left, so one fading in hands
++        /// the part over to it and one fading out hands it back), and the parts they do not name only get the whole-unit effects. See Shown::scope.
+         uint32_t Resolve(uint32_t nowMs, Shown* out, uint32_t max)
+         {
+             m_entries.erase(std::remove_if(m_entries.begin(), m_entries.end(), [&](const Entry& e) { return Finished(e, nowMs); }), m_entries.end());
+@@ -106,18 +107,27 @@
+             {
+                 std::vector<size_t>& idx = kv.second;
+                 std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return Newer(m_entries[a], m_entries[b]); });   // newest first
+-                std::vector<size_t> whole, mount;       // the ordinary effects, and the mount-only ones
+-                for (size_t i : idx) (MountOnlyOf(m_entries[i].effect) ? mount : whole).push_back(i);
++                std::vector<size_t> whole, specific;    // the effects of the whole unit, and the ones with an application point
++                for (size_t i : idx) (PointOf(m_entries[i].effect) ? specific : whole).push_back(i);
+ 
+-                if (!AnyVisible(mount, nowMs))
++                if (!AnyVisible(specific, nowMs))
+                 {
+                     n = Layers(whole, WXL_GHOST_SCOPE_ALL, nowMs, out, n, max);
+                     continue;
+                 }
+-                n = Layers(whole, WXL_GHOST_SCOPE_RIDER, nowMs, out, n, max);
+-                std::vector<size_t> top = mount;        // the mount: the mount-only effects take their share first, the ordinary ones what is left
+-                top.insert(top.end(), whole.begin(), whole.end());
+-                n = Layers(top, WXL_GHOST_SCOPE_MOUNT, nowMs, out, n, max);
++                // one list per part: the specific effects that are on the part (newest first), then the whole-unit ones; parts with the same list are one group
++                struct Group { std::vector<size_t> order; uint32_t scope; };
++                std::vector<Group> groups;
++                for (uint32_t part : { WXL_GHOST_SCOPE_MOUNT, WXL_GHOST_SCOPE_BODY, WXL_GHOST_SCOPE_MAINHAND, WXL_GHOST_SCOPE_OFFHAND, WXL_GHOST_SCOPE_RANGED, WXL_GHOST_SCOPE_OTHER })
++                {
++                    std::vector<size_t> order;
++                    for (size_t i : specific) if (PointOf(m_entries[i].effect) & part) order.push_back(i);
++                    order.insert(order.end(), whole.begin(), whole.end());
++                    auto g = std::find_if(groups.begin(), groups.end(), [&](const Group& x) { return x.order == order; });
++                    if (g != groups.end()) g->scope |= part;
++                    else groups.push_back({ std::move(order), part });
++                }
++                for (const Group& g : groups) n = Layers(g.order, g.scope, nowMs, out, n, max);
+             }
+             return n;
+         }
+@@ -132,7 +142,17 @@
+         struct Entry { uint64_t unit; uint32_t token, effect, start, end, released, hold; uint64_t seq; };
+         static constexpr uint32_t kRetired = 0xFFFFFFFFu;     // the token of what a source's earlier effect becomes when the source takes another one
+ 
+-        bool MountOnlyOf(uint32_t effectId) const { auto it = m_fx.find(effectId); return it != m_fx.end() && it->second.mountOnly != 0; }
++        /// The effect's application point, cut to the bits that are assigned: 0 = the whole unit.
++        uint32_t PointOf(uint32_t effectId) const { auto it = m_fx.find(effectId); return it == m_fx.end() ? 0u : (it->second.applicationPoint & WXL_GHOST_POINT_MASK); }
++
++        /// Two effects hand over to each other (the older stays until the newer has faded in) when they compete for some part of the unit: both are for the whole unit, or
++        /// both have application points that share a bit. An effect with an application point and one of the whole unit do not: the first always comes before the second
++        /// on its parts, so the second is not kept waiting for it, and neither is the first for the second.
++        bool Interact(uint32_t a, uint32_t b) const
++        {
++            const uint32_t pa = PointOf(a), pb = PointOf(b);
++            return (!pa && !pb) || (pa & pb) != 0;
++        }
+ 
+         // true when one of the entries has something showing at `nowMs`
+         bool AnyVisible(const std::vector<size_t>& order, uint32_t nowMs) const
+@@ -175,13 +195,12 @@
+             if (!hold || static_cast<int32_t>(until - hold) > 0) hold = until ? until : 1u;
+         }
+ 
+-        // a new entry came: every other entry of the unit of the same kind (mount-only or not: the two kinds do not hand over to each other, so an ordinary
+-        // effect that ends is not kept waiting for a mount-only one to fade in) is kept until it has faded in (it matters once they are ended)
++        // a new entry came: every other entry of the unit that competes with it for a part (see Interact: an effect of the whole unit and one with an application
++        // point do not hand over to each other, so one that ends is not kept waiting for the other to fade in) is kept until it has faded in (it matters once they are ended)
+         void HoldOthers(uint64_t unit, uint32_t token, uint32_t effectId, uint32_t fadeIn, uint32_t nowMs)
+         {
+-            const bool mo = MountOnlyOf(effectId);
+             for (Entry& e : m_entries)
+-                if (e.unit == unit && e.token != token && MountOnlyOf(e.effect) == mo) Extend(e.hold, nowMs + fadeIn);
++                if (e.unit == unit && e.token != token && Interact(e.effect, effectId)) Extend(e.hold, nowMs + fadeIn);
+         }
+ 
+         // the moment the entry stops being wanted: its duration, or the release, whichever came first, and not before what holds it (0 = not yet)
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.md
+@@ -179,7 +179,7 @@
+ | `FadeMs` | The effect fades in over this time when it starts and out when it ends. Empty = no fade. |
+ | `DurationMs` | For a **cast** effect (which has no natural end): how long it lasts. Empty = 3000. The other moments last as long as the cast, channel or aura. |
+ | `KeepModel` | `0`: the effect **replaces** the unit's model, so what is faded (the ramp from the bottom, the fade in and out) is see-through. `1`: the normal model **stays** and the effect is blended over it, so what is faded shows the normal look. Empty = `[Ghost] KeepModel` (1). `3`: as `1`, and the model underneath **follows the effect**: it takes the same `StateTransparency` and `AlphaRampUp`, applied gradually as the effect fades in (`FadeMs`) and returned gradually to its normal look as it fades out. While one effect hands over to another and the two disagree, the normal model is hidden for as long as one of them replaces it. `2` is not assigned. For `3` the module draws the model itself (the client's draw is stopped), with its texture only: the client's own lighting is not applied to it while the effect is on. |
+-| `MountOnly` | `0` or empty: the effect is on the **whole unit** (mount, rider and gear). `1`: the effect is on the unit's **mount only**: the rider and the gear are not touched (they keep their own effects), and on the mount it **has priority** over the unit's other effects: it takes its share first (as it fades in, `FadeMs`) and the other effects get what is left, whenever they started, and the mount goes back to them as it fades out. Other effects on the **rider** are not affected by it, and neither are mounts of other units. Does nothing while the unit is not mounted (it waits, and shows when the unit mounts). Only a mount-only effect takes priority over a mount-only one, the newest first, as ordinary effects do among themselves. |
++| `ApplicationPoint` | The last column (it was `MountOnly`, a name that is still read: `1` means the same). A **bitmask** of where on the unit the effect is. `0` or empty: the **whole unit**, as usual: mount, rider, gear and everything attached. Otherwise only the parts whose bits are set, added together: `1` the **mount**; `2` the **body** of the character plus its **armor models** (belt buckle, collections, helms and shoulders); `4` the **main-hand** and **two-handed** weapon models; `8` the **shield** or other **off-hand** model; `16` the **ranged** weapon. So `20` puts the effect on the main hand and the ranged weapon, `18` on the body, its armor and the ranged weapon, `1` on the mount alone. A bit above `16` is dropped (and named in `WXL.log`). On the parts it names the effect **has priority** over the unit's other effects: it takes its share first (as it fades in, `FadeMs`) and the other effects get what is left, whenever they started, and the part goes back to them as it fades out. The parts it does not name keep their own effects, and so do other units. Does nothing while none of its parts is there (it waits, and shows when the unit mounts, or the weapon is held). Among effects that have an application point, the newest comes first on a part they share, as ordinary effects do among themselves. |
+ | `OverlayTexture` | A `.blp` the client can open (up to 95 characters). With `TextureMode` 1, the texture that **takes the place of the model's own environment maps** (the shiny, metal or glass look a model gets from a texture read by the direction its surface faces; the client marks such a texture unit in the batch's shader id). Nothing is laid over the model: on a batch that has an environment map the effect's texture is read in its place, by the direction the surface faces (view-space normal, as a sphere map is) and moved by the scroll columns. In the effect's shell: a batch whose first texture is an environment map uses the effect's texture as its texture (grayscale and tint as always, `OverlayIntensity` as its brightness); one whose second texture is an environment map gets the effect's texture added to the shell's color. With `KeepModel` 3 the model underneath has it as its first-texture environment map, and with `KeepModel` 1 the client's own draw of the batch uses it too. **A batch with no environment map is not touched**, so a model without one shows no texture at all (`TextureMode` 0 instead adds the texture as a layer of the effect on every surface batch; see `TextureMode`). The model needs normals. A file that cannot be opened is named in `WXL.log` and the model keeps its own environment maps. Empty = none. |
+ | `OverlayIntensity` | How bright the swapped texture is: `1` or empty = as in the file, `0.5` half, `2` twice; it fades in and out with the effect (in the shell and in the model underneath; the client's own draw cannot be dimmed). Up to 100. |
+ | `OverlayScrollX`, `OverlayScrollY` | The swapped texture moves over the surface, in **texture lengths per second**: `0.25` = a quarter of the texture each second, `-0.5` = half a texture per second the other way. The texture wraps. Empty = still. Either sign, up to ±100. The movement starts when the effect does. |
+@@ -199,13 +199,12 @@
+ of range are brought back (and said). A row of `SpellVisualExtra.csv` is kept when any of its kit, projectile **or effect** cells is filled in.
+ 
+ **Who gets it.** `Caster...` is the casting unit; `Target...` is the unit the same-named kit goes on (the cast's target, every unit hit, the channel's
+-target). The effect applies to the **whole unit**, its model tree: a mounted player's mount, rider and gear all become the ghost (an effect with `MountOnly` 1 is on the mount only). The two `State` columns
++target). The effect applies to the **whole unit**, its model tree: a mounted player's mount, rider and gear all become the ghost (an effect with an `ApplicationPoint` is only on the parts it names). The two `State` columns
+ follow **auras**: every visible unit with an aura of the spell gets `TargetStateEffect`, and whoever cast that aura gets `CasterStateEffect` for as
+ long as some visible unit still has it (looked at four times a second; the auras of units that are not visible are not known to the client).
+ **Several effects on one unit:** the one that started last shows, and the one before it comes back when that ends; effects do not blend. A unit
+-has one ghost state at a time. **Mount-only effects** (`MountOnly` 1) are a second kind on the same unit: the **mount** shows the newest mount-only effect, ahead of
+-the ordinary ones (which come back on it when it ends), and the **rider and the gear** show the newest ordinary effect, as if there were no mount-only effect at all. An
+-effect that ends is not kept waiting for one of the other kind to fade in. `Own`, `Others`, `Enabled` and `MaxTargets` apply as for the kits (`Own` and `Others` not to the `State` columns).
++has one ghost state at a time. **Effects with an `ApplicationPoint`** are a second kind on the same unit: on the parts they name (mount, body and armor, main hand, off hand, ranged) they show ahead of the ordinary ones, newest first (the ordinary ones come back on those parts when they end), and on the other parts the unit shows its newest ordinary effect, as if there were no effect with an application point at all. An
++effect that ends is not kept waiting for one of the other kind to fade in, nor for one with an application point that shares no part with it. `Own`, `Others`, `Enabled` and `MaxTargets` apply as for the kits (`Own` and `Others` not to the `State` columns).
+ 
+ An unknown effect id (not in `VisualEffectsExtra.csv`) draws nothing and is logged. `[SpellVisualExtra] Effects=0` turns all the effects off.
+ 
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
+@@ -37,7 +37,8 @@
+         float overlayScrollX = 0.0f;         // OverlayScrollX / Y: the texture moves over the surface, in texture lengths per second (either sign)
+         float overlayScrollY = 0.0f;
+         uint32_t textureMode = 0;            // TextureMode: 0 or empty = the overlay texture is an additive layer of the effect; 1 = it replaces the model's environment maps
+-        uint32_t mountOnly    = 0;       // MountOnly: 0 = the effect is on the whole unit; 1 = only on its mount, ahead of the unit's other effects there (the rider and the gear are not touched)
++        uint32_t applicationPoint = 0;   // ApplicationPoint: a bitmask of WXL_GHOST_POINT_*. 0 = the effect is on the whole unit; else only on the parts whose bits are set, ahead of the unit's other effects there:
++                                         // 1 the mount, 2 the body and its armor (belt buckle, collections, helms, shoulders), 4 main-hand and two-handed weapons, 8 shield or off hand, 16 ranged weapon
+     };
+ 
+     using EffectTable = std::unordered_map<uint32_t, EffectRow>;
+@@ -90,10 +91,10 @@
+ 
+         // the cells in the order of a file with no header; the two ...ShiftTime columns come right after the ...ColorSlot ones
+         enum Cell { kId, kTransparency, kRampUp, kColor, kColorLevel, kColorSlot, kColorShift, kType, kFresnelPower, kFresnelIntensity, kFade, kDuration, kKeep,
+-                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kMountOnly, kOverlayTexture, kOverlayIntensity, kOverlayScrollX, kOverlayScrollY, kTextureMode, kCellCount };
++                    kFresnelColor, kFresnelColorLevel, kFresnelColorSlot, kFresnelColorShift, kApplicationPoint, kOverlayTexture, kOverlayIntensity, kOverlayScrollX, kOverlayScrollY, kTextureMode, kCellCount };
+         static const char* const kNames[kCellCount] = { "ID", "StateTransparency", "AlphaRampUp", "Color", "ColorLevel", "ColorSlot", "ColorShiftTime", "EffectType",
+                                                         "FresnelPower", "FresnelIntensity", "FadeMs", "DurationMs", "KeepModel",
+-                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime", "MountOnly",
++                                                        "FresnelColor", "FresnelColorLevel", "FresnelColorSlot", "FresnelColorShiftTime", "ApplicationPoint",
+                                                         "OverlayTexture", "OverlayIntensity", "OverlayScrollX", "OverlayScrollY", "TextureMode" };
+         int col[kCellCount];                                                     // the cell each is in, -1 = no column
+         for (int i = 0; i < kCellCount; ++i) col[i] = i;
+@@ -127,6 +128,7 @@
+                     {
+                         const std::string k = csv::Key(cells[i]);
+                         if (k == "effectid") { col[0] = static_cast<int>(i); continue; }
++                        if (k == "mountonly") { col[kApplicationPoint] = static_cast<int>(i); continue; }     // the column's old name: 0 and 1 mean the same as they did
+                         for (int f = 0; f < kCellCount; ++f)
+                             if (k == csv::Key(kNames[f])) col[f] = static_cast<int>(i);
+                     }
+@@ -223,13 +225,16 @@
+                 }
+             }
+             {
+-                const std::string c = cell(col[kMountOnly]);
++                const std::string c = cell(col[kApplicationPoint]);
+                 if (!c.empty())
+                 {
+                     uint32_t v = 0;
+-                    if (!csv::ParseUInt(c, v)) problem(lineNo, "MountOnly '" + c + "' is not a whole number: read as empty");
+-                    else if (v > 1) problem(lineNo, "MountOnly " + std::to_string(v) + " is not 0 or 1: read as empty");
+-                    else row.mountOnly = v;
++                    if (!csv::ParseUInt(c, v)) problem(lineNo, "ApplicationPoint '" + c + "' is not a whole number: read as empty");
++                    else
++                    {
++                        if (v & ~31u) problem(lineNo, "ApplicationPoint " + std::to_string(v) + " has bits above 16 (the bits are 1 mount, 2 body and armor, 4 main hand, 8 off hand, 16 ranged): they are dropped");
++                        row.applicationPoint = v & 31u;
++                    }
+                 }
+             }
+ 
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtra.cpp
+@@ -399,7 +399,7 @@
+                     e.fadeMs = r.fadeMs;
+                     e.durationMs = r.durationMs;
+                     e.keepModel = r.keepModel < 0 ? defKeep : static_cast<uint32_t>(r.keepModel);
+-                    e.mountOnly = r.mountOnly ? 1u : 0u;
++                    e.applicationPoint = r.applicationPoint & WXL_GHOST_POINT_MASK;
+                     std::strncpy(e.overlayTexture, r.overlayTexture.c_str(), sizeof(e.overlayTexture) - 1);
+                     e.overlayTexture[sizeof(e.overlayTexture) - 1] = 0;
+                     e.overlayIntensity = r.overlayIntensity;
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtra.example.csv
+@@ -26,9 +26,14 @@
+ #                    over it (what is faded shows the normal look), 3 = as 1, and the model underneath takes the same alpha and ramp, easing in when the
+ #                    effect starts and back to normal when it ends (drawn by the module, unlit: the client's lighting is not applied to it);
+ #                    empty = [Ghost] KeepModel (1)
+-# MountOnly          0 or empty = the effect is on the whole unit (mount, rider and gear); 1 = only on the unit's MOUNT: the rider and the gear are not touched
+-#                    (their own effects stay), and on the mount it comes ahead of the unit's other effects (it takes its share first, they get what is left, so it fades
+-#                    in over them and gives the mount back when it ends). Does nothing while the unit is not mounted.
++# ApplicationPoint   a bitmask of where on the unit the effect is. 0 or empty = the whole unit (mount, rider, gear and everything attached), as usual. Otherwise
++#                    only the parts whose bits are set, added together:
++#                      1 = the mount      2 = the body, plus its armor models (belt buckle, collections, helms, shoulders)      4 = main-hand and two-handed weapons
++#                      8 = the shield or other off-hand model      16 = the ranged weapon
++#                    e.g. 20 = main hand + ranged weapon, 18 = body and armor + ranged weapon, 1 = the mount alone (what the column, then called MountOnly, did).
++#                    On the parts it names the effect comes ahead of the unit's other effects (it takes its share first, they get what is left, so it fades in over
++#                    them and gives the part back when it ends); the other parts keep their own effects. Does nothing while none of its parts is there (the mount of a
++#                    unit that is not mounted, a ranged weapon that is not held or sheathed). The old column name MountOnly is still read.
+ # OverlayTexture     a .blp the client can open (a path as in the DBCs, e.g. Spells\EnvironmentFx\Shine.blp): it takes the PLACE of the model's own ENVIRONMENT maps (the
+ #                    texture units the client reads by the direction the surface faces, a sphere map): on those it is read in their place, by the direction the surface
+ #                    faces, in the shell, in the model underneath (KeepModel 3) and in the client's own draw (KeepModel 1). A batch with no environment map is not
+@@ -52,6 +57,8 @@
+ #       only the sheen shifts: a steady tint with a sheen that goes round the three colors of ParticleColor 9006 every 2 seconds
+ #   6;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;1;;;;;
+ #       the same look, but only on the mount: a mounted unit's mount gets it (ahead of its other effects), the rider and the gear keep theirs
++#   8;50;40;9002;0;;;1;3;1.8;300;;;9006;-1;;2000;20;;;;;
++#       the same look, only on the main-hand weapon and the ranged weapon (4 + 16): the body, the armor, the shield and the mount keep theirs
+ #   7;50;40;9002;0;;;1;3;1.8;300;;;;;;;;Spells\EnvironmentFx\Shine.blp;1.2;0.1;-0.3;
+ #       a swapped environment texture at 1.2 times its brightness, moving a tenth of a texture right and 0.3 down each second
+-ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;ColorShiftTime;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot;FresnelColorShiftTime;MountOnly;OverlayTexture;OverlayIntensity;OverlayScrollX;OverlayScrollY;TextureMode
++ID;StateTransparency;AlphaRampUp;Color;ColorLevel;ColorSlot;ColorShiftTime;EffectType;FresnelPower;FresnelIntensity;FadeMs;DurationMs;KeepModel;FresnelColor;FresnelColorLevel;FresnelColorSlot;FresnelColorShiftTime;ApplicationPoint;OverlayTexture;OverlayIntensity;OverlayScrollX;OverlayScrollY;TextureMode
+--- a/Engine/Source/WXLModules/Ghost/Ghost.cpp
++++ b/Engine/Source/WXLModules/Ghost/Ghost.cpp
+@@ -347,6 +347,7 @@
+             on<&Ghost::OnBatch>(ev::Event::OnM2BatchDraw);
+             on<&Ghost::OnEndScene>(ev::Event::OnEndScene);
+             on<&Ghost::OnDeviceLost>(ev::Event::OnDeviceLost);
++            on<&Ghost::OnHandItem>(ev::Event::OnHandItemAttached);
+         }
+ 
+     private:
+@@ -416,48 +417,102 @@
+             return cur;
+         }
+ 
+-        // True when `model`, followed through its parents, reaches `ancestor`.
+-        bool HangsOn(void* model, const void* ancestor)
++        // ---- application points (WxlGhostEffect::applicationPoint) ----------------------------------------------------------------------------------------
++        // Which part of a unit a model is: the mount (the root of a mounted unit), the body (the character's own model, and the armor attached to it: shoulders, helm,
++        // belt buckle, collections), the main-hand, off-hand or ranged weapon model, or none of those. A model that hangs on the character is told by the attachment
++        // point it hangs on, and for a held item by what the client said it attached there (OnHandItemAttached: the inventory slot), which is the only way to tell a
++        // ranged weapon from an off-hand one when both are held in the left hand.
++        struct HandRec { void* wearer; uint32_t slot; int32_t link; };
++        std::vector<HandRec> hands_;
++
++        // A held item was attached (or taken off) on `wearer`: remember which inventory slot sits at which attachment point of it.
++        void OnHandItem(const ev::HandItemAttachedArgs& a)
++        {
++            if (!a.model) return;
++            for (size_t i = 0; i < hands_.size(); ++i)
++                if (hands_[i].wearer == a.model && hands_[i].slot == a.invSlot) { hands_.erase(hands_.begin() + i); break; }      // the slot's earlier item
++            if (a.removed || a.attachLink < 0) return;
++            if (hands_.size() >= 512) hands_.erase(hands_.begin(), hands_.begin() + 128);        // wearers that are gone: the oldest go first
++            hands_.push_back({ a.model, a.invSlot, a.attachLink });
++        }
++
++        static uint32_t PartOfSlot(uint32_t invSlot)
++        {
++            switch (invSlot)
++            {
++            case 15: return WXL_GHOST_SCOPE_MAINHAND;      // main hand, and a two-handed weapon
++            case 16: return WXL_GHOST_SCOPE_OFFHAND;       // off hand, and a shield
++            case 17: return WXL_GHOST_SCOPE_RANGED;
++            default: return WXL_GHOST_SCOPE_OTHER;
++            }
++        }
++
++        // The part of the unit a model hangs on the character at `attachId` belongs to.
++        uint32_t PartOfAttachment(void* wearer, uint32_t attachId) const
++        {
++            for (const HandRec& h : hands_)
++                if (h.wearer == wearer && static_cast<uint32_t>(h.link) == attachId) return PartOfSlot(h.slot);
++            // no held item reported there (a creature's weapons, a model made before the module was there): by the attachment point (M2 attachment ids of this client)
++            switch (attachId)
++            {
++            case 0:  case 2:  case 27: case 28: case 33: return WXL_GHOST_SCOPE_OFFHAND;      // shield, left hand, the off-hand and shield sheaths, the left hip
++            case 1:  case 26: case 30: case 31: case 32: return WXL_GHOST_SCOPE_MAINHAND;     // right hand, the main-hand sheath, the large-weapon points, the right hip
++            case 5:  case 6:  case 11: case 19: case 53: return WXL_GHOST_SCOPE_BODY;         // shoulders, helm, the root (collections and capes), the waist (belt buckle)
++            default: return WXL_GHOST_SCOPE_OTHER;
++            }
++        }
++
++        // The part `model` is, for a unit whose tree ends at `root` (`mounted`: the root is its mount, and the character hangs on it).
++        uint32_t PartOf(void* model, const void* root, bool mounted)
+         {
++            if (model == root) return mounted ? WXL_GHOST_SCOPE_MOUNT : WXL_GHOST_SCOPE_BODY;
+             const WxlApi* api = wxl::module::Api();
+-            void* cur = model;
+-            for (int hop = 0; hop < 8 && cur; ++hop)
++            // the chain from the model up to the one that hangs directly on the root, with the attachment point each hangs on
++            void*    chain[8];
++            uint32_t attach[8];
++            int      n = 0;
++            void*    cur = model;
++            bool     reached = false;
++            for (; n < 8 && cur; ++n)
+             {
+                 WxlModelInfo mi = {};
+                 mi.structSize = sizeof(mi);
+-                if (api->modelInfo(cur, &mi) != 0 || !mi.parent) return false;
+-                if (mi.parent == ancestor) return true;
++                mi.attachId = 0xFFFFFFFFu;         // what a core that does not know attachId leaves
++                if (api->modelInfo(cur, &mi) != 0 || !mi.parent) return WXL_GHOST_SCOPE_OTHER;
++                chain[n] = cur;
++                attach[n] = mi.attachId;
++                if (mi.parent == root) { ++n; reached = true; break; }
+                 cur = mi.parent;
+             }
+-            return false;
++            if (!reached) return WXL_GHOST_SCOPE_OTHER;
++            // not mounted: the character is the root and chain[n - 1] hangs on it. Mounted: chain[n - 1] is the character and chain[n - 2] hangs on it.
++            void* wearer = mounted ? chain[n - 1] : const_cast<void*>(root);
++            const int item = mounted ? n - 2 : n - 1;
++            if (item < 0) return WXL_GHOST_SCOPE_BODY;         // the character itself
++            if (attach[item] == 0xFFFFFFFFu) return WXL_GHOST_SCOPE_OTHER;
++            return PartOfAttachment(wearer, attach[item]);
+         }
+ 
+-        // The layers (indices into states_, oldest first) of the unit a model belongs to: empty when it has no effect. A layer with a scope is for the root
+-        // model of the unit (the mount) or for the rest of its tree (the rider, the gear) only: a mount-only effect leaves the rider alone.
++        // The layers (indices into states_, oldest first) of the unit a model belongs to: empty when it has no effect. A layer with a scope is only for the parts of the
++        // unit it names: an effect with an application point leaves the other parts alone.
+         const std::vector<int>& FindStates(void* model)
+         {
+             auto it = match_.find(model);
+             if (it != match_.end()) return it->second;
+             std::vector<int> found;
+-            const void* root = nullptr;
++            const void* root = RootOf(model);
++            uint32_t part = 0;
++            bool partKnown = false;
+             for (uint32_t i = 0; i < count_; ++i)
+             {
++                if (states_[i].model != root) continue;
+                 const uint32_t scope = states_[i].scope;
+-                if (scope == WXL_GHOST_SCOPE_MOUNT)
+-                {
+-                    // `model` of such a layer is the mount itself: only its own batches
+-                    if (states_[i].model == model) found.push_back(static_cast<int>(i));
+-                }
+-                else if (scope == WXL_GHOST_SCOPE_RIDER)
+-                {
+-                    // `model` of such a layer is the mount: every model that hangs on it (the rider, then its gear), but not the mount
+-                    if (states_[i].model != model && HangsOn(model, states_[i].model)) found.push_back(static_cast<int>(i));
+-                }
+-                else
++                if (scope != WXL_GHOST_SCOPE_ALL)
+                 {
+-                    if (!root) root = RootOf(model);
+-                    if (states_[i].model == root) found.push_back(static_cast<int>(i));
++                    if (!partKnown) { part = PartOf(model, root, states_[i].mount != nullptr); partKnown = true; }
++                    if (!(scope & part)) continue;
+                 }
++                found.push_back(static_cast<int>(i));
+             }
+             return match_.emplace(model, std::move(found)).first->second;
+         }
+@@ -993,7 +1048,7 @@
+             // `saved` puts the whole device state back as this scope ends
+         }
+ 
+-        static constexpr uint32_t kMaxStates = 128;      // a mounted unit with a mount-only effect has two sets of layers
++        static constexpr uint32_t kMaxStates = 256;      // a unit with effects that have an application point has a set of layers for each group of its parts
+         WxlGhostState states_[kMaxStates] = {};
+         uint32_t count_ = 0;
+         bool     active_ = false;
+--- a/Tools/WxlModuleTest/visual_effects_csv_test.cpp
++++ b/Tools/WxlModuleTest/visual_effects_csv_test.cpp
+@@ -82,7 +82,7 @@
+     n = ParseEffects("ID;StateTransparency\n1;50\n", t, prob);
+     Check(n == 1 && t[1].overlayTexture.empty() && t[1].overlayIntensity == 1.0f, "a file with no overlay columns: no overlay");
+     n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1;Env.blp;2;0.1;0.2\n", t, prob);
+-    Check(n == 1 && t[1].overlayTexture == "Env.blp" && t[1].overlayIntensity == 2.0f && t[1].overlayScrollX == 0.1f && t[1].overlayScrollY == 0.2f && t[1].mountOnly == 1, "no header: the overlay cells follow MountOnly");
++    Check(n == 1 && t[1].overlayTexture == "Env.blp" && t[1].overlayIntensity == 2.0f && t[1].overlayScrollX == 0.1f && t[1].overlayScrollY == 0.2f && t[1].applicationPoint == 1, "no header: the overlay cells follow ApplicationPoint");
+ 
+     std::printf("TextureMode\n");
+     n = ParseEffects("ID;StateTransparency;TextureMode\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n", t, prob);
+@@ -92,15 +92,19 @@
+     n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1;Env.blp;2;0.1;0.2;1\n", t, prob);
+     Check(n == 1 && t[1].overlayScrollY == 0.2f && t[1].textureMode == 1, "no header: TextureMode follows OverlayScrollY, as the last column");
+ 
+-    std::printf("MountOnly\n");
+-    n = ParseEffects("ID;StateTransparency;MountOnly\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n", t, prob);
+-    Check(n == 5 && t[1].mountOnly == 1 && t[2].mountOnly == 0 && t[3].mountOnly == 0, "MountOnly 1 is mount-only, 0 and empty are the whole unit");
+-    Check(t[4].mountOnly == 0 && prob.find("MountOnly 2 is not 0 or 1") != std::string::npos, "2 is not a flag: read as empty, and said");
+-    Check(t[5].mountOnly == 0 && prob.find("MountOnly 'x'") != std::string::npos, "text is read as empty, and named");
++    std::printf("ApplicationPoint\n");
++    n = ParseEffects("ID;StateTransparency;ApplicationPoint\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n6;50;20\n7;50;18\n8;50;31\n9;50;17\n10;50;36\n11;50;4\n12;50;8\n13;50;16\n", t, prob);
++    Check(n == 13 && t[1].applicationPoint == 1 && t[2].applicationPoint == 0 && t[3].applicationPoint == 0, "1 is the mount, 0 and empty are the whole unit");
++    Check(t[4].applicationPoint == 2 && t[11].applicationPoint == 4 && t[12].applicationPoint == 8 && t[13].applicationPoint == 16, "2 is the body and armor, 4 main hand, 8 off hand, 16 ranged");
++    Check(t[6].applicationPoint == 20 && t[7].applicationPoint == 18 && t[8].applicationPoint == 31 && t[9].applicationPoint == 17, "bits are added together: 20 is main hand + ranged, 18 body + ranged, 17 mount + ranged");
++    Check(t[5].applicationPoint == 0 && prob.find("ApplicationPoint 'x'") != std::string::npos, "text is read as empty, and named");
++    Check(t[10].applicationPoint == 4 && prob.find("ApplicationPoint 36 has bits above 16") != std::string::npos, "bits that are not assigned are dropped, and said (36 keeps its 4)");
+     n = ParseEffects("ID;StateTransparency\n1;50\n", t, prob);
+-    Check(n == 1 && t[1].mountOnly == 0, "a file with no MountOnly column: the whole unit");
++    Check(n == 1 && t[1].applicationPoint == 0, "a file with no ApplicationPoint column: the whole unit");
++    n = ParseEffects("ID;StateTransparency;MountOnly\n1;50;1\n2;50;0\n", t, prob);
++    Check(n == 2 && t[1].applicationPoint == 1 && t[2].applicationPoint == 0, "the old column name MountOnly is still read: 1 is the mount");
+     n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1\n", t, prob);
+-    Check(n == 1 && t[1].mountOnly == 1 && t[1].fresnelColorShiftMs == 2500, "no header: MountOnly comes right after FresnelColorShiftTime, as the last column");
++    Check(n == 1 && t[1].applicationPoint == 1 && t[1].fresnelColorShiftMs == 2500, "no header: ApplicationPoint comes right after FresnelColorShiftTime, as the last column");
+ 
+     std::printf("SpellVisualExtra.csv effect columns\n");
+     RowTable r;
+--- a/Tools/WxlModuleTest/ghost_table_test.cpp
++++ b/Tools/WxlModuleTest/ghost_table_test.cpp
+@@ -10,17 +10,17 @@
+ static int g_fail = 0;
+ static void Check(bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++g_fail; }
+ 
+-static WxlGhostEffect Fx(uint32_t id, float alpha, uint32_t fade, uint32_t type = 0, uint32_t mountOnly = 0)
++static WxlGhostEffect Fx(uint32_t id, float alpha, uint32_t fade, uint32_t type = 0, uint32_t point = 0)
+ {
+     WxlGhostEffect e = {};
+-    e.id = id; e.alpha = alpha; e.fadeMs = fade; e.type = type; e.colorArgb = 0xFF336699u; e.mountOnly = mountOnly;
++    e.id = id; e.alpha = alpha; e.fadeMs = fade; e.type = type; e.colorArgb = 0xFF336699u; e.applicationPoint = point;
+     return e;
+ }
+ 
+ int main()
+ {
+     GhostTable t;
+-    GhostTable::Shown shown[8];
++    GhostTable::Shown shown[16];
+     std::printf("library\n");
+     { WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.8f, 1000, WXL_GHOST_TYPE_FRESNEL) }; t.SetEffects(fx, 2); }
+     Check(t.Known(1) && t.Known(2) && !t.Known(3), "the library knows its ids");
+@@ -136,90 +136,136 @@
+         Check(ShiftedColor(lv, 3000, 4000000000u) != 0u, "a very large age does not overflow");
+     }
+ 
+-    std::printf("mount-only effects\n");
++    std::printf("application points\n");
+     {
+-        // 1: ordinary, no fade   2: ordinary, no fade   7: mount-only, fades in over 1000 ms   8: mount-only, no fade
+-        WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.6f, 0), Fx(7, 0.9f, 1000, 0, 1), Fx(8, 0.8f, 0, 0, 1) };
++        const uint32_t MOUNT = WXL_GHOST_POINT_MOUNT, BODY = WXL_GHOST_POINT_BODY, MAIN = WXL_GHOST_POINT_MAINHAND, OFF = WXL_GHOST_POINT_OFFHAND, RANGED = WXL_GHOST_POINT_RANGED;
++        // 1, 2: whole unit, no fade   7: mount only (1), fades in over 1000 ms   8: mount only, no fade   10: 20 = main hand + ranged   11: 18 = body + ranged
++        WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.6f, 0), Fx(7, 0.9f, 1000, 0, MOUNT), Fx(8, 0.8f, 0, 0, MOUNT), Fx(10, 0.7f, 0, 0, 20), Fx(11, 0.4f, 0, 0, 18) };
+         t.Clear();
+-        t.SetEffects(fx, 4);
+-        auto count = [&](uint32_t n, uint32_t scope) { uint32_t c = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == scope) ++c; return c; };
+-        auto sum = [&](uint32_t n, uint32_t scope) { float s = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == scope) s += shown[i].fade; return s; };
++        t.SetEffects(fx, 6);
++        // the layers a part gets (a layer is for a part when its scope is 0 or has the part's bit), and their total weight
++        auto layers = [&](uint32_t n, uint32_t part) { uint32_t c = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == 0 || (shown[i].scope & part)) ++c; return c; };
++        auto sum = [&](uint32_t n, uint32_t part) { float s = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == 0 || (shown[i].scope & part)) s += shown[i].fade; return s; };
++        auto has = [&](uint32_t n, uint32_t part, uint32_t id, float minFade) { for (uint32_t i = 0; i < n; ++i) if ((shown[i].scope == 0 || (shown[i].scope & part)) && shown[i].fx->id == id && shown[i].fade >= minFade) return true; return false; };
+ 
+         t.Apply(900, 1, 1, 0, 70000);
+         uint32_t n = t.Resolve(70000, shown, 8);
+-        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL && shown[0].fx->id == 1, "no mount-only effect: one layer, for the whole unit");
++        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL && shown[0].fx->id == 1, "no effect with an application point: one layer, for the whole unit");
+ 
+         t.Apply(900, 2, 7, 0, 71000);             // a mount-only effect begins, fading in; the ordinary one began earlier
+         n = t.Resolve(71000, shown, 8);
+         Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL, "at its very first moment it has nothing showing yet: the unit is still whole");
+         n = t.Resolve(71500, shown, 8);
+-        Check(count(n, WXL_GHOST_SCOPE_RIDER) == 1 && count(n, WXL_GHOST_SCOPE_MOUNT) == 2, "fading in: the rider set has the ordinary effect, the mount set has both");
+-        Check(sum(n, WXL_GHOST_SCOPE_RIDER) > 0.999f && sum(n, WXL_GHOST_SCOPE_RIDER) < 1.001f, "the rider and the gear keep their whole effect");
++        Check(n == 3, "fading in: two groups of parts, one layer for the parts it is not on and two for the mount");
++        Check(layers(n, BODY) == 1 && layers(n, MAIN) == 1 && layers(n, OFF) == 1 && layers(n, RANGED) == 1 && layers(n, WXL_GHOST_SCOPE_OTHER) == 1, "the other parts share one layer set: the ordinary effect alone");
++        Check(sum(n, BODY) > 0.999f && sum(n, BODY) < 1.001f && has(n, BODY, 1, 0.999f), "the body, the weapons and the rest keep their whole effect");
++        Check(layers(n, MOUNT) == 2, "the mount has two layers");
+         {
+             float mo = 0, ord = 0;
+-            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) (shown[i].fx->mountOnly ? mo : ord) += shown[i].fade;
+-            Check(mo > 0.49f && mo < 0.51f && ord > 0.49f && ord < 0.51f, "on the mount the mount-only effect takes its half, the ordinary one has what is left");
+-        }
+-        {
+-            // the mount's layers are drawn oldest first, the mount-only one last (on top)
++            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope & MOUNT) (shown[i].fx->applicationPoint ? mo : ord) += shown[i].fade;
++            Check(mo > 0.49f && mo < 0.51f && ord > 0.49f && ord < 0.51f, "on the mount the effect with a point takes its half, the ordinary one has what is left");
+             uint32_t last = 0; bool found = false;
+-            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) { last = i; found = true; }
+-            Check(found && shown[last].fx->mountOnly == 1, "and it is drawn last on the mount");
++            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope & MOUNT) { last = i; found = true; }
++            Check(found && shown[last].fx->applicationPoint == MOUNT, "and it is drawn last on the mount");
+         }
+         n = t.Resolve(72000, shown, 8);
+-        Check(count(n, WXL_GHOST_SCOPE_MOUNT) == 1 && shown[count(n, WXL_GHOST_SCOPE_RIDER)].fx->mountOnly == 1 && sum(n, WXL_GHOST_SCOPE_MOUNT) > 0.999f, "faded in: the mount has the mount-only effect alone");
+-        Check(count(n, WXL_GHOST_SCOPE_RIDER) == 1 && sum(n, WXL_GHOST_SCOPE_RIDER) > 0.999f, "and the rider still has the ordinary effect");
++        Check(layers(n, MOUNT) == 1 && has(n, MOUNT, 7, 0.999f) && sum(n, MOUNT) > 0.999f, "faded in: the mount has the mount-only effect alone");
++        Check(layers(n, BODY) == 1 && has(n, BODY, 1, 0.999f), "and the rest still has the ordinary effect");
+ 
+         // priority is not about which started last: an ordinary effect that starts later does not take the mount
+         t.Apply(900, 3, 2, 0, 73000);
+         n = t.Resolve(73500, shown, 8);
+-        bool mountIsMo = false, riderIsNew = false;
+-        for (uint32_t i = 0; i < n; ++i)
+-        {
+-            if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) mountIsMo = shown[i].fx->mountOnly == 1 && shown[i].fade > 0.999f;
+-            if (shown[i].scope == WXL_GHOST_SCOPE_RIDER) riderIsNew = shown[i].fx->id == 2 && shown[i].fade > 0.999f;
+-        }
+-        Check(mountIsMo && riderIsNew, "an ordinary effect that starts later takes the rider, but the mount stays with the mount-only one");
++        Check(has(n, MOUNT, 7, 0.999f) && layers(n, MOUNT) == 1 && has(n, BODY, 2, 0.999f) && layers(n, BODY) == 1, "an ordinary effect that starts later takes the rest, but the mount stays with the mount-only one");
+ 
+-        // among mount-only effects the newest wins, like ordinary ones
++        // among effects on a part the newest wins
+         t.Apply(900, 4, 8, 0, 74000);
+         n = t.Resolve(74100, shown, 8);
+-        bool mountNewest = false;
+-        for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT && shown[i].fx->mountOnly) mountNewest = shown[i].fx->id == 8 && shown[i].fade > 0.999f;
+-        Check(mountNewest && count(n, WXL_GHOST_SCOPE_MOUNT) == 1, "among mount-only effects the one that started last takes the mount");
++        Check(has(n, MOUNT, 8, 0.999f) && layers(n, MOUNT) == 1, "among mount-only effects the one that started last takes the mount");
+ 
+-        // ending: the mount gets the ordinary effect back, the rider never noticed
++        // ending: the mount gets the ordinary effect back, the rest never noticed
+         t.Release(900, 4, 75000);
+         t.Release(900, 2, 75000);
+         n = t.Resolve(75500, shown, 8);          // effect 8 has no fade and is gone; effect 7 fades out over 1000 ms, half of it left
+         {
+             float mo = 0, ord = 0;
+-            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) (shown[i].fx->mountOnly ? mo : ord) += shown[i].fade;
++            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope & MOUNT) (shown[i].fx->applicationPoint ? mo : ord) += shown[i].fade;
+             Check(mo > 0.49f && mo < 0.51f && ord > 0.49f && ord < 0.51f, "fading out: the mount is handed back to the ordinary effect as the mount-only one goes");
+         }
+         n = t.Resolve(76000, shown, 8);
+         Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL && shown[0].fx->id == 2 && shown[0].fade > 0.999f, "faded out: the unit is whole again, with its newest ordinary effect");
+         t.Release(900, 3, 76100); t.Release(900, 1, 76100);
+         Check(t.Resolve(76200, shown, 8) == 0, "and it ends with the rest");
++
++        // a bitmask names several parts: 20 = main hand + ranged
++        t.Clear();
++        t.Apply(903, 1, 1, 0, 100000);            // a whole-unit effect underneath
++        t.Apply(903, 2, 10, 0, 100000);           // 20: main hand and ranged
++        n = t.Resolve(100100, shown, 8);
++        Check(has(n, MAIN, 10, 0.999f) && has(n, RANGED, 10, 0.999f) && layers(n, MAIN) == 1 && layers(n, RANGED) == 1, "20: the main hand and the ranged weapon have the effect, and it comes ahead of the whole-unit one");
++        Check(has(n, BODY, 1, 0.999f) && has(n, OFF, 1, 0.999f) && has(n, MOUNT, 1, 0.999f) && has(n, WXL_GHOST_SCOPE_OTHER, 1, 0.999f) &&
++              !has(n, BODY, 10, 0.0f) && !has(n, OFF, 10, 0.0f) && !has(n, MOUNT, 10, 0.0f), "the body, the shield, the mount and the rest keep the whole-unit effect and do not get it");
++        Check(n == 2, "main hand and ranged are one group, the others another");
++        t.Release(903, 1, 100200); t.Release(903, 2, 100200);
++
++        // 18 = body + ranged, alone on the unit: nothing for the parts it does not name
++        t.Clear();
++        t.Apply(904, 1, 11, 0, 110000);
++        n = t.Resolve(110100, shown, 8);
++        Check(has(n, BODY, 11, 0.999f) && has(n, RANGED, 11, 0.999f), "18: the body and the ranged weapon have it");
++        Check(layers(n, MAIN) == 0 && layers(n, OFF) == 0 && layers(n, MOUNT) == 0 && layers(n, WXL_GHOST_SCOPE_OTHER) == 0, "and the main hand, the off hand, the mount and the rest of the tree have nothing");
++
++        // 20 and 18 on one unit: the ranged weapon is on both, the newest comes first there; each of the other parts has its own
++        t.Apply(904, 2, 10, 0, 110500);
++        n = t.Resolve(110600, shown, 8);
++        Check(layers(n, RANGED) == 1 && has(n, RANGED, 10, 0.999f), "ranged is in both points: the one that started last takes it");
++        Check(has(n, BODY, 11, 0.999f) && !has(n, BODY, 10, 0.0f) && has(n, MAIN, 10, 0.999f) && !has(n, MAIN, 11, 0.0f), "body keeps its effect, the main hand has the other");
++        t.Release(904, 1, 111000); t.Release(904, 2, 111000);
++        t.Resolve(111100, shown, 8);
++
++        // bits that are not assigned do nothing
++        { WxlGhostEffect hi[] = { Fx(20, 0.5f, 0, 0, 64) }; t.SetEffects(hi, 1); }
++        t.Clear(); t.Apply(905, 1, 20, 0, 120000);
++        Check(t.Resolve(120000, shown, 8) == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL, "a point with only unassigned bits is the whole unit");
++        t.SetEffects(fx, 6);
+     }
+     {
+-        // a unit with only a mount-only effect: the mount set only, nothing for the rider
++        // a unit with only a mount-only effect: the mount set only, nothing for the rest
+         t.Clear();
+         t.Apply(901, 1, 8, 0, 80000);
+         const uint32_t n = t.Resolve(80000, shown, 8);
+-        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_MOUNT, "a unit with only a mount-only effect has a mount layer and nothing for the rider");
++        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_MOUNT, "a unit with only a mount-only effect has a mount layer and nothing for the rest");
+     }
+     {
+-        // the two kinds do not hold each other: an ordinary effect that ends is not kept waiting for a mount-only one that is fading in
+-        WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(7, 0.9f, 1000, 0, 1) };
+-        t.Clear(); t.SetEffects(fx, 2);
++        // an ordinary effect and one with a point do not hold each other: the ordinary one that ends is not kept waiting for the other that is fading in
++        t.Clear();
+         t.Apply(902, 1, 1, 0, 90000);
+         t.Apply(902, 2, 7, 0, 90000);             // fades in over 1000 ms
+         t.Release(902, 1, 90100);                 // the ordinary one ends: it has no fade of its own
+         const uint32_t n = t.Resolve(90200, shown, 8);
+         bool ordinaryGone = true;
+-        for (uint32_t i = 0; i < n; ++i) if (!shown[i].fx->mountOnly) ordinaryGone = false;
+-        Check(ordinaryGone, "an ordinary effect that ends is gone at once, not held by a mount-only one fading in");
++        for (uint32_t i = 0; i < n; ++i) if (!shown[i].fx->applicationPoint) ordinaryGone = false;
++        Check(ordinaryGone, "an ordinary effect that ends is gone at once, not held by one with a point fading in");
++    }
++    {
++        // two effects with points that share no part do not hold each other either; ones that share one do
++        WxlGhostEffect fx2[] = { Fx(30, 0.5f, 1000, 0, WXL_GHOST_POINT_MAINHAND), Fx(31, 0.5f, 0, 0, WXL_GHOST_POINT_RANGED), Fx(32, 0.5f, 1000, 0, WXL_GHOST_POINT_MAINHAND | WXL_GHOST_POINT_OFFHAND) };
++        t.Clear(); t.SetEffects(fx2, 3);
++        t.Apply(906, 1, 31, 0, 130000);
++        t.Apply(906, 2, 30, 0, 130000);           // fades in over 1000 ms, on another part
++        t.Release(906, 1, 130100);
++        uint32_t n = t.Resolve(130200, shown, 8);
++        bool rangedGone = true;
++        for (uint32_t i = 0; i < n; ++i) if (shown[i].fx->id == 31) rangedGone = false;
++        Check(rangedGone, "effects on different parts do not hold each other");
++        t.Clear();
++        t.Apply(907, 1, 31, 0, 140000);
++        t.Apply(907, 2, 30, 0, 140000);
++        t.Apply(907, 3, 32, 0, 140000);
++        t.Release(907, 2, 140100);                // 30 ends while 32, which shares the main hand, is fading in over it: 30 is kept until 32 is in
++        n = t.Resolve(140600, shown, 8);
++        bool mainHeld = false;
++        for (uint32_t i = 0; i < n; ++i) if (shown[i].fx->id == 30) mainHeld = true;
++        Check(mainHeld, "effects that share a part do hand over: the older stays until the newer has faded in");
+     }
+     t.Clear();
+     { WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.8f, 1000, WXL_GHOST_TYPE_FRESNEL) }; t.SetEffects(fx, 2); }
+--- a/README.md
++++ b/README.md
+@@ -298,7 +298,7 @@
+ | `EffectType`, `FresnelPower`, `FresnelIntensity` | 1 adds the sheen; how tight it hugs the edges; how bright it is |
+ | `FadeMs`, `DurationMs` | fade in and out; how long a cast effect lasts |
+ | `KeepModel` | `0` the effect replaces the model (what is faded is see-through); `1` the model stays and the effect is blended over it; `3` as 1, and the model underneath takes the same alpha and ramp, eased in as the effect starts and back to normal as it ends (the module draws that model itself, unlit). Empty = `[Ghost] KeepModel` |
+-| `MountOnly` | the last column: `0`/empty the effect is on the whole unit; `1` only on its mount, ahead of the unit's other effects there (the rider and the gear keep theirs; nothing while the unit is not mounted) |
++| `ApplicationPoint` | the last column of the effect (it was `MountOnly`, which is still read): a bitmask of where on the unit the effect is. `0`/empty: the whole unit, as usual (mount, rider, gear and everything attached). Otherwise only the parts whose bits are set, added together: `1` the mount, `2` the body and its armor models (belt buckle, collections, helms, shoulders), `4` main-hand and two-handed weapons, `8` shield or other off-hand model, `16` ranged weapon. `20` is main hand + ranged weapon, `18` body + armor + ranged weapon, `1` the mount alone (what `MountOnly` 1 was). On the parts it names the effect comes ahead of the unit's other effects there; the other parts keep theirs; nothing shows while none of its parts is there (the mount of a unit that is not mounted) |
+ | `OverlayTexture`, `OverlayIntensity`, `OverlayScrollX`, `OverlayScrollY` | a texture that takes the place of the model's own environment maps, how bright, and how fast it moves (texture lengths per second, either sign) |
+ 
+ Keys `[Ghost]`: `Enabled` (1), `KeepModel` (1: the default of an effect that leaves the column empty), `BlendModes` (1: a batch the client blends additively or by alpha is drawn blended the same way, so an additive mesh stays see-through where it is black; 0 = every batch as alpha-blended), `MeshAlpha` (1, needs BlendModes: alpha is judged across all the materials of a mesh, and an opaque material's texture alpha is ignored; 0 = every batch on its own), `DepthPrepass` (1), `AlphaRef` (0.35), `Brightness` (1.0), `FlatCurvature` (0.3: the sheen fades
+@@ -612,11 +612,8 @@
+ takes `c12.w` as 1: the batch's texture goes out as it is (`lerp(grayscale * tint, texture, c12.w)`), with no grayscale and no tint. The opacity (`StateTransparency`), the ramp and the sheen are not changed
+ (the sheen is white unless `FresnelColor` is set). A `Color` that is set, even if the DBC id is not found, is the grayscale tinted as before.
+ 
+-**Mount-only effects** (`MountOnly` column of `VisualEffectsExtra.csv`, `WxlGhostEffect::mountOnly`): `GhostTable::Resolve` keeps them apart from the ordinary effects of the unit. While one
+-shows, the unit has two sets of layers (`WxlGhostState::scope`): `MOUNT`, where the mount-only effects take their share first and the ordinary effects get what is left, and `RIDER`, the ordinary
+-effects alone. `ghosthost::States` knows whether the unit is mounted (its model hangs on another one): then `MOUNT` is for the mount and `RIDER` for the rider and the gear; if not, `MOUNT` is dropped and
+-`RIDER` becomes the whole unit (`ALL`). The renderer's `FindStates` takes the layers of a batch by its scope: a `MOUNT` layer for the root model of the tree only, a `RIDER` one for the rest of it.
+-Every other batch rule (blend modes, `KeepModel`) is per layer and unchanged. The models attached to the mount itself (not the rider) count as the rest of the tree.
++**Application points** (`ApplicationPoint` column of `VisualEffectsExtra.csv`, `WxlGhostEffect::applicationPoint`, a bitmask of `WXL_GHOST_POINT_*`: 1 mount, 2 body and armor, 4 main hand, 8 off hand, 16 ranged; 0 = the whole unit): `GhostTable::Resolve` keeps the effects that have one apart from the effects of the whole unit. While one shows, each part of the unit has its own list of layers: the effects whose point includes the part take their share first (newest first) and the effects of the whole unit get what is left. Parts with the same list share it: a `WxlGhostState` has a `scope` that is a bitmask of the parts it is for (`WXL_GHOST_SCOPE_*`, the point bits plus `OTHER` for the rest of the tree; 0 = all), so with nothing but whole-unit effects there is one layer set with scope 0, as before. `ghosthost::States` knows whether the unit is mounted (its model hangs on another one) and says so in `WxlGhostState::mount`; with no mount the mount bit is dropped from a scope (and a layer that was only for it is dropped). The renderer's `FindStates` works out which part a batch's model is (`Ghost::PartOf`): the root of a mounted unit is the mount, the character's own model is the body, and a model that hangs on the character is told by the attachment point it hangs on (`WxlModelInfo::attachId`: 5, 6, 11, 19 and 53 are armor, so the body; 0, 2 and the off-hand sheaths the off hand; 1 and the main-hand sheaths the main hand) unless `OnHandItemAttached` named the inventory slot that sits at that point (15 main hand, 16 off hand, 17 ranged), which is what tells a bow in the left hand from an off-hand weapon. A model that is none of these (a pet's or a quiver's model, say) is `OTHER`: only an effect of the whole unit reaches it.
++Every other batch rule (blend modes, `KeepModel`) is per layer and unchanged.
+ 
+ **The API's shape.** `WxlGhostEffect` (the library) and `WxlGhostState` (what `ghostStates` answers) grow by fields at the end (`keepModel`, `fresnelColorArgb`, and in the state
+ `fade`), so the core and the modules that use them are built together.

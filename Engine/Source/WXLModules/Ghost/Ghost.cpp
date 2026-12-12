@@ -347,6 +347,7 @@ namespace wxl::ghost
             on<&Ghost::OnBatch>(ev::Event::OnM2BatchDraw);
             on<&Ghost::OnEndScene>(ev::Event::OnEndScene);
             on<&Ghost::OnDeviceLost>(ev::Event::OnDeviceLost);
+            on<&Ghost::OnHandItem>(ev::Event::OnHandItemAttached);
         }
 
     private:
@@ -416,48 +417,102 @@ namespace wxl::ghost
             return cur;
         }
 
-        // True when `model`, followed through its parents, reaches `ancestor`.
-        bool HangsOn(void* model, const void* ancestor)
+        // ---- application points (WxlGhostEffect::applicationPoint) ----------------------------------------------------------------------------------------
+        // Which part of a unit a model is: the mount (the root of a mounted unit), the body (the character's own model, and the armor attached to it: shoulders, helm,
+        // belt buckle, collections), the main-hand, off-hand or ranged weapon model, or none of those. A model that hangs on the character is told by the attachment
+        // point it hangs on, and for a held item by what the client said it attached there (OnHandItemAttached: the inventory slot), which is the only way to tell a
+        // ranged weapon from an off-hand one when both are held in the left hand.
+        struct HandRec { void* wearer; uint32_t slot; int32_t link; };
+        std::vector<HandRec> hands_;
+
+        // A held item was attached (or taken off) on `wearer`: remember which inventory slot sits at which attachment point of it.
+        void OnHandItem(const ev::HandItemAttachedArgs& a)
         {
+            if (!a.model) return;
+            for (size_t i = 0; i < hands_.size(); ++i)
+                if (hands_[i].wearer == a.model && hands_[i].slot == a.invSlot) { hands_.erase(hands_.begin() + i); break; }      // the slot's earlier item
+            if (a.removed || a.attachLink < 0) return;
+            if (hands_.size() >= 512) hands_.erase(hands_.begin(), hands_.begin() + 128);        // wearers that are gone: the oldest go first
+            hands_.push_back({ a.model, a.invSlot, a.attachLink });
+        }
+
+        static uint32_t PartOfSlot(uint32_t invSlot)
+        {
+            switch (invSlot)
+            {
+            case 15: return WXL_GHOST_SCOPE_MAINHAND;      // main hand, and a two-handed weapon
+            case 16: return WXL_GHOST_SCOPE_OFFHAND;       // off hand, and a shield
+            case 17: return WXL_GHOST_SCOPE_RANGED;
+            default: return WXL_GHOST_SCOPE_OTHER;
+            }
+        }
+
+        // The part of the unit a model hangs on the character at `attachId` belongs to.
+        uint32_t PartOfAttachment(void* wearer, uint32_t attachId) const
+        {
+            for (const HandRec& h : hands_)
+                if (h.wearer == wearer && static_cast<uint32_t>(h.link) == attachId) return PartOfSlot(h.slot);
+            // no held item reported there (a creature's weapons, a model made before the module was there): by the attachment point (M2 attachment ids of this client)
+            switch (attachId)
+            {
+            case 0:  case 2:  case 27: case 28: case 33: return WXL_GHOST_SCOPE_OFFHAND;      // shield, left hand, the off-hand and shield sheaths, the left hip
+            case 1:  case 26: case 30: case 31: case 32: return WXL_GHOST_SCOPE_MAINHAND;     // right hand, the main-hand sheath, the large-weapon points, the right hip
+            case 5:  case 6:  case 11: case 19: case 53: return WXL_GHOST_SCOPE_BODY;         // shoulders, helm, the root (collections and capes), the waist (belt buckle)
+            default: return WXL_GHOST_SCOPE_OTHER;
+            }
+        }
+
+        // The part `model` is, for a unit whose tree ends at `root` (`mounted`: the root is its mount, and the character hangs on it).
+        uint32_t PartOf(void* model, const void* root, bool mounted)
+        {
+            if (model == root) return mounted ? WXL_GHOST_SCOPE_MOUNT : WXL_GHOST_SCOPE_BODY;
             const WxlApi* api = wxl::module::Api();
-            void* cur = model;
-            for (int hop = 0; hop < 8 && cur; ++hop)
+            // the chain from the model up to the one that hangs directly on the root, with the attachment point each hangs on
+            void*    chain[8];
+            uint32_t attach[8];
+            int      n = 0;
+            void*    cur = model;
+            bool     reached = false;
+            for (; n < 8 && cur; ++n)
             {
                 WxlModelInfo mi = {};
                 mi.structSize = sizeof(mi);
-                if (api->modelInfo(cur, &mi) != 0 || !mi.parent) return false;
-                if (mi.parent == ancestor) return true;
+                mi.attachId = 0xFFFFFFFFu;         // what a core that does not know attachId leaves
+                if (api->modelInfo(cur, &mi) != 0 || !mi.parent) return WXL_GHOST_SCOPE_OTHER;
+                chain[n] = cur;
+                attach[n] = mi.attachId;
+                if (mi.parent == root) { ++n; reached = true; break; }
                 cur = mi.parent;
             }
-            return false;
+            if (!reached) return WXL_GHOST_SCOPE_OTHER;
+            // not mounted: the character is the root and chain[n - 1] hangs on it. Mounted: chain[n - 1] is the character and chain[n - 2] hangs on it.
+            void* wearer = mounted ? chain[n - 1] : const_cast<void*>(root);
+            const int item = mounted ? n - 2 : n - 1;
+            if (item < 0) return WXL_GHOST_SCOPE_BODY;         // the character itself
+            if (attach[item] == 0xFFFFFFFFu) return WXL_GHOST_SCOPE_OTHER;
+            return PartOfAttachment(wearer, attach[item]);
         }
 
-        // The layers (indices into states_, oldest first) of the unit a model belongs to: empty when it has no effect. A layer with a scope is for the root
-        // model of the unit (the mount) or for the rest of its tree (the rider, the gear) only: a mount-only effect leaves the rider alone.
+        // The layers (indices into states_, oldest first) of the unit a model belongs to: empty when it has no effect. A layer with a scope is only for the parts of the
+        // unit it names: an effect with an application point leaves the other parts alone.
         const std::vector<int>& FindStates(void* model)
         {
             auto it = match_.find(model);
             if (it != match_.end()) return it->second;
             std::vector<int> found;
-            const void* root = nullptr;
+            const void* root = RootOf(model);
+            uint32_t part = 0;
+            bool partKnown = false;
             for (uint32_t i = 0; i < count_; ++i)
             {
+                if (states_[i].model != root) continue;
                 const uint32_t scope = states_[i].scope;
-                if (scope == WXL_GHOST_SCOPE_MOUNT)
+                if (scope != WXL_GHOST_SCOPE_ALL)
                 {
-                    // `model` of such a layer is the mount itself: only its own batches
-                    if (states_[i].model == model) found.push_back(static_cast<int>(i));
+                    if (!partKnown) { part = PartOf(model, root, states_[i].mount != nullptr); partKnown = true; }
+                    if (!(scope & part)) continue;
                 }
-                else if (scope == WXL_GHOST_SCOPE_RIDER)
-                {
-                    // `model` of such a layer is the mount: every model that hangs on it (the rider, then its gear), but not the mount
-                    if (states_[i].model != model && HangsOn(model, states_[i].model)) found.push_back(static_cast<int>(i));
-                }
-                else
-                {
-                    if (!root) root = RootOf(model);
-                    if (states_[i].model == root) found.push_back(static_cast<int>(i));
-                }
+                found.push_back(static_cast<int>(i));
             }
             return match_.emplace(model, std::move(found)).first->second;
         }
@@ -993,7 +1048,7 @@ namespace wxl::ghost
             // `saved` puts the whole device state back as this scope ends
         }
 
-        static constexpr uint32_t kMaxStates = 128;      // a mounted unit with a mount-only effect has two sets of layers
+        static constexpr uint32_t kMaxStates = 256;      // a unit with effects that have an application point has a set of layers for each group of its parts
         WxlGhostState states_[kMaxStates] = {};
         uint32_t count_ = 0;
         bool     active_ = false;

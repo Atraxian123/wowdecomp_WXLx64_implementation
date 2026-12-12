@@ -160,8 +160,8 @@ namespace wxl::api::ghosthost
     uint32_t States(WxlGhostState* out, uint32_t max)
     {
         if (!out || !max) return 0;
-        GhostTable::Shown shown[128];
-        const uint32_t n = g_table.Resolve(OsGetAsyncTimeMs(), shown, std::min<uint32_t>(max, 128));
+        GhostTable::Shown shown[256];
+        const uint32_t n = g_table.Resolve(OsGetAsyncTimeMs(), shown, std::min<uint32_t>(max, 256));
 
         uint32_t count = 0;
         for (uint32_t i = 0; i < n; ++i)
@@ -169,24 +169,19 @@ namespace wxl::api::ghosthost
             CGUnit_C* unit = Unit(shown[i].unit);
             const void* root = RootModel(unit);
             if (!root) continue;                                   // not visible (or no model yet): nothing to draw this frame
-            // a unit with a mount-only effect has two sets of layers (see GhostTable::Shown): for the mount and for the rider and gear while it is mounted; with no
-            // mount there is nothing for a mount-only effect to be on, and the unit shows what its ordinary effects give it
-            // For the split sets the layer names the MOUNT itself as its model (not the root of the tree): the module then picks the mount's batches by that
-            // exact model, and the rider's and the gear's as the models that hang on it.
+            // a unit with effects that have an application point has a set of layers for each group of its parts (see GhostTable::Shown); the layer names the root of the
+            // tree as its model, and the mount (when there is one) beside it, so that the module can tell which part a batch's model is. With no mount there is no mount
+            // part: a layer that was only for it has nothing to be on, and one that was for it and for other parts loses that bit.
             uint32_t scope = shown[i].scope;
-            const void* model = root;
-            if (scope != WXL_GHOST_SCOPE_ALL)
+            const CM2Model* mount = MountOf(unit);
+            if (scope != WXL_GHOST_SCOPE_ALL && !mount)
             {
-                const CM2Model* mount = MountOf(unit);
-                if (wxl::LogThrottle("ghost.mountscope", 6, 3000))
-                    wxl::LogCat("GHOST", "mount-only: unit %llx effect %u scope %u mount %p root %p", static_cast<unsigned long long>(shown[i].unit), shown[i].fx->id, scope, static_cast<const void*>(mount), root);
-                if (!mount)
-                {
-                    if (scope == WXL_GHOST_SCOPE_MOUNT) continue;
-                    scope = WXL_GHOST_SCOPE_ALL;
-                }
-                else model = mount;
+                scope &= ~WXL_GHOST_SCOPE_MOUNT;
+                if (scope == WXL_GHOST_SCOPE_ALL) continue;
             }
+            if (scope != WXL_GHOST_SCOPE_ALL && wxl::LogThrottle("ghost.scope", 6, 3000))
+                wxl::LogCat("GHOST", "application point: unit %llx effect %u (point %u) scope %u mount %p root %p", static_cast<unsigned long long>(shown[i].unit), shown[i].fx->id, shown[i].fx->applicationPoint, scope, static_cast<const void*>(mount), root);
+            const void* model = root;
             const WxlGhostEffect& fx = *shown[i].fx;
             // a color that shifts over time is worked out here, for this frame, from how long the effect has been on the unit
             const uint32_t tint = fx.colorShiftMs ? ShiftedColor(fx.colorCycleArgb, fx.colorShiftMs, shown[i].ageMs) : fx.colorArgb;
@@ -195,7 +190,7 @@ namespace wxl::api::ghosthost
             void* overlay = fx.overlayTexture[0] ? OverlayD3d(fx.overlayTexture) : nullptr;
             const float overlayIntensity = overlay ? (fx.overlayIntensity > 0.0f ? fx.overlayIntensity : 1.0f) * shown[i].fade : 0.0f;
             out[count++] = { model, fx.alpha * shown[i].fade, fx.ramp, tint, fx.type, fx.fresnelPower, fx.fresnelIntensity * shown[i].fade, fx.keepModel, shown[i].fade, sheen, scope,
-                             overlay, overlayIntensity, ScrollOffset(fx.overlayScrollX, shown[i].ageMs), ScrollOffset(fx.overlayScrollY, shown[i].ageMs), fx.keepColors, fx.textureMode };
+                             overlay, overlayIntensity, ScrollOffset(fx.overlayScrollX, shown[i].ageMs), ScrollOffset(fx.overlayScrollY, shown[i].ageMs), fx.keepColors, fx.textureMode, static_cast<const void*>(mount) };
         }
         return count;
     }

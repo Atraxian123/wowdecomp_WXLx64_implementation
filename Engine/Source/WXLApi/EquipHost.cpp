@@ -54,7 +54,7 @@ namespace wxl::api::equiphost
 
         // ---- no C++ objects in a function with __try: each guarded step is its own tiny function ----
 
-        bool SafeModelInfo(void* instance, WxlModelInfo* out) noexcept
+        bool SafeModelInfo(void* instance, WxlModelInfo* out, bool wantAttach) noexcept
         {
             __try
             {
@@ -63,6 +63,7 @@ namespace wxl::api::equiphost
                 out->scene   = m->m_scene;
                 out->parent  = m->m_attachParent;
                 out->palette = m->m_boneMatrices;
+                if (wantAttach) out->attachId = m->m_attachParent ? m->m_attachmentId : 0xFFFFFFFFu;
                 CM2Shared* shared = m->m_shared;
                 out->shared  = shared;
                 if (shared)
@@ -450,16 +451,20 @@ namespace wxl::api::equiphost
 
     int ModelInfo(void* instance, WxlModelInfo* out)
     {
-        if (!out || out->structSize < sizeof(WxlModelInfo)) return WXL_READ_NO_MODEL;
+        // a module built before attachId has the smaller struct: it is answered with what it knows, and attachId is only written for one that has it
+        if (!out || out->structSize < WXL_MODELINFO_V1_SIZE) return WXL_READ_NO_MODEL;
+        const bool wantAttach = out->structSize >= sizeof(WxlModelInfo);
         out->flags = out->boneCount = out->parsed = 0;
         out->shared = out->scene = out->parent = nullptr;
         out->palette = nullptr;
+        if (wantAttach) out->attachId = 0xFFFFFFFFu;
         if (!instance) return WXL_READ_NO_MODEL;
-        if (!SafeModelInfo(instance, out))
+        if (!SafeModelInfo(instance, out, wantAttach))
         {
             out->flags = out->boneCount = out->parsed = 0;
             out->shared = out->scene = out->parent = nullptr;
             out->palette = nullptr;
+            if (wantAttach) out->attachId = 0xFFFFFFFFu;
             return WXL_READ_NO_MODEL;
         }
         return WXL_READ_OK;

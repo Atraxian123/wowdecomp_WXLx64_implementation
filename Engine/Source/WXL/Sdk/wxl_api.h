@@ -250,7 +250,11 @@ typedef struct WxlModelInfo
     void*       scene;             /* opaque: the scene that owns the instance (createModel is called on it) */
     void*       parent;            /* opaque: the instance this one is attached to; NULL for a root */
     const void* palette;           /* opaque: the live bone palette, NULL before it exists. Never dereference it */
+    /* Appended: filled only when structSize covers it (a module built before it passes the smaller size and is answered as before). */
+    uint32_t    attachId;          /* the attachment point of `parent` the instance hangs on (0 shield, 1 right hand, 2 left hand, 5/6 shoulders, 11 head, 53 waist ...);
+                                      0xFFFFFFFF when it has no parent or the id is unknown */
 } WxlModelInfo;
+#define WXL_MODELINFO_V1_SIZE  (offsetof(WxlModelInfo, palette) + sizeof(((WxlModelInfo*)0)->palette))   /* the size before attachId */
 
 typedef struct WxlBoneInfo
 {
@@ -486,10 +490,23 @@ typedef struct WxlSpellVisualPlay
 #define WXL_GHOST_KEEP_REPLACE  0u    /* the effect replaces the model */
 #define WXL_GHOST_KEEP_OVERLAY  1u    /* the model stays, the effect is blended over it */
 #define WXL_GHOST_KEEP_FADE     3u    /* overlay, and the model underneath follows the effect's alpha and ramp, as far as the effect has faded in (2 is not assigned) */
-/* Which batches of a unit's model tree a WxlGhostState layer is for. A unit that is not mounted, or has no mount-only effect, only has WXL_GHOST_SCOPE_ALL layers. */
-#define WXL_GHOST_SCOPE_ALL     0u    /* every batch of the tree (mount, rider, gear) */
-#define WXL_GHOST_SCOPE_MOUNT   1u    /* only the batches of the root model: the mount (a mounted unit with a mount-only effect) */
-#define WXL_GHOST_SCOPE_RIDER   2u    /* every batch of the tree but the root model: the rider and the gear (the same unit, the layers its mount-only effects leave alone) */
+/* The application point of an effect (WxlGhostEffect::applicationPoint, the ApplicationPoint column of VisualEffectsExtra.csv) is a bitmask of the parts of a unit's
+   model tree the effect is on. 0 = the whole tree: mount, rider, gear and everything attached, as it always was. */
+#define WXL_GHOST_POINT_MOUNT     1u    /* bit 0: the mount (the root model of a mounted unit) */
+#define WXL_GHOST_POINT_BODY      2u    /* bit 1: the body of the character, plus the armor models attached to it: belt buckle, collections, helms and shoulders */
+#define WXL_GHOST_POINT_MAINHAND  4u    /* bit 2: the main-hand and two-handed weapon models */
+#define WXL_GHOST_POINT_OFFHAND   8u    /* bit 3: the shield or other off-hand model */
+#define WXL_GHOST_POINT_RANGED    16u   /* bit 4: the ranged weapon model */
+#define WXL_GHOST_POINT_MASK      31u   /* every bit that is assigned; higher bits are dropped (and said) when the csv is read */
+/* Which batches of a unit's model tree a WxlGhostState layer is for: WXL_GHOST_SCOPE_ALL (0) = every batch; otherwise a bitmask of the parts below (the same bits as
+   WXL_GHOST_POINT_*, plus OTHER for a model of the tree that is none of those, which only a whole-unit effect reaches). The layers of a part are only the effects that are on it. */
+#define WXL_GHOST_SCOPE_ALL       0u
+#define WXL_GHOST_SCOPE_MOUNT     WXL_GHOST_POINT_MOUNT
+#define WXL_GHOST_SCOPE_BODY      WXL_GHOST_POINT_BODY
+#define WXL_GHOST_SCOPE_MAINHAND  WXL_GHOST_POINT_MAINHAND
+#define WXL_GHOST_SCOPE_OFFHAND   WXL_GHOST_POINT_OFFHAND
+#define WXL_GHOST_SCOPE_RANGED    WXL_GHOST_POINT_RANGED
+#define WXL_GHOST_SCOPE_OTHER     32u
 typedef struct WxlGhostEffect
 {
     uint32_t id;                /* the effect's id (VisualEffectsExtra.csv) */
@@ -509,9 +526,10 @@ typedef struct WxlGhostEffect
     uint32_t colorCycleArgb[3]; /* the three colors of that round, 0xAARRGGBB */
     uint32_t fresnelColorShiftMs;       /* the same for the sheen (only when fresnelColorArgb is set; else the sheen follows the shifting tint) */
     uint32_t fresnelColorCycleArgb[3];
-    /* Appended: 0 = the effect is on the whole unit (mount, rider and gear); 1 = only on the unit's mount, where it takes priority over the other effects of the unit
-       (it never touches the rider or the gear, and does nothing while the unit is not mounted). A core without this field treats the effect as 0. */
-    uint32_t mountOnly;
+    /* Appended: WXL_GHOST_POINT_* bits: 0 = the effect is on the whole unit (mount, rider, gear and everything attached); otherwise only on the parts whose bits are set
+       (a mount-only effect is 1). On those parts it takes priority over the effects of the whole unit, and it does nothing while none of its parts is there (the mount
+       of a unit that is not mounted, say). A core without this field treats the effect as 0. (Named mountOnly, 0 or 1, before it became a mask.) */
+    uint32_t applicationPoint;
     /* Appended: a texture that takes the place of the model's own environment maps (the texture units the client reads by the direction the surface faces, as a
        metal or glass shine; ghostBatchEnvUnits says which units of a batch they are). Nothing is laid over the model. "" = none. A core without these fields has none. */
     char     overlayTexture[96];        /* path of the texture (a .blp the client can open) */
@@ -539,7 +557,7 @@ typedef struct WxlGhostState
     float       fade;           /* the layer's weight on the unit, 0..1 (how far it has faded in or out, and its share while one effect hands over to another): alpha is the
                                    effect's own alpha times this. Appended: read it only from a core that has it (it is in every core that has WXL_GHOST_KEEP_FADE) */
     uint32_t    fresnelColorArgb;   /* the effect's fresnelColorArgb: 0 = the default, the tint half way to white */
-    uint32_t    scope;              /* WXL_GHOST_SCOPE_*: which batches of the unit the layer is for. Appended: read it only from a core that has it */
+    uint32_t    scope;              /* WXL_GHOST_SCOPE_*: which batches of the unit the layer is for (0 = all, else a bitmask of parts). Appended: read it only from a core that has it */
     /* Appended: the layer's environment texture (see WxlGhostEffect: the overlay* fields). overlayTexture is the client's IDirect3DBaseTexture9*, NULL when the effect has none or it is not loaded
        (yet): never release it. overlayIntensity already has the layer's fade in it; overlayU / overlayV are where the texture has moved to (0..1, wrapped). */
     void*       overlayTexture;
@@ -547,6 +565,7 @@ typedef struct WxlGhostState
     float       overlayU, overlayV;
     uint32_t    keepColors;         /* the effect's keepColors. Appended: read it only from a core that has it */
     uint32_t    textureMode;        /* the effect's textureMode. Appended: read it only from a core that has it */
+    const void* mount;              /* the unit's mount (then it is `model` too), NULL when the unit is not mounted: `model` is then the character itself. Appended */
 } WxlGhostState;
 /* A visible unit that carries an aura of one of the asked spells. */
 typedef struct WxlGhostAuraHolder

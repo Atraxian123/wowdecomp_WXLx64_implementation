@@ -82,7 +82,7 @@ int main()
     n = ParseEffects("ID;StateTransparency\n1;50\n", t, prob);
     Check(n == 1 && t[1].overlayTexture.empty() && t[1].overlayIntensity == 1.0f, "a file with no overlay columns: no overlay");
     n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1;Env.blp;2;0.1;0.2\n", t, prob);
-    Check(n == 1 && t[1].overlayTexture == "Env.blp" && t[1].overlayIntensity == 2.0f && t[1].overlayScrollX == 0.1f && t[1].overlayScrollY == 0.2f && t[1].mountOnly == 1, "no header: the overlay cells follow MountOnly");
+    Check(n == 1 && t[1].overlayTexture == "Env.blp" && t[1].overlayIntensity == 2.0f && t[1].overlayScrollX == 0.1f && t[1].overlayScrollY == 0.2f && t[1].applicationPoint == 1, "no header: the overlay cells follow ApplicationPoint");
 
     std::printf("TextureMode\n");
     n = ParseEffects("ID;StateTransparency;TextureMode\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n", t, prob);
@@ -92,15 +92,19 @@ int main()
     n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1;Env.blp;2;0.1;0.2;1\n", t, prob);
     Check(n == 1 && t[1].overlayScrollY == 0.2f && t[1].textureMode == 1, "no header: TextureMode follows OverlayScrollY, as the last column");
 
-    std::printf("MountOnly\n");
-    n = ParseEffects("ID;StateTransparency;MountOnly\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n", t, prob);
-    Check(n == 5 && t[1].mountOnly == 1 && t[2].mountOnly == 0 && t[3].mountOnly == 0, "MountOnly 1 is mount-only, 0 and empty are the whole unit");
-    Check(t[4].mountOnly == 0 && prob.find("MountOnly 2 is not 0 or 1") != std::string::npos, "2 is not a flag: read as empty, and said");
-    Check(t[5].mountOnly == 0 && prob.find("MountOnly 'x'") != std::string::npos, "text is read as empty, and named");
+    std::printf("ApplicationPoint\n");
+    n = ParseEffects("ID;StateTransparency;ApplicationPoint\n1;50;1\n2;50;0\n3;50;\n4;50;2\n5;50;x\n6;50;20\n7;50;18\n8;50;31\n9;50;17\n10;50;36\n11;50;4\n12;50;8\n13;50;16\n", t, prob);
+    Check(n == 13 && t[1].applicationPoint == 1 && t[2].applicationPoint == 0 && t[3].applicationPoint == 0, "1 is the mount, 0 and empty are the whole unit");
+    Check(t[4].applicationPoint == 2 && t[11].applicationPoint == 4 && t[12].applicationPoint == 8 && t[13].applicationPoint == 16, "2 is the body and armor, 4 main hand, 8 off hand, 16 ranged");
+    Check(t[6].applicationPoint == 20 && t[7].applicationPoint == 18 && t[8].applicationPoint == 31 && t[9].applicationPoint == 17, "bits are added together: 20 is main hand + ranged, 18 body + ranged, 17 mount + ranged");
+    Check(t[5].applicationPoint == 0 && prob.find("ApplicationPoint 'x'") != std::string::npos, "text is read as empty, and named");
+    Check(t[10].applicationPoint == 4 && prob.find("ApplicationPoint 36 has bits above 16") != std::string::npos, "bits that are not assigned are dropped, and said (36 keeps its 4)");
     n = ParseEffects("ID;StateTransparency\n1;50\n", t, prob);
-    Check(n == 1 && t[1].mountOnly == 0, "a file with no MountOnly column: the whole unit");
+    Check(n == 1 && t[1].applicationPoint == 0, "a file with no ApplicationPoint column: the whole unit");
+    n = ParseEffects("ID;StateTransparency;MountOnly\n1;50;1\n2;50;0\n", t, prob);
+    Check(n == 2 && t[1].applicationPoint == 1 && t[2].applicationPoint == 0, "the old column name MountOnly is still read: 1 is the mount");
     n = ParseEffects("1;50;20;3;0;0;0;1;3;2;100;1000;;7;-1;1;2500;1\n", t, prob);
-    Check(n == 1 && t[1].mountOnly == 1 && t[1].fresnelColorShiftMs == 2500, "no header: MountOnly comes right after FresnelColorShiftTime, as the last column");
+    Check(n == 1 && t[1].applicationPoint == 1 && t[1].fresnelColorShiftMs == 2500, "no header: ApplicationPoint comes right after FresnelColorShiftTime, as the last column");
 
     std::printf("SpellVisualExtra.csv effect columns\n");
     RowTable r;

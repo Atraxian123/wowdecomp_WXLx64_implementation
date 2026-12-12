@@ -10,17 +10,17 @@ using wxl::api::GhostTable;
 static int g_fail = 0;
 static void Check(bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++g_fail; }
 
-static WxlGhostEffect Fx(uint32_t id, float alpha, uint32_t fade, uint32_t type = 0, uint32_t mountOnly = 0)
+static WxlGhostEffect Fx(uint32_t id, float alpha, uint32_t fade, uint32_t type = 0, uint32_t point = 0)
 {
     WxlGhostEffect e = {};
-    e.id = id; e.alpha = alpha; e.fadeMs = fade; e.type = type; e.colorArgb = 0xFF336699u; e.mountOnly = mountOnly;
+    e.id = id; e.alpha = alpha; e.fadeMs = fade; e.type = type; e.colorArgb = 0xFF336699u; e.applicationPoint = point;
     return e;
 }
 
 int main()
 {
     GhostTable t;
-    GhostTable::Shown shown[8];
+    GhostTable::Shown shown[16];
     std::printf("library\n");
     { WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.8f, 1000, WXL_GHOST_TYPE_FRESNEL) }; t.SetEffects(fx, 2); }
     Check(t.Known(1) && t.Known(2) && !t.Known(3), "the library knows its ids");
@@ -136,90 +136,136 @@ int main()
         Check(ShiftedColor(lv, 3000, 4000000000u) != 0u, "a very large age does not overflow");
     }
 
-    std::printf("mount-only effects\n");
+    std::printf("application points\n");
     {
-        // 1: ordinary, no fade   2: ordinary, no fade   7: mount-only, fades in over 1000 ms   8: mount-only, no fade
-        WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.6f, 0), Fx(7, 0.9f, 1000, 0, 1), Fx(8, 0.8f, 0, 0, 1) };
+        const uint32_t MOUNT = WXL_GHOST_POINT_MOUNT, BODY = WXL_GHOST_POINT_BODY, MAIN = WXL_GHOST_POINT_MAINHAND, OFF = WXL_GHOST_POINT_OFFHAND, RANGED = WXL_GHOST_POINT_RANGED;
+        // 1, 2: whole unit, no fade   7: mount only (1), fades in over 1000 ms   8: mount only, no fade   10: 20 = main hand + ranged   11: 18 = body + ranged
+        WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.6f, 0), Fx(7, 0.9f, 1000, 0, MOUNT), Fx(8, 0.8f, 0, 0, MOUNT), Fx(10, 0.7f, 0, 0, 20), Fx(11, 0.4f, 0, 0, 18) };
         t.Clear();
-        t.SetEffects(fx, 4);
-        auto count = [&](uint32_t n, uint32_t scope) { uint32_t c = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == scope) ++c; return c; };
-        auto sum = [&](uint32_t n, uint32_t scope) { float s = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == scope) s += shown[i].fade; return s; };
+        t.SetEffects(fx, 6);
+        // the layers a part gets (a layer is for a part when its scope is 0 or has the part's bit), and their total weight
+        auto layers = [&](uint32_t n, uint32_t part) { uint32_t c = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == 0 || (shown[i].scope & part)) ++c; return c; };
+        auto sum = [&](uint32_t n, uint32_t part) { float s = 0; for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == 0 || (shown[i].scope & part)) s += shown[i].fade; return s; };
+        auto has = [&](uint32_t n, uint32_t part, uint32_t id, float minFade) { for (uint32_t i = 0; i < n; ++i) if ((shown[i].scope == 0 || (shown[i].scope & part)) && shown[i].fx->id == id && shown[i].fade >= minFade) return true; return false; };
 
         t.Apply(900, 1, 1, 0, 70000);
         uint32_t n = t.Resolve(70000, shown, 8);
-        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL && shown[0].fx->id == 1, "no mount-only effect: one layer, for the whole unit");
+        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL && shown[0].fx->id == 1, "no effect with an application point: one layer, for the whole unit");
 
         t.Apply(900, 2, 7, 0, 71000);             // a mount-only effect begins, fading in; the ordinary one began earlier
         n = t.Resolve(71000, shown, 8);
         Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL, "at its very first moment it has nothing showing yet: the unit is still whole");
         n = t.Resolve(71500, shown, 8);
-        Check(count(n, WXL_GHOST_SCOPE_RIDER) == 1 && count(n, WXL_GHOST_SCOPE_MOUNT) == 2, "fading in: the rider set has the ordinary effect, the mount set has both");
-        Check(sum(n, WXL_GHOST_SCOPE_RIDER) > 0.999f && sum(n, WXL_GHOST_SCOPE_RIDER) < 1.001f, "the rider and the gear keep their whole effect");
+        Check(n == 3, "fading in: two groups of parts, one layer for the parts it is not on and two for the mount");
+        Check(layers(n, BODY) == 1 && layers(n, MAIN) == 1 && layers(n, OFF) == 1 && layers(n, RANGED) == 1 && layers(n, WXL_GHOST_SCOPE_OTHER) == 1, "the other parts share one layer set: the ordinary effect alone");
+        Check(sum(n, BODY) > 0.999f && sum(n, BODY) < 1.001f && has(n, BODY, 1, 0.999f), "the body, the weapons and the rest keep their whole effect");
+        Check(layers(n, MOUNT) == 2, "the mount has two layers");
         {
             float mo = 0, ord = 0;
-            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) (shown[i].fx->mountOnly ? mo : ord) += shown[i].fade;
-            Check(mo > 0.49f && mo < 0.51f && ord > 0.49f && ord < 0.51f, "on the mount the mount-only effect takes its half, the ordinary one has what is left");
-        }
-        {
-            // the mount's layers are drawn oldest first, the mount-only one last (on top)
+            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope & MOUNT) (shown[i].fx->applicationPoint ? mo : ord) += shown[i].fade;
+            Check(mo > 0.49f && mo < 0.51f && ord > 0.49f && ord < 0.51f, "on the mount the effect with a point takes its half, the ordinary one has what is left");
             uint32_t last = 0; bool found = false;
-            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) { last = i; found = true; }
-            Check(found && shown[last].fx->mountOnly == 1, "and it is drawn last on the mount");
+            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope & MOUNT) { last = i; found = true; }
+            Check(found && shown[last].fx->applicationPoint == MOUNT, "and it is drawn last on the mount");
         }
         n = t.Resolve(72000, shown, 8);
-        Check(count(n, WXL_GHOST_SCOPE_MOUNT) == 1 && shown[count(n, WXL_GHOST_SCOPE_RIDER)].fx->mountOnly == 1 && sum(n, WXL_GHOST_SCOPE_MOUNT) > 0.999f, "faded in: the mount has the mount-only effect alone");
-        Check(count(n, WXL_GHOST_SCOPE_RIDER) == 1 && sum(n, WXL_GHOST_SCOPE_RIDER) > 0.999f, "and the rider still has the ordinary effect");
+        Check(layers(n, MOUNT) == 1 && has(n, MOUNT, 7, 0.999f) && sum(n, MOUNT) > 0.999f, "faded in: the mount has the mount-only effect alone");
+        Check(layers(n, BODY) == 1 && has(n, BODY, 1, 0.999f), "and the rest still has the ordinary effect");
 
         // priority is not about which started last: an ordinary effect that starts later does not take the mount
         t.Apply(900, 3, 2, 0, 73000);
         n = t.Resolve(73500, shown, 8);
-        bool mountIsMo = false, riderIsNew = false;
-        for (uint32_t i = 0; i < n; ++i)
-        {
-            if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) mountIsMo = shown[i].fx->mountOnly == 1 && shown[i].fade > 0.999f;
-            if (shown[i].scope == WXL_GHOST_SCOPE_RIDER) riderIsNew = shown[i].fx->id == 2 && shown[i].fade > 0.999f;
-        }
-        Check(mountIsMo && riderIsNew, "an ordinary effect that starts later takes the rider, but the mount stays with the mount-only one");
+        Check(has(n, MOUNT, 7, 0.999f) && layers(n, MOUNT) == 1 && has(n, BODY, 2, 0.999f) && layers(n, BODY) == 1, "an ordinary effect that starts later takes the rest, but the mount stays with the mount-only one");
 
-        // among mount-only effects the newest wins, like ordinary ones
+        // among effects on a part the newest wins
         t.Apply(900, 4, 8, 0, 74000);
         n = t.Resolve(74100, shown, 8);
-        bool mountNewest = false;
-        for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT && shown[i].fx->mountOnly) mountNewest = shown[i].fx->id == 8 && shown[i].fade > 0.999f;
-        Check(mountNewest && count(n, WXL_GHOST_SCOPE_MOUNT) == 1, "among mount-only effects the one that started last takes the mount");
+        Check(has(n, MOUNT, 8, 0.999f) && layers(n, MOUNT) == 1, "among mount-only effects the one that started last takes the mount");
 
-        // ending: the mount gets the ordinary effect back, the rider never noticed
+        // ending: the mount gets the ordinary effect back, the rest never noticed
         t.Release(900, 4, 75000);
         t.Release(900, 2, 75000);
         n = t.Resolve(75500, shown, 8);          // effect 8 has no fade and is gone; effect 7 fades out over 1000 ms, half of it left
         {
             float mo = 0, ord = 0;
-            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope == WXL_GHOST_SCOPE_MOUNT) (shown[i].fx->mountOnly ? mo : ord) += shown[i].fade;
+            for (uint32_t i = 0; i < n; ++i) if (shown[i].scope & MOUNT) (shown[i].fx->applicationPoint ? mo : ord) += shown[i].fade;
             Check(mo > 0.49f && mo < 0.51f && ord > 0.49f && ord < 0.51f, "fading out: the mount is handed back to the ordinary effect as the mount-only one goes");
         }
         n = t.Resolve(76000, shown, 8);
         Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL && shown[0].fx->id == 2 && shown[0].fade > 0.999f, "faded out: the unit is whole again, with its newest ordinary effect");
         t.Release(900, 3, 76100); t.Release(900, 1, 76100);
         Check(t.Resolve(76200, shown, 8) == 0, "and it ends with the rest");
+
+        // a bitmask names several parts: 20 = main hand + ranged
+        t.Clear();
+        t.Apply(903, 1, 1, 0, 100000);            // a whole-unit effect underneath
+        t.Apply(903, 2, 10, 0, 100000);           // 20: main hand and ranged
+        n = t.Resolve(100100, shown, 8);
+        Check(has(n, MAIN, 10, 0.999f) && has(n, RANGED, 10, 0.999f) && layers(n, MAIN) == 1 && layers(n, RANGED) == 1, "20: the main hand and the ranged weapon have the effect, and it comes ahead of the whole-unit one");
+        Check(has(n, BODY, 1, 0.999f) && has(n, OFF, 1, 0.999f) && has(n, MOUNT, 1, 0.999f) && has(n, WXL_GHOST_SCOPE_OTHER, 1, 0.999f) &&
+              !has(n, BODY, 10, 0.0f) && !has(n, OFF, 10, 0.0f) && !has(n, MOUNT, 10, 0.0f), "the body, the shield, the mount and the rest keep the whole-unit effect and do not get it");
+        Check(n == 2, "main hand and ranged are one group, the others another");
+        t.Release(903, 1, 100200); t.Release(903, 2, 100200);
+
+        // 18 = body + ranged, alone on the unit: nothing for the parts it does not name
+        t.Clear();
+        t.Apply(904, 1, 11, 0, 110000);
+        n = t.Resolve(110100, shown, 8);
+        Check(has(n, BODY, 11, 0.999f) && has(n, RANGED, 11, 0.999f), "18: the body and the ranged weapon have it");
+        Check(layers(n, MAIN) == 0 && layers(n, OFF) == 0 && layers(n, MOUNT) == 0 && layers(n, WXL_GHOST_SCOPE_OTHER) == 0, "and the main hand, the off hand, the mount and the rest of the tree have nothing");
+
+        // 20 and 18 on one unit: the ranged weapon is on both, the newest comes first there; each of the other parts has its own
+        t.Apply(904, 2, 10, 0, 110500);
+        n = t.Resolve(110600, shown, 8);
+        Check(layers(n, RANGED) == 1 && has(n, RANGED, 10, 0.999f), "ranged is in both points: the one that started last takes it");
+        Check(has(n, BODY, 11, 0.999f) && !has(n, BODY, 10, 0.0f) && has(n, MAIN, 10, 0.999f) && !has(n, MAIN, 11, 0.0f), "body keeps its effect, the main hand has the other");
+        t.Release(904, 1, 111000); t.Release(904, 2, 111000);
+        t.Resolve(111100, shown, 8);
+
+        // bits that are not assigned do nothing
+        { WxlGhostEffect hi[] = { Fx(20, 0.5f, 0, 0, 64) }; t.SetEffects(hi, 1); }
+        t.Clear(); t.Apply(905, 1, 20, 0, 120000);
+        Check(t.Resolve(120000, shown, 8) == 1 && shown[0].scope == WXL_GHOST_SCOPE_ALL, "a point with only unassigned bits is the whole unit");
+        t.SetEffects(fx, 6);
     }
     {
-        // a unit with only a mount-only effect: the mount set only, nothing for the rider
+        // a unit with only a mount-only effect: the mount set only, nothing for the rest
         t.Clear();
         t.Apply(901, 1, 8, 0, 80000);
         const uint32_t n = t.Resolve(80000, shown, 8);
-        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_MOUNT, "a unit with only a mount-only effect has a mount layer and nothing for the rider");
+        Check(n == 1 && shown[0].scope == WXL_GHOST_SCOPE_MOUNT, "a unit with only a mount-only effect has a mount layer and nothing for the rest");
     }
     {
-        // the two kinds do not hold each other: an ordinary effect that ends is not kept waiting for a mount-only one that is fading in
-        WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(7, 0.9f, 1000, 0, 1) };
-        t.Clear(); t.SetEffects(fx, 2);
+        // an ordinary effect and one with a point do not hold each other: the ordinary one that ends is not kept waiting for the other that is fading in
+        t.Clear();
         t.Apply(902, 1, 1, 0, 90000);
         t.Apply(902, 2, 7, 0, 90000);             // fades in over 1000 ms
         t.Release(902, 1, 90100);                 // the ordinary one ends: it has no fade of its own
         const uint32_t n = t.Resolve(90200, shown, 8);
         bool ordinaryGone = true;
-        for (uint32_t i = 0; i < n; ++i) if (!shown[i].fx->mountOnly) ordinaryGone = false;
-        Check(ordinaryGone, "an ordinary effect that ends is gone at once, not held by a mount-only one fading in");
+        for (uint32_t i = 0; i < n; ++i) if (!shown[i].fx->applicationPoint) ordinaryGone = false;
+        Check(ordinaryGone, "an ordinary effect that ends is gone at once, not held by one with a point fading in");
+    }
+    {
+        // two effects with points that share no part do not hold each other either; ones that share one do
+        WxlGhostEffect fx2[] = { Fx(30, 0.5f, 1000, 0, WXL_GHOST_POINT_MAINHAND), Fx(31, 0.5f, 0, 0, WXL_GHOST_POINT_RANGED), Fx(32, 0.5f, 1000, 0, WXL_GHOST_POINT_MAINHAND | WXL_GHOST_POINT_OFFHAND) };
+        t.Clear(); t.SetEffects(fx2, 3);
+        t.Apply(906, 1, 31, 0, 130000);
+        t.Apply(906, 2, 30, 0, 130000);           // fades in over 1000 ms, on another part
+        t.Release(906, 1, 130100);
+        uint32_t n = t.Resolve(130200, shown, 8);
+        bool rangedGone = true;
+        for (uint32_t i = 0; i < n; ++i) if (shown[i].fx->id == 31) rangedGone = false;
+        Check(rangedGone, "effects on different parts do not hold each other");
+        t.Clear();
+        t.Apply(907, 1, 31, 0, 140000);
+        t.Apply(907, 2, 30, 0, 140000);
+        t.Apply(907, 3, 32, 0, 140000);
+        t.Release(907, 2, 140100);                // 30 ends while 32, which shares the main hand, is fading in over it: 30 is kept until 32 is in
+        n = t.Resolve(140600, shown, 8);
+        bool mainHeld = false;
+        for (uint32_t i = 0; i < n; ++i) if (shown[i].fx->id == 30) mainHeld = true;
+        Check(mainHeld, "effects that share a part do hand over: the older stays until the newer has faded in");
     }
     t.Clear();
     { WxlGhostEffect fx[] = { Fx(1, 0.5f, 0), Fx(2, 0.8f, 1000, WXL_GHOST_TYPE_FRESNEL) }; t.SetEffects(fx, 2); }
