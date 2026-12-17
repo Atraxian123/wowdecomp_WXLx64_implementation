@@ -191,6 +191,8 @@ class CGGameUI {
     static void GetCursorItem(WOWGUID& item, WOWGUID& container, uint32_t& slot);
     static void SendTarget(WOWGUID guid);
     static uint8_t GetComboPoints(WOWGUID target);
+    static uint8_t GetCasterComboPoints();
+    static bool CasterBoundComboPoints();
     static void UpdateCombatMode();
     static int32_t m_cursorVirtualID;
     static WOWGUID m_cursorItemContainer;

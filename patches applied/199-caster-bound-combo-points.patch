@@ -1,0 +1,94 @@
+diff --git a/WoW/Source/Magic/MagicClient/Spell_C.cpp b/WoW/Source/Magic/MagicClient/Spell_C.cpp
+index a9e8325..346c68e 100644
+--- a/WoW/Source/Magic/MagicClient/Spell_C.cpp
++++ b/WoW/Source/Magic/MagicClient/Spell_C.cpp
+@@ -571,6 +571,7 @@ bool Spell_C_IsUsableAction(CGUnit_C* unit, const SpellRec* spell, const WOWGUID
+     }
+ 
+     if (spell->m_attributesEx & 0x500000) {
++        // WXL: the caster must have combo points; with [Combat] CasterComboPoints they are not looked up on the target (GetComboPoints ignores it)
+         if (unit->IsActivePlayer() && !CGGameUI::GetComboPoints(target) && !unit->IgnoresAuraState(spell)) {
+             return false;
+         }
+diff --git a/WoW/Source/Ui/GameUI.cpp b/WoW/Source/Ui/GameUI.cpp
+index f2adf35..d323101 100644
+--- a/WoW/Source/Ui/GameUI.cpp
++++ b/WoW/Source/Ui/GameUI.cpp
+@@ -35,6 +35,7 @@
+ #include "Engine/Source/Storm/Source/MD5.h"
+ #include "Engine/Source/Tempest/CImVector.h"
+ #include "Engine/Source/Tempest/CRect.h"
++#include "Engine/Source/WXL/Ini.h"
+ #include "WoW/Common/ComponentCore/CharacterComponent.h"
+ #include "WoW/Source/Client.h"
+ #include "WoW/Source/DB/DBClient/DBCacheInstances.h"
+@@ -3074,9 +3075,26 @@ void CGGameUI::DisplayError(UIErrors error, ...) {
+     }
+ }
+ 
++// WXL: [Combat] CasterComboPoints (default 1). The server keeps a player's combo points on the player, not on a target (the core of this client's
++// server): what the packet carries is the caster's count, and every check asks the caster whether it has points, not whether they are "on" the
++// target. 0 gives the stock behaviour, where the points belong to the target named by the packet.
++bool CGGameUI::CasterBoundComboPoints() {
++    static const bool enabled = wxl::ini::GetBool("Combat", "CasterComboPoints", true);
++    return enabled;
++}
++
++// The caster's combo points, whatever it targets.
++uint8_t CGGameUI::GetCasterComboPoints() {
++    return CGGameUI::m_comboPoints;
++}
++
+ // VERIFY: 7aa17106 auto
+ // OFFSET: 0x00513920
+ uint8_t CGGameUI::GetComboPoints(WOWGUID target) {
++    if (CGGameUI::CasterBoundComboPoints()) {
++        return CGGameUI::GetCasterComboPoints();
++    }
++
+     if (!target) {
+         target = CGGameUI::m_lockedTarget;
+     }
+diff --git a/WoW/Source/Ui/GameUI.h b/WoW/Source/Ui/GameUI.h
+index 24a3ecb..c6d1b41 100644
+--- a/WoW/Source/Ui/GameUI.h
++++ b/WoW/Source/Ui/GameUI.h
+@@ -191,6 +191,8 @@ class CGGameUI {
+     static void GetCursorItem(WOWGUID& item, WOWGUID& container, uint32_t& slot);
+     static void SendTarget(WOWGUID guid);
+     static uint8_t GetComboPoints(WOWGUID target);
++    static uint8_t GetCasterComboPoints();
++    static bool CasterBoundComboPoints();
+     static void UpdateCombatMode();
+     static int32_t m_cursorVirtualID;
+     static WOWGUID m_cursorItemContainer;
+diff --git a/WoW/Source/Ui/PetInfo.cpp b/WoW/Source/Ui/PetInfo.cpp
+index 1ce240b..3c649bf 100644
+--- a/WoW/Source/Ui/PetInfo.cpp
++++ b/WoW/Source/Ui/PetInfo.cpp
+@@ -114,6 +114,11 @@ void CGPetInfo::PetClearTarget() {
+ // VERIFY: 9cd6d950 auto
+ // OFFSET: 0x005D3520
+ uint8_t CGPetInfo::GetComboPoints(WOWGUID target) {
++    // WXL: a hunter pet's combo points are the pet's own (see CGGameUI::CasterBoundComboPoints), whatever it is attacking
++    if (CGGameUI::CasterBoundComboPoints()) {
++        return CGPetInfo::m_comboPoints;
++    }
++
+     if (!target) {
+         target = CGGameUI::m_lockedTarget;
+     }
+diff --git a/WoW/Source/Ui/ScriptEvents_Scripts.cpp b/WoW/Source/Ui/ScriptEvents_Scripts.cpp
+index dc97d0e..6e92ce3 100644
+--- a/WoW/Source/Ui/ScriptEvents_Scripts.cpp
++++ b/WoW/Source/Ui/ScriptEvents_Scripts.cpp
+@@ -2887,7 +2887,8 @@ static int32_t Script_GetComboPoints(lua_State* L) {
+         CGPlayer_C* player = static_cast<CGPlayer_C*>(ClntObjMgrObjectPtr(ClntObjMgrGetActivePlayer(), TYPEMASK_PLAYER, __FILE__, __LINE__));
+         uint8_t classId = player ? player->m_unit->m_unitFieldBytes0[1] : 0;
+ 
+-        if (!player || classId == 4 || classId == 11) {
++        // WXL: with caster-bound combo points every class can have them (the stock client only asks rogues and druids)
++        if (!player || CGGameUI::CasterBoundComboPoints() || classId == 4 || classId == 11) {
+             points = CGGameUI::GetComboPoints(target);
+         }
+     } else if (unit == CGPetInfo::GetPet(0)) {

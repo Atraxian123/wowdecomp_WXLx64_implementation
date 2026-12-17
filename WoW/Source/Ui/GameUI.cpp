@@ -35,6 +35,7 @@
 #include "Engine/Source/Storm/Source/MD5.h"
 #include "Engine/Source/Tempest/CImVector.h"
 #include "Engine/Source/Tempest/CRect.h"
+#include "Engine/Source/WXL/Ini.h"
 #include "WoW/Common/ComponentCore/CharacterComponent.h"
 #include "WoW/Source/Client.h"
 #include "WoW/Source/DB/DBClient/DBCacheInstances.h"
@@ -3074,9 +3075,26 @@ void CGGameUI::DisplayError(UIErrors error, ...) {
     }
 }
 
+// WXL: [Combat] CasterComboPoints (default 1). The server keeps a player's combo points on the player, not on a target (the core of this client's
+// server): what the packet carries is the caster's count, and every check asks the caster whether it has points, not whether they are "on" the
+// target. 0 gives the stock behaviour, where the points belong to the target named by the packet.
+bool CGGameUI::CasterBoundComboPoints() {
+    static const bool enabled = wxl::ini::GetBool("Combat", "CasterComboPoints", true);
+    return enabled;
+}
+
+// The caster's combo points, whatever it targets.
+uint8_t CGGameUI::GetCasterComboPoints() {
+    return CGGameUI::m_comboPoints;
+}
+
 // VERIFY: 7aa17106 auto
 // OFFSET: 0x00513920
 uint8_t CGGameUI::GetComboPoints(WOWGUID target) {
+    if (CGGameUI::CasterBoundComboPoints()) {
+        return CGGameUI::GetCasterComboPoints();
+    }
+
     if (!target) {
         target = CGGameUI::m_lockedTarget;
     }

@@ -114,6 +114,11 @@ void CGPetInfo::PetClearTarget() {
 // VERIFY: 9cd6d950 auto
 // OFFSET: 0x005D3520
 uint8_t CGPetInfo::GetComboPoints(WOWGUID target) {
+    // WXL: a hunter pet's combo points are the pet's own (see CGGameUI::CasterBoundComboPoints), whatever it is attacking
+    if (CGGameUI::CasterBoundComboPoints()) {
+        return CGPetInfo::m_comboPoints;
+    }
+
     if (!target) {
         target = CGGameUI::m_lockedTarget;
     }

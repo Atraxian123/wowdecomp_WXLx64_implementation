@@ -571,6 +571,7 @@ bool Spell_C_IsUsableAction(CGUnit_C* unit, const SpellRec* spell, const WOWGUID
     }
 
     if (spell->m_attributesEx & 0x500000) {
+        // WXL: the caster must have combo points; with [Combat] CasterComboPoints they are not looked up on the target (GetComboPoints ignores it)
         if (unit->IsActivePlayer() && !CGGameUI::GetComboPoints(target) && !unit->IgnoresAuraState(spell)) {
             return false;
         }
