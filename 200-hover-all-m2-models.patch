@@ -1,0 +1,150 @@
+diff --git a/WoW/Source/Ui/WmoDoodadHover.cpp b/WoW/Source/Ui/WmoDoodadHover.cpp
+index 8960406..3763277 100644
+--- a/WoW/Source/Ui/WmoDoodadHover.cpp
++++ b/WoW/Source/Ui/WmoDoodadHover.cpp
+@@ -36,9 +36,10 @@ namespace wxl::doodadhover
+         constexpr uint16_t kMapBaseObjDoodad = 0x40;           // CMapBaseObj::m_type
+         constexpr uint16_t kMapBaseObjDefGroup = 0x10;
+         constexpr uint16_t kMapBaseObjDef = 0x8;
++        constexpr uint16_t kMapBaseObjEntity = 0x20;           // game objects and the like (CMapEntity)
+ 
+         uint32_t s_lastTick = 0;
+-        const void* s_lastDoodad = nullptr;                    // what was named last; null when the cursor is on nothing to name
++        const void* s_lastDoodad = nullptr;                    // what was named last (its owner, or the model); null when the cursor is on nothing to name
+ 
+         // The WMO a doodad stands in: its parent link is the placement's group (type 0x10), whose own parent is the placement.
+         bool WmoOf(CMapDoodadDef* doodad, CMapObjDefGroup** group, CMapObjDef** placement)
+@@ -60,9 +61,12 @@ namespace wxl::doodadhover
+             return false;
+         }
+ 
+-        // The doodad under the cursor, or null. The cursor line is built the way CGWorldFrame::HitTestPoint builds it.
+-        CMapDoodadDef* DoodadUnderCursor(CGWorldFrame* frame)
++        // The model under the cursor, or null; `*owner` is what the scene says owns it (a doodad placement, a game object).
++        // The cursor line is built the way CGWorldFrame::HitTestPoint builds it. With `all` the terrain half of the pick runs too (the doodads
++        // standing in the terrain chunks, the game objects), not only the WMO half.
++        CM2Model* ModelUnderCursor(CGWorldFrame* frame, bool all, CMapBaseObj** owner)
+         {
++            *owner = nullptr;
+             CSimpleTop* top = CSimpleTop::GetInstance();
+ 
+             if (!top || top->m_mouseFocus != frame || !frame->m_camera || !World::s_m2Scene) {
+@@ -100,24 +104,48 @@ namespace wxl::doodadhover
+ 
+             CMap::s_queryTag++;
+             float distance = 1.0f;
++            CM2Model* terrainModel = nullptr;
++            CMapBaseObj* terrainOwner = nullptr;
++
++            if (all) {
++                // The terrain half first, on its own: it runs with the same distance as the WMO half below, which then only reports what is
++                // closer. Its hit is taken out of the scene before the WMO half starts, because that half writes into the same place.
++                CMap::VectorIntersectTerrain(&start, &end, &distance, kPickFlags, nullptr);
++                terrainModel = World::s_m2Scene->m_lastHit.m_model;
++                terrainOwner = static_cast<CMapBaseObj*>(World::s_m2Scene->m_lastHitOwner);
++                World::s_m2Scene->m_lastHit.m_model = nullptr;
++                World::s_m2Scene->m_lastHitOwner = nullptr;
++            }
++
+             uint16_t hitIndex = 0xFFFF;
+             CMapObj* mapObj = nullptr;
+             CMapObjDef* mapObjDef = nullptr;
+             CMapObjDefGroup* mapObjDefGroup = nullptr;
+-            CMap::VectorIntersect(&start, &end, kPickFlags, kDefIgnoreFlags, &distance, &hitIndex, &mapObj, &mapObjDef, &mapObjDefGroup);
++            const bool wmoHit = CMap::VectorIntersect(&start, &end, kPickFlags, kDefIgnoreFlags, &distance, &hitIndex, &mapObj, &mapObjDef, &mapObjDefGroup);
+ 
+             s_lastCollisionGUID = savedCollision;
+ 
+             CM2Model* model = World::s_m2Scene->m_lastHit.m_model;
+-            CMapBaseObj* owner = static_cast<CMapBaseObj*>(World::s_m2Scene->m_lastHitOwner);
++            CMapBaseObj* hitOwner = static_cast<CMapBaseObj*>(World::s_m2Scene->m_lastHitOwner);
+             World::s_m2Scene->m_lastHit.m_model = nullptr;
+             World::s_m2Scene->m_lastHitOwner = nullptr;
+ 
+-            if (!model || !owner || !(owner->m_type & kMapBaseObjDoodad)) {
++            if (all && !wmoHit) {
++                // nothing in a WMO was closer than what the terrain half found: that is what is under the cursor
++                model = terrainModel;
++                hitOwner = terrainOwner;
++            }
++
++            if (!model) {
+                 return nullptr;
+             }
+ 
+-            return static_cast<CMapDoodadDef*>(owner);
++            if (!all && (!hitOwner || !(hitOwner->m_type & kMapBaseObjDoodad))) {
++                return nullptr; // WMO doodads only
++            }
++
++            *owner = hitOwner;
++            return model;
+         }
+     }
+ 
+@@ -146,36 +174,42 @@ namespace wxl::doodadhover
+             return;
+         }
+ 
+-        CMapDoodadDef* doodad = DoodadUnderCursor(frame);
++        const bool all = wxl::ini::GetBool(kSection, "AllModels", false);
++        CMapBaseObj* owner = nullptr;
++        CM2Model* model = ModelUnderCursor(frame, all, &owner);
+         CMapObjDefGroup* group = nullptr;
+         CMapObjDef* placement = nullptr;
++        const bool isDoodad = owner && (owner->m_type & kMapBaseObjDoodad);
++        const bool inWmo = isDoodad && WmoOf(static_cast<CMapDoodadDef*>(owner), &group, &placement);
+ 
+-        if (!doodad || !WmoOf(doodad, &group, &placement)) {
+-            s_lastDoodad = nullptr; // on nothing to name: the next doodad is named even if it is the one left a moment ago
++        if (!model || (!all && !inWmo)) {
++            s_lastDoodad = nullptr; // on nothing to name: the next model is named even if it is the one left a moment ago
+             return;
+         }
+ 
+-        if (doodad == s_lastDoodad) {
++        const void* key = owner ? static_cast<const void*>(owner) : static_cast<const void*>(model);
++
++        if (key == s_lastDoodad) {
+             return;
+         }
+ 
+-        s_lastDoodad = doodad;
++        s_lastDoodad = key;
+ 
+-        const CM2Model* model = doodad->m_model;
+-        const CM2Shared* shared = model ? model->m_shared : nullptr;
++        const CM2Shared* shared = model->m_shared;
+         const char* name = nullptr;
+ 
+         if (shared) {
+             name = (!wxl::ini::GetBool(kSection, "FullPath", true) && shared->m_fileNameWithoutPath) ? shared->m_fileNameWithoutPath : shared->m_fileName;
+         }
+ 
++        const char* kind = inWmo ? "WMO doodad" : isDoodad ? "doodad" : (owner && (owner->m_type & kMapBaseObjEntity)) ? "object" : "model";
+         char text[768];
+ 
+-        if (wxl::ini::GetBool(kSection, "ShowWmo", false) && placement && placement->m_owner) {
+-            std::snprintf(text, sizeof(text), "|cff7fd4ff[WMO doodad]|r %s  |cff9d9d9d(%s, group %u)|r", name ? name : "(unnamed model)", placement->m_owner->m_wmoName,
++        if (inWmo && wxl::ini::GetBool(kSection, "ShowWmo", false) && placement && placement->m_owner) {
++            std::snprintf(text, sizeof(text), "|cff7fd4ff[%s]|r %s  |cff9d9d9d(%s, group %u)|r", kind, name ? name : "(unnamed model)", placement->m_owner->m_wmoName,
+                           static_cast<unsigned>(group->m_groupNum));
+         } else {
+-            std::snprintf(text, sizeof(text), "|cff7fd4ff[WMO doodad]|r %s", name ? name : "(unnamed model)");
++            std::snprintf(text, sizeof(text), "|cff7fd4ff[%s]|r %s", kind, name ? name : "(unnamed model)");
+         }
+ 
+         CGChat::AddChatMessage(text, CHAT_MSG_SYSTEM, nullptr, 0, nullptr, nullptr, nullptr, WOWGUID(), 0, WOWGUID(), 0, false, nullptr);
+diff --git a/WoW/Source/Ui/WmoDoodadHover.h b/WoW/Source/Ui/WmoDoodadHover.h
+index 1d26298..d286860 100644
+--- a/WoW/Source/Ui/WmoDoodadHover.h
++++ b/WoW/Source/Ui/WmoDoodadHover.h
+@@ -13,6 +13,8 @@
+ //     IntervalMs=100       ; how often the cursor is tested (a test casts one line through the nearby WMOs)
+ //     FullPath=1           ; 1 = the model's path in the archive, 0 = the file name only
+ //     ShowWmo=0            ; 1 = add the WMO file and group the doodad is in
++//     AllModels=0          ; 1 = name any .m2 under the cursor, not only WMO doodads: the doodads of the terrain ("[doodad]"), game objects
++//                          ;     ("[object]"), whatever the cursor line meets first (the terrain half of the pick runs as well)
+ #pragma once
+ 
+ class CGWorldFrame;

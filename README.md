@@ -134,6 +134,10 @@ MaxCreatureCacheMB=0     ; same for the creature pool (<= 0 = uncapped; leave it
 [Bones]
 CrcPrimary=0      ; 1 = a bone-name CRC match is final when remapping a collection onto a character
 
+[Equip]
+CsvOnly=0         ; 1 = ignore what ItemDisplayInfo.dbc carries for extended equipment (its ModelName / ModelTexture lists and the Icon2 attach points, flags and folder);
+                  ;     only WXLItemDisplayModels.csv (and the material sidecar) extends a display. A display with no row there is drawn as the stock client draws it.
+
 [Weapons]
 GeometricMirror=0 ; 1 = bake the off-hand mirror into the model instead of mirroring the bone palette
 ```

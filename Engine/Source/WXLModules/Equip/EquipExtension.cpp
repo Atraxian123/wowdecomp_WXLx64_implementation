@@ -653,6 +653,15 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         (void)charRc;
     }
 
+    /// [Equip] CsvOnly in WXLSetup.ini (default 0). 1 = what ItemDisplayInfo.dbc carries for extended equipment is ignored: its model names and
+    /// textures (ModelName / ModelTexture, with the ":geoset" suffixes) and the attach points, flags and folder encoded in its Icon2 string. Only
+    /// WXLItemDisplayModels.csv (and the material sidecar) extend a display: a display with no row there is left as the stock client draws it.
+    static bool CsvOnly() noexcept
+    {
+        static const bool s_value = WxlIniGetBool("Equip", "CsvOnly", false);
+        return s_value;
+    }
+
     /// [Bones] CrcPrimary in WXLSetup.ini (default 0). Read once, outside the SEH-guarded matcher.
     static bool CrcPrimaryBones() noexcept
     {
@@ -2446,13 +2455,24 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         // Needs the true native fields, not whatever a weapon-slot override may have substituted for
         // some other display id, same reasoning as PatchWeaponModelByDisplayId above.
         WxlItemDisplayInfo dispRec;
-        const bool ok = eng::ItemDisplayInfo(displayId, dispRec);
+        const bool csvOnly = CsvOnly();
+        const bool ok = csvOnly ? true : eng::ItemDisplayInfo(displayId, dispRec);
         const char* modelName1 = nullptr;
         const char* modelName2 = nullptr;
         const char* texName1   = nullptr;
         const char* texName2   = nullptr;
         const char* icon2str   = nullptr;
-        if (ok)
+        if (csvOnly)
+        {
+            // the DBC's model lists and Icon2 are not read at all: the sidecar row of this display, if any, is all there is
+            static bool s_said = false;
+            if (!s_said)
+            {
+                s_said = true;
+                EquipLog("  [Equip] CsvOnly=1: the model names, textures and Icon2 of ItemDisplayInfo.dbc are ignored, only WXLItemDisplayModels.csv extends equipment");
+            }
+        }
+        else if (ok)
         {
             modelName1 = dispRec.modelName[0][0]    ? dispRec.modelName[0]    : nullptr;
             modelName2 = dispRec.modelName[1][0]    ? dispRec.modelName[1]    : nullptr;
@@ -2755,8 +2775,13 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
 
         if (!addSidecarModels())
         {
-            addModelList("M1", modelName1, texName1, attachA, cfg.defAttach1, icon2AttachAExplicit);
-            addModelList("M2", modelName2, texName2, attachB, cfg.defAttach2, icon2AttachBExplicit);
+            if (csvOnly)
+                EquipLog("  CsvOnly: no sidecar row for displayId=%u (slot %u): nothing is added", displayId, a.modelSlot);
+            else
+            {
+                addModelList("M1", modelName1, texName1, attachA, cfg.defAttach1, icon2AttachAExplicit);
+                addModelList("M2", modelName2, texName2, attachB, cfg.defAttach2, icon2AttachBExplicit);
+            }
         }
 
         EquipLog("  calling RebuildAllModels");

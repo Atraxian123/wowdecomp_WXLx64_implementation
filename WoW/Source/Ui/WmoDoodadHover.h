@@ -13,6 +13,8 @@
 //     IntervalMs=100       ; how often the cursor is tested (a test casts one line through the nearby WMOs)
 //     FullPath=1           ; 1 = the model's path in the archive, 0 = the file name only
 //     ShowWmo=0            ; 1 = add the WMO file and group the doodad is in
+//     AllModels=0          ; 1 = name any .m2 under the cursor, not only WMO doodads: the doodads of the terrain ("[doodad]"), game objects
+//                          ;     ("[object]"), whatever the cursor line meets first (the terrain half of the pick runs as well)
 #pragma once
 
 class CGWorldFrame;
