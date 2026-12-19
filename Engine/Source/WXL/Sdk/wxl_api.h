@@ -890,12 +890,27 @@ typedef struct WxlApi
 
 /* "weapon": the weapon module's answers to the equip extension, which decides what to attach to a hand. */
 #define WXL_SERVICE_WEAPON "weapon"
+/* What a held weapon needs when it is drawn directly ([Weapons] RenderMode=Direct): the REAL model, and its textures and geoset
+ * filter to apply to the INSTANCE. modelPath is the sidecar's real path (a model the client can open as it is); materials is a
+ * "<type>=<blp>|<type>=<blp>" spec (same format as the baked path's material patch spec, first row of a type wins); geoIds/geoCount
+ * the sections to show (geoCount 0 = no filter); mirror 1 = an off-hand model that the render-time palette mirror must flip. */
+typedef struct WxlWeaponDirectSpec
+{
+    char     modelPath[280];
+    char     materials[2048];
+    uint16_t geoIds[16];
+    uint32_t geoCount;
+    uint32_t mirror;
+} WxlWeaponDirectSpec;
+
 typedef struct WxlWeaponService
 {
     uint32_t structSize;
     int (*getVirtualPath)(uint32_t displayId, uint32_t column, char* out, size_t outSz);
     int (*getOffhandVirtualPath)(uint32_t displayId, uint32_t column, char* out, size_t outSz, int* outAutoMirrored);
     int (*mirrorIsGeometric)(void);
+    /* appended: 1 = out holds the direct-draw spec for (displayId, invSlot); 0 = this display stays on the baked path / stock */
+    int (*getDirectSpec)(uint32_t displayId, uint32_t invSlot, WxlWeaponDirectSpec* out);
 } WxlWeaponService;
 
 /* ---- what a module exports -------------------------------------------------------------------- */

@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>WXL Sidecar Editor</title>
+<meta name="claude:search" content="Editor for the WarcraftXL sidecar CSV files: equipment display models and materials, weapon models and textures, creature models and textures, equip animations and helm offsets. Import, edit in a table with validation, export back to CSV.">
+<style>
+:root{--bg:#f3f5f8;--panel:#fff;--side:#e8ecf2;--line:#d3dae4;--text:#1b2230;--dim:#667489;--acc:#2563b8;--acc-t:#fff;--warn:#b7791f;--err:#c0392b;--ok:#2f8f5b;--inp:#f8fafc}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#10141b;--panel:#171d27;--side:#0d1117;--line:#283142;--text:#dce3ee;--dim:#8493a9;--acc:#6aa6ff;--acc-t:#0b1220;--warn:#e0b255;--err:#ff7a6b;--ok:#5fcf93;--inp:#0f141c}}
+:root[data-theme="dark"]{--bg:#10141b;--panel:#171d27;--side:#0d1117;--line:#283142;--text:#dce3ee;--dim:#8493a9;--acc:#6aa6ff;--acc-t:#0b1220;--warn:#e0b255;--err:#ff7a6b;--ok:#5fcf93;--inp:#0f141c}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:14px/1.4 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;display:grid;grid-template-columns:250px 1fr;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+.mono,input,textarea{font-family:"Cascadia Mono",Consolas,"SF Mono",monospace}
+aside{background:var(--side);border-right:1px solid var(--line);padding:16px 10px;overflow:auto}
+aside h1{font:600 17px/1.2 "Bahnschrift","Segoe UI Variable Display","Segoe UI",sans-serif;margin:2px 8px 4px}
+aside p.sub{margin:0 8px 14px;color:var(--dim);font-size:12.5px}
+.grp{margin:14px 8px 4px;color:var(--dim);font-size:12.5px;font-weight:600}
+.nav{display:flex;align-items:center;gap:8px;width:100%;text-align:left;background:none;border:0;color:var(--text);padding:7px 8px;border-radius:6px;cursor:pointer;font:inherit}
+.nav:hover{background:color-mix(in srgb,var(--acc) 10%,transparent)}
+.nav[aria-current=true]{background:var(--acc);color:var(--acc-t)}
+.nav .n{margin-left:auto;font-size:12px;opacity:.75}
+.nav .bd{font-size:11px;padding:0 6px;border-radius:9px;background:var(--warn);color:#111}
+.nav .bd.e{background:var(--err);color:#fff}
+.side-actions{margin:16px 8px 0;display:grid;gap:6px}
+main{display:flex;flex-direction:column;min-width:0;height:100vh;height:100dvh}
+header{padding:14px 18px 10px;border-bottom:1px solid var(--line);background:var(--panel)}
+header .top{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+header h2{margin:0;font:600 19px/1.2 "Bahnschrift","Segoe UI Variable Display","Segoe UI",sans-serif}
+header .file{color:var(--dim);font-size:12.5px}
+header .hint{color:var(--dim);font-size:12.5px;margin:4px 0 0;max-width:80ch}
+.bar{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+.bar input[type=search]{flex:1;min-width:160px;max-width:320px}
+button.b,label.b{border:1px solid var(--line);background:var(--panel);color:var(--text);padding:6px 11px;border-radius:6px;cursor:pointer;font:inherit}
+button.b:hover,label.b:hover{border-color:var(--acc)}
+button.p{background:var(--acc);color:var(--acc-t);border-color:var(--acc);font-weight:600}
+button:focus-visible,input:focus-visible,label.b:focus-within{outline:2px solid var(--acc);outline-offset:1px}
+input{background:var(--inp);color:var(--text);border:1px solid var(--line);border-radius:4px;padding:5px 7px;font-size:12.5px;width:100%}
+input:focus{border-color:var(--acc)}
+.wrap{flex:1;overflow:auto;padding:0 18px 18px}
+table{border-collapse:separate;border-spacing:0;min-width:100%}
+th{position:sticky;top:0;background:var(--bg);text-align:left;font-weight:600;font-size:12.5px;color:var(--dim);padding:9px 4px 6px;border-bottom:1px solid var(--line);z-index:2;white-space:nowrap}
+td{padding:3px 2px;border-bottom:1px solid color-mix(in srgb,var(--line) 55%,transparent)}
+td.g{width:46px;min-width:46px;text-align:right;color:var(--dim);font-size:11.5px;border-left:4px solid transparent;padding-right:6px;cursor:default}
+tr.w td.g{border-left-color:var(--warn)}tr.e td.g{border-left-color:var(--err)}
+td.act{white-space:nowrap;width:70px}
+td.act button{border:0;background:none;color:var(--dim);cursor:pointer;padding:3px 6px;border-radius:4px;font-size:14px}
+td.act button:hover{color:var(--text);background:var(--line)}
+td.act button.x:hover{color:var(--err)}
+td.msg{font-size:12px;color:var(--dim);min-width:150px;max-width:340px;padding-left:8px}
+tr.w td.msg{color:var(--warn)}tr.e td.msg{color:var(--err)}
+.empty{margin:60px auto;max-width:46ch;text-align:center;color:var(--dim)}
+.empty b{color:var(--text)}
+.drop{position:fixed;inset:0;background:color-mix(in srgb,var(--acc) 22%,transparent);border:3px dashed var(--acc);display:none;align-items:center;justify-content:center;font:600 22px "Segoe UI",sans-serif;z-index:20;pointer-events:none}
+body.dragging .drop{display:flex}
+footer{padding:7px 18px;border-top:1px solid var(--line);background:var(--panel);color:var(--dim);font-size:12.5px;display:flex;gap:14px;flex-wrap:wrap}
+@media (max-width:760px){body{grid-template-columns:1fr;grid-template-rows:auto 1fr}aside{border-right:0;border-bottom:1px solid var(--line);max-height:38vh}main{height:auto;min-height:60vh}}
+@media (prefers-reduced-motion:no-preference){.nav{transition:background .12s}}
+</style>
+</head>
+<body>
+<aside>
+  <h1>WXL Sidecar Editor</h1>
+  <p class="sub">Edit the WarcraftXL CSVs in a table, check them, save them back.</p>
+  <div id="nav"></div>
+  <div class="side-actions">
+    <label class="b">Import CSV files<input id="imp" type="file" accept=".csv,text/csv" multiple hidden></label>
+    <button class="b p" id="expAll">Export all files</button>
+    <button class="b" id="theme">Switch light / dark</button>
+  </div>
+</aside>
+<main>
+  <header>
+    <div class="top"><h2 id="title"></h2><span class="file mono" id="fname"></span></div>
+    <p class="hint" id="hint"></p>
+    <div class="bar">
+      <input type="search" id="q" placeholder="Filter rows (any column)" aria-label="Filter rows">
+      <button class="b p" id="add">Add row</button>
+      <button class="b" id="sort">Sort by first column</button>
+      <button class="b" id="exp">Export this file</button>
+      <button class="b" id="clr">Clear table</button>
+    </div>
+  </header>
+  <div class="wrap" id="wrap"></div>
+  <footer><span id="stat"></span><span>Drop CSV files anywhere to import. Files are matched by their header row, so names like WXLItemDisplayModels_1.csv work. Everything stays in this browser tab and is autosaved locally.</span></footer>
+</main>
+<div class="drop">Drop CSV files to import</div>
+<script>
+"use strict";
+const SLOTS=["Head","Shoulder","Shirt","Chest","Belt","Waist","Pants","Leg","Gloves","Feet","Bracers","Cape","Tabard"];
+const FOLDERS=["Head","Shoulder","Collections","Waist","Hand","Foot","Leg","Torso","Cape","Tabard"];
+const C=(n,t,o,w,d)=>({n,t:t||"t",o,w:w||160,d:d||""});
+const SCHEMA={
+ equip:{g:"Equipment",label:"Display models",file:"WXLItemDisplayModels.csv",eol:"\r\n",ref:null,
+  hint:"One row per model piece of an item display. Shoulders use two rows (side L and R). Slot must match what the display really is: the equip module looks rows up by display id and slot.",
+  cols:[C("DisplayID","n",0,80),C("ItemID","n",0,70),C("Slot","e",SLOTS,95,"Chest"),C("Layer","e",["Base"],70,"Base"),C("Side","e",["C","L","R"],55,"C"),C("Folder","e",FOLDERS,105),C("Model","t",0,300),C("Texture","t",0,300),C("Geosets","t",0,110),C("Attach","n",0,60),C("SuffixPolicy","e",["DBC","None"],90,"DBC"),C("TexturePolicy","e",["Exact"],90,"Exact"),C("Flags","t",0,70)]},
+ mats:{g:"Equipment",label:"Materials",file:"WXLItemDisplayModelMaterials.csv",eol:"\r\n",ref:["equip","DisplayID"],
+  hint:"Extra texture layers per model, by texture type (2 = object skin, 3, 4 ...). The DisplayID must exist in the display models file.",
+  cols:[C("DisplayID","n",0,80),C("ModelIndex","n",0,80,"0"),C("ModelColumn","e",["ModelName_1","ModelName_2"],115,"ModelName_1"),C("Model","t",0,300),C("TextureType","n",0,80),C("Folder","e",FOLDERS,105),C("Texture","t",0,320),C("TargetMode","e",["SkinMapOnly"],110,"SkinMapOnly")]},
+ anim:{g:"Equipment",label:"Equip animations",file:"WXLEquipAnimations.csv",eol:"\n",ref:["equip","ItemDisplayID"],
+  hint:"Item display ids that play equipment animations.",
+  cols:[C("ItemDisplayID","n",0,110),C("Animations","n",0,110,"1")]},
+ helm:{g:"Equipment",label:"Helm offsets",file:"WXLHelmOffsets.csv",eol:"\n",ref:null,
+  hint:"Offset and scale written into a copy of the helm model. A model listed here is always baked, even in RenderMode=Direct.",
+  cols:[C("Model","t",0,320),C("RaceSex","t",0,90),C("Mode","e",["Add","Set","Disable"],80,"Add"),C("Kind","e",["Helm"],80,"Helm"),C("X","f",0,70,"0"),C("Y","f",0,70,"0"),C("Z","f",0,70,"0"),C("Scale","f",0,70)]},
+ wmod:{g:"Weapons",label:"Weapon models",file:"WXLWeaponModels.csv",eol:"\n",ref:null,
+  hint:"Real model path per weapon display. Model1 is the one the client attaches; offhand columns apply when the display goes in the off hand. AutoMirror 1 flips the main-hand model for the off hand.",
+  cols:[C("DisplayID","n",0,80),C("Model1Path","t",0,380),C("Model2Path","t",0,200),C("Geoset1","t",0,90),C("Geoset2","t",0,90),C("Model1OffhandPath","t",0,240),C("Model2OffhandPath","t",0,200),C("Geoset1Offhand","t",0,110),C("Geoset2Offhand","t",0,110),C("AutoMirror","e",["","1"],85)]},
+ wtex:{g:"Weapons",label:"Weapon textures",file:"WXLWeaponTextures.csv",eol:"\r\n",ref:["wmod","DisplayID"],
+  hint:"Texture rows per weapon display and model column (0 = Model1, 1 = Model2). TextureType is the replaceable texture type (2 skin, 3 blade ...).",
+  cols:[C("DisplayID","n",0,80),C("ModelColumn","e",["0","1"],100,"0"),C("TextureType","n",0,100),C("TexturePath","t",0,520)]},
+ cmod:{g:"Creatures",label:"Creature models",file:"WXLCreatureModels.csv",eol:"\r\n",ref:null,
+  hint:"One row per creature display id. Geoset is a comma list of skin section ids to keep (0 = base section only); empty = show everything.",
+  cols:[C("DisplayID","n",0,80),C("CreatureModelPath","t",0,420),C("Geoset","t",0,260)]},
+ ctex:{g:"Creatures",label:"Creature textures",file:"WXLCreatureTextures.csv",eol:"\r\n",ref:["cmod","DisplayID"],
+  hint:"Texture per type for a creature display id (11, 12, 13 are the creature skin slots).",
+  cols:[C("DisplayID","n",0,80),C("TextureType","n",0,100),C("TexturePath","t",0,520)]}
+};
+const KEYS=Object.keys(SCHEMA);
+let data={},cur="equip",filter="";
+KEYS.forEach(k=>data[k]={rows:[],eol:SCHEMA[k].eol,hdr:null});
+const $=s=>document.querySelector(s);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+/* ---- CSV ---- */
+function parseCSV(t){t=t.replace(/^\uFEFF/,"");const out=[];let r=[],f="",q=false;
+ for(let i=0;i<t.length;i++){const c=t[i];
+  if(q){if(c=='"'){if(t[i+1]=='"'){f+='"';i++}else q=false}else f+=c}
+  else if(c=='"')q=true;else if(c==","){r.push(f);f=""}
+  else if(c=="\n"||c=="\r"){if(c=="\r"&&t[i+1]=="\n")i++;r.push(f);out.push(r);r=[];f=""}
+  else f+=c}
+ if(f!==""||r.length){r.push(f);out.push(r)}
+ return out.filter(x=>!(x.length==1&&x[0]===""))}
+const q1=v=>/[",\r\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;
+function toCSV(k){const s=SCHEMA[k],d=data[k];const hdr=d.hdr||s.cols.map(c=>c.n);
+ return [hdr.join(","),...d.rows.map(r=>s.cols.map(c=>q1(r[c.n]??"")).join(","))].join(d.eol)+d.eol}
+function detect(hdr,name){const h=hdr.map(x=>x.trim());
+ for(const k of KEYS){const n=SCHEMA[k].cols.map(c=>c.n);if(n.length==h.length&&n.every((x,i)=>x==h[i]))return k}
+ let best=null,sc=0;for(const k of KEYS){const n=SCHEMA[k].cols.map(c=>c.n),m=n.filter(x=>h.includes(x)).length;if(m>sc){sc=m;best=k}}
+ return sc>=2?best:null}
+async function importFiles(files){const msgs=[];
+ for(const f of files){const rows=parseCSV(await f.text());if(!rows.length){msgs.push(f.name+": empty");continue}
+  const k=detect(rows[0],f.name);if(!k){msgs.push(f.name+": header not recognised");continue}
+  const s=SCHEMA[k],h=rows[0].map(x=>x.trim());const txt=await f.text();
+  data[k]={rows:rows.slice(1).map(r=>{const o={};s.cols.forEach(c=>o[c.n]=(r[h.indexOf(c.n)]??"").trim());return o}),
+   eol:txt.includes("\r\n")?"\r\n":"\n",hdr:rows[0]};
+  msgs.push(f.name+" → "+s.label+" ("+data[k].rows.length+" rows)");cur=k}
+ save();render();$("#stat").textContent=msgs.join("   ")}
+
+/* ---- validation ---- */
+const KW=[[/helm/,["Head"]],[/shoulder/,["Shoulder"]],[/glove|gauntlet|hand_/,["Gloves"]],[/boot|foot|feet/,["Feet"]],[/belt/,["Belt","Waist"]],[/pant|legguard|_leg_/,["Pants","Leg"]],[/robe|chest|tunic/,["Chest","Pants","Leg"]]];
+const CANON={Waist:"Belt",Leg:"Pants"};
+function check(k,r,ctx){const s=SCHEMA[k],m=[];let lvl="";
+ const bad=t=>{m.push(t);lvl="e"},warn=t=>{m.push(t);if(!lvl)lvl="w"};
+ s.cols.forEach(c=>{const v=r[c.n]??"";if(c.t=="n"&&v!==""&&!/^\d+$/.test(v))bad(c.n+" must be a whole number");
+  if(c.t=="f"&&v!==""&&isNaN(+v))bad(c.n+" must be a number")});
+ const idc=s.cols[0].n;if(!(r[idc]||"").trim())bad(idc+" is required");
+ const req={equip:["Slot","Model"],mats:["Model","TextureType","Texture"],wmod:["Model1Path"],wtex:["TextureType","TexturePath"],cmod:["CreatureModelPath"],ctex:["TextureType","TexturePath"],helm:["Model"]}[k]||[];
+ req.forEach(n=>{if(!(r[n]||"").trim())bad(n+" is empty")});
+ s.cols.forEach(c=>{if(/Path$|^Texture$|^Model$/.test(c.n)&&(r[c.n]||"").includes("/"))warn(c.n+" uses '/', the client expects '\\'")});
+ ["Geosets","Geoset","Geoset1","Geoset2","Geoset1Offhand","Geoset2Offhand"].forEach(n=>{const v=r[n];if(v&&!/^\d+(,\d+)*$/.test(v.replace(/\s/g,"")))bad(n+" must be numbers separated by commas")});
+ if(k=="equip"&&r.Model&&r.Slot){const mod=r.Model.toLowerCase();for(const[re,ok]of KW)if(re.test(mod)){if(!ok.includes(r.Slot))warn("Model looks like "+ok[0]+" but Slot is "+r.Slot+" (lookups are by slot)");break}}
+ if(k=="wmod"&&r.AutoMirror&&r.AutoMirror!="1")bad("AutoMirror is empty or 1");
+ if(s.ref){const[pk,pc]=s.ref;if(r[idc]&&!ctx.ids[pk].has(r[idc].trim()))warn("No row with this id in "+SCHEMA[pk].label)}
+ const key=k=="equip"?[r.DisplayID,CANON[r.Slot]||r.Slot,r.Side,r.Layer].join("|"):k=="wmod"||k=="cmod"?r[idc]:null;
+ if(key&&ctx.dup[k][key]>1)warn(k=="equip"?"Another row has the same display id, slot, side and layer":"Duplicate id");
+ return{lvl,msg:m.join("; ")}}
+function context(){const ids={},dup={};
+ KEYS.forEach(k=>{const idc=SCHEMA[k].cols[0].n;ids[k]=new Set(data[k].rows.map(r=>(r[idc]||"").trim()));dup[k]={};
+  data[k].rows.forEach(r=>{const key=k=="equip"?[r.DisplayID,CANON[r.Slot]||r.Slot,r.Side,r.Layer].join("|"):r[idc];dup[k][key]=(dup[k][key]||0)+1})});
+ return{ids,dup}}
+
+/* ---- UI ---- */
+function nav(){const ctx=context();let h="",lastG="";
+ for(const k of KEYS){const s=SCHEMA[k];if(s.g!=lastG){h+='<div class="grp">'+s.g+"</div>";lastG=s.g}
+  let e=0,w=0;data[k].rows.forEach(r=>{const x=check(k,r,ctx).lvl;if(x=="e")e++;else if(x=="w")w++});
+  h+='<button class="nav" data-k="'+k+'" aria-current="'+(k==cur)+'">'+s.label+'<span class="n">'+data[k].rows.length+'</span>'+(e?'<span class="bd e" title="errors">'+e+"</span>":w?'<span class="bd" title="warnings">'+w+"</span>":"")+"</button>"}
+ $("#nav").innerHTML=h;
+ $("#nav").querySelectorAll(".nav").forEach(b=>b.onclick=()=>{cur=b.dataset.k;filter="";$("#q").value="";render()})}
+function render(){const s=SCHEMA[cur],d=data[cur];
+ $("#title").textContent=s.label;$("#fname").textContent=s.file;$("#hint").textContent=s.hint;
+ let dl="";s.cols.forEach(c=>{if(c.o)dl+='<datalist id="dl-'+c.n+'">'+c.o.map(o=>'<option value="'+esc(o)+'">').join("")+"</datalist>"});
+ const ctx=context(),f=filter.toLowerCase();let body="",shown=0;
+ d.rows.forEach((r,i)=>{if(f&&!s.cols.some(c=>(r[c.n]||"").toLowerCase().includes(f)))return;shown++;
+  const v=check(cur,r,ctx);
+  body+='<tr data-i="'+i+'" class="'+v.lvl+'"><td class="g" title="'+esc(v.msg||"No problems found")+'">'+(i+1)+"</td>"+
+   s.cols.map(c=>'<td><input data-c="'+c.n+'" value="'+esc(r[c.n]??"")+'" style="width:'+c.w+'px"'+(c.o?' list="dl-'+c.n+'"':"")+(c.t=="n"?' inputmode="numeric"':"")+' aria-label="'+c.n+' of row '+(i+1)+'"></td>').join("")+
+   '<td class="act"><button title="Duplicate row" data-a="dup">⧉</button><button class="x" title="Delete row" data-a="del">✕</button></td><td class="msg">'+esc(v.msg)+"</td></tr>"});
+ $("#wrap").innerHTML=d.rows.length?dl+"<table><thead><tr><th></th>"+s.cols.map(c=>"<th>"+c.n+"</th>").join("")+"<th></th><th>Check</th></tr></thead><tbody>"+body+"</tbody></table>":
+  '<div class="empty"><p><b>No rows yet.</b></p><p>Import <span class="mono">'+s.file+'</span> (or drop it on this window) to edit what you have, or press Add row to start a new file.</p></div>';
+ $("#stat").textContent=d.rows.length+" rows"+(filter?" ("+shown+" shown)":"");nav()}
+$("#wrap").addEventListener("input",e=>{const t=e.target;if(!t.dataset.c)return;const tr=t.closest("tr"),r=data[cur].rows[+tr.dataset.i];
+ r[t.dataset.c]=t.value;const v=check(cur,r,context());tr.className=v.lvl;tr.querySelector(".g").title=v.msg||"No problems found";tr.querySelector(".msg").textContent=v.msg;save();nav()});
+$("#wrap").addEventListener("click",e=>{const b=e.target.closest("button[data-a]");if(!b)return;const i=+b.closest("tr").dataset.i,rows=data[cur].rows;
+ if(b.dataset.a=="del")rows.splice(i,1);else rows.splice(i+1,0,{...rows[i]});save();render()});
+$("#add").onclick=()=>{const s=SCHEMA[cur],rows=data[cur].rows,last=rows[rows.length-1],r={};
+ s.cols.forEach((c,j)=>r[c.n]=c.d||"");if(last&&s.ref)r[s.cols[0].n]=last[s.cols[0].n];
+ else if(last&&/^\d+$/.test(last[s.cols[0].n]||""))r[s.cols[0].n]=String(+last[s.cols[0].n]+1);
+ rows.push(r);save();filter="";$("#q").value="";render();const w=$("#wrap");w.scrollTop=w.scrollHeight;
+ const ins=w.querySelectorAll("tbody tr:last-child input");(ins[0]||{focus(){}}).focus()};
+$("#sort").onclick=()=>{const n=SCHEMA[cur].cols[0];data[cur].rows.sort((a,b)=>(+a[n.n]||0)-(+b[n.n]||0)||String(a[n.n]).localeCompare(b[n.n]));save();render()};
+$("#clr").onclick=()=>{if(data[cur].rows.length&&confirm("Remove every row of "+SCHEMA[cur].label+"?")){data[cur].rows=[];save();render()}};
+$("#q").oninput=e=>{filter=e.target.value;render()};
+function dl(k){const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([toCSV(k)],{type:"text/csv"}));a.download=SCHEMA[k].file;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}
+$("#exp").onclick=()=>dl(cur);
+$("#expAll").onclick=()=>{KEYS.filter(k=>data[k].rows.length).forEach((k,i)=>setTimeout(()=>dl(k),i*350))};
+$("#imp").onchange=e=>{importFiles([...e.target.files]);e.target.value=""};
+$("#theme").onclick=()=>{const r=document.documentElement,dark=getComputedStyle(r).getPropertyValue("--bg").trim()=="#10141b";r.dataset.theme=dark?"light":"dark";try{localStorage.setItem("wxl-theme",r.dataset.theme)}catch(_){}};
+let dragN=0;
+addEventListener("dragenter",e=>{if(e.dataTransfer&&[...e.dataTransfer.types].includes("Files")){dragN++;document.body.classList.add("dragging")}});
+addEventListener("dragleave",()=>{if(--dragN<=0){dragN=0;document.body.classList.remove("dragging")}});
+addEventListener("dragover",e=>e.preventDefault());
+addEventListener("drop",e=>{e.preventDefault();dragN=0;document.body.classList.remove("dragging");if(e.dataTransfer.files.length)importFiles([...e.dataTransfer.files])});
+function save(){try{localStorage.setItem("wxl-csv-editor",JSON.stringify(data))}catch(_){}}
+try{const t=localStorage.getItem("wxl-theme");if(t)document.documentElement.dataset.theme=t;const s=localStorage.getItem("wxl-csv-editor");if(s){const o=JSON.parse(s);KEYS.forEach(k=>{if(o[k]&&Array.isArray(o[k].rows))data[k]=o[k]})}}catch(_){}
+render();
+</script>
+</body>
+</html>

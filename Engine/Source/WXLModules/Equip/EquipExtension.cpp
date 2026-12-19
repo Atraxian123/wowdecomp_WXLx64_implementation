@@ -1789,15 +1789,15 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         return true;
     }
 
-    static void ApplyDirectAppearance(void* rctx, const std::vector<AttachEntry>& entries, const AttachEntry& head,
-                                      const char* phase)
+    // Textures of a direct instance: a "<type>=<blp>|<type>=<blp>" spec -> ReplaceTexture per declared type, first row of a type wins.
+    // Shared by armor (ApplyDirectAppearance), held weapons (ApplyDirectWeapon) and, in its own module, creatures.
+    static void ApplyDirectMaterials(void* rctx, const char* spec, const char* phase)
     {
         if (!rctx) return;
 
-        // 1. textures, by declared type
         uint32_t doneTypes[16] = {};
         uint32_t nDone = 0;
-        const char* part = head.matTexBuf;
+        const char* part = spec;
         while (part && *part)
         {
             const char* end = part;
@@ -1841,6 +1841,16 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
             if (!*end) break;
             part = end + 1;
         }
+
+    }
+
+    static void ApplyDirectAppearance(void* rctx, const std::vector<AttachEntry>& entries, const AttachEntry& head,
+                                      const char* phase)
+    {
+        if (!rctx) return;
+
+        // 1. textures, by declared type
+        ApplyDirectMaterials(rctx, head.matTexBuf, phase);
 
         // 2. geosets: the union of the filters of every entry of this group
         GeosetFilter merged = {};
@@ -3704,10 +3714,59 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
 
     // A held item was attached or removed. Only the offhand needs work here: everything else the client attaches
     // from the record (or from the resolver below) is already correct.
+    // [Weapons] RenderMode=Direct: AddHandItem attached the REAL model (the resolver above answered its file name). What the baked path
+    // writes into a copy, this puts on the instance: the sidecar's texture rows per declared type (ReplaceTexture) and its geoset filter
+    // (per-instance section visibility). Returns false when the display is not a direct one, so the baked handlers run as before.
+    static bool ApplyDirectWeapon(const ev::HandItemAttachedArgs& a)
+    {
+        constexpr uint32_t kInvSlotOffHand = 16;
+        constexpr int32_t  kAttachHandLeft = 2;
+
+        WxlWeaponDirectSpec spec;
+        if (!wxl::scripts::weaponextension::WeaponGetDirectSpec(a.displayId, a.invSlot, &spec)) return false;
+
+        // Forget whatever this character's off-hand point was flagged for (same rule as HandleOffhandWeaponOverride): an old
+        // instance address may be recycled for an unrelated model.
+        if (a.invSlot == kInvSlotOffHand)
+        {
+            const auto it = g_offhandMirrorBySubObj.find(a.model);
+            if (it != g_offhandMirrorBySubObj.end()) { it->second.rctx[0] = nullptr; it->second.rctx[1] = nullptr; }
+        }
+
+        void* rctx = FindAttachedChildByNameGuarded(a.model, static_cast<uint32_t>(a.attachLink), spec.modelPath);
+        if (!rctx)
+        {
+            EquipLog("  ApplyDirectWeapon: displayId=%u slot=%u: no attached instance of '%s' at attach point %d", a.displayId,
+                     a.invSlot, spec.modelPath, a.attachLink);
+            return true; // the real model was requested for this display: the baked off-hand handler has nothing to work on
+        }
+
+        ApplyDirectMaterials(rctx, spec.materials, "HandItem");
+        if (spec.geoCount > 0)
+        {
+            eng::SetGeosetVisible(rctx, 0, 0xFFFF, false);
+            for (uint32_t i = 0; i < spec.geoCount; ++i)
+                eng::SetGeosetVisible(rctx, spec.geoIds[i], spec.geoIds[i], true);
+            EquipLog("  HandItem Direct: geosets shown=%u [%u %u %u %u], every other section of the instance hidden", spec.geoCount,
+                     spec.geoIds[0], spec.geoCount > 1 ? spec.geoIds[1] : 0, spec.geoCount > 2 ? spec.geoIds[2] : 0,
+                     spec.geoCount > 3 ? spec.geoIds[3] : 0);
+        }
+
+        // A mirrored off hand is flipped at render time (palette mirror), exactly as for a baked model that was not mirrored geometrically.
+        if (a.invSlot == kInvSlotOffHand && spec.mirror && !a.sheathed && a.attachLink == kAttachHandLeft)
+            g_offhandMirrorBySubObj[a.model].rctx[0] = rctx;
+
+        EquipLog("  ApplyDirectWeapon: displayId=%u slot=%u link=%d instance=%p '%s' (mirror=%u)", a.displayId, a.invSlot, a.attachLink,
+                 rctx, spec.modelPath, spec.mirror);
+        return true;
+    }
+
     void EquipExtension::OnHandItemAttached(const ev::HandItemAttachedArgs& a)
     {
         constexpr uint32_t kInvSlotOffHand = 16;
         constexpr int32_t  kAttachHandLeft = 2; // GEOCOMPONENTLINKS: 0 shield, 1 right hand, 2 left hand
+
+        if (a.model && !a.removed && a.attachLink >= 0 && a.displayId != 0 && ApplyDirectWeapon(a)) return;
 
         if (a.invSlot != kInvSlotOffHand || !a.model) return;
 
@@ -3753,6 +3812,24 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
 
             const bool isOffhand = (invSlot == kEquipSlotOffHand);
             char vkey[280] = {};
+
+            // [Weapons] RenderMode=Direct: the client loads the REAL model; OnHandItemAttached then puts the sidecar's textures and
+            // geoset filter on the attached instance (ApplyDirectWeapon). Nothing is baked for this display.
+            {
+                WxlWeaponDirectSpec direct;
+                if (wxl::scripts::weaponextension::WeaponGetDirectSpec(displayId, invSlot, &direct))
+                {
+                    const char* name = direct.modelPath;
+                    for (const char* p = direct.modelPath; *p; ++p)
+                        if (*p == '\\' || *p == '/')
+                            name = p + 1;
+                    std::strncpy(out, name, outSz - 1);
+                    out[outSz - 1] = '\0';
+                    EquipLog("[HANDITEM] displayId=%u slot=%u: Direct, Model1 <- real '%s' (sidecar path '%s')", displayId, invSlot,
+                             out, direct.modelPath);
+                    return true;
+                }
+            }
 
             // Column 0 == Model1/Model1Path: the only column AddHandItem reads from the record.
             // Offhand: prefer an explicit offhand model (Model1OffhandPath). A displayId with no offhand row is

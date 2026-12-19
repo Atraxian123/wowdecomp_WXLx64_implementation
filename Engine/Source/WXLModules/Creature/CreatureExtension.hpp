@@ -51,6 +51,9 @@ namespace wxl::scripts::creatureextension
         // eager or lazy, with no shared-row corruption risk and no model-instance-cache collision
         // between displayIds sharing one model file.
         void OnModelLoadPre(const wxl::events::ModelLoadArgs& a);
+
+        /// [Creatures] RenderMode=Direct: puts the sidecar's textures and geoset filter on the new instance.
+        void OnCreatureModelBuilt(const wxl::events::CreatureModelBuiltArgs& a);
     };
 
     /// Constructs the extension so its handlers bind to the event bus. Called once from wxl::equip::Init().

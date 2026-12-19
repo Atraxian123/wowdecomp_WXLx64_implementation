@@ -37,6 +37,7 @@ using wxl::scripts::equipextension::VPathPopulateGlobal;
 using wxl::scripts::equipextension::VPathRegisterLazyResolver;
 using wxl::scripts::equipextension::VPathDecodeGlobalVirtualKey;
 using wxl::scripts::equipextension::WxlIniGetBool;
+using wxl::scripts::equipextension::WxlIniGetString;
 
 namespace wxl::scripts::creatureextension
 {
@@ -470,10 +471,58 @@ namespace wxl::scripts::creatureextension
     // CreatureLazyResolve (lazy, one displayId at a time, on demand) so the bake logic only exists
     // once. Assumes the sidecar tables are already populated -- both current callers route through
     // LoadCreatureSidecar first.
+    // [Creatures] RenderMode in WXLSetup.ini (default Baked). Direct = a sidecar creature is drawn from its REAL model: the virtual name that
+    // CreatureModelData names for it is served with the model's own, unmodified bytes (nothing is patched), and the texture rows
+    // (ReplaceTexture per declared type) and the geoset filter (per-instance section visibility) are applied to every instance when
+    // the client has built it (OnCreatureModelBuilt). Anything else (and 0 / 1) is read as Baked / Direct, like [Equip] RenderMode.
+    static bool CreaturesRenderModeDirect() noexcept
+    {
+        static const bool s_value = []() noexcept
+        {
+            char mode[32] = {};
+            if (!WxlIniGetString("Creatures", "RenderMode", mode, sizeof(mode)) || !mode[0]) return false;
+            return _strnicmp(mode, "Direct", 6) == 0 || mode[0] == '1';
+        }();
+        return s_value;
+    }
+
+    // True when displayId is drawn directly: Direct mode, a core with the per-instance appearance API, something to change, and a model
+    // that WXLHelmOffsets.csv does not offset/scale (that lives only in baked bytes). Needs the sidecar tables loaded.
+    static bool CreatureDrawnDirect(uint32_t displayId) noexcept
+    {
+        if (!CreaturesRenderModeDirect()) return false;
+        const WxlApi* api = wxl::module::Api();
+        if (!api || !WXL_API_HAS(api, vpathModelNeedsBake) || !api->bindTextureType || !api->setGeosetVisible ||
+            !api->vpathModelNeedsBake || !api->loadTexture)
+            return false;
+
+        auto pathIt = g_sidecarCreatureModelPath.find(displayId);
+        if (pathIt == g_sidecarCreatureModelPath.end() || pathIt->second.empty()) return false;
+        if (api->vpathModelNeedsBake(pathIt->second.c_str())) return false;
+
+        auto texIt = g_sidecarCreatureTextures.find(displayId);
+        auto geoIt = g_sidecarCreatureGeoset.find(displayId);
+        return (texIt != g_sidecarCreatureTextures.end() && !texIt->second.empty()) ||
+               (geoIt != g_sidecarCreatureGeoset.end() && geoIt->second.count > 0);
+    }
+
     static bool BakeCreatureDisplay(uint32_t displayId)
     {
         auto pathIt = g_sidecarCreatureModelPath.find(displayId);
         if (pathIt == g_sidecarCreatureModelPath.end() || pathIt->second.empty()) return false;
+
+        if (CreatureDrawnDirect(displayId))
+        {
+            // The name CreatureModelData carries must still resolve to a model, so it is served with the real file's bytes
+            // as they are (forceBake: no texture, no spec, no geoset filter = nothing to change, yet register it). The
+            // per-instance appearance is applied by OnCreatureModelBuilt.
+            char vModelPath[280] = {};
+            const bool registered = VPathPopulateGlobal(pathIt->second.c_str(), displayId, nullptr, nullptr, nullptr, 0,
+                                                        true, vModelPath, sizeof(vModelPath), "Creature", true);
+            CreatureLog("  direct: display=%u real='%s' served unmodified as vpath='%s' registered=%d", displayId,
+                        pathIt->second.c_str(), vModelPath, registered ? 1 : 0);
+            return registered && vModelPath[0];
+        }
 
         char matSpec[2048] = {};
         BuildCreatureMaterialPatchSpec(matSpec, sizeof(matSpec), displayId);
@@ -572,6 +621,7 @@ namespace wxl::scripts::creatureextension
         // constructor runs on the file-scope global at DLL static-init time (DllMain), before the
         // client's own archive/file-I/O subsystems are guaranteed up.
         on<&CreatureExtension::OnModelLoadPre>(ev::Event::OnModelLoadPre);
+        on<&CreatureExtension::OnCreatureModelBuilt>(ev::Event::OnCreatureModelBuilt);
 
         // Cheap (one vector push_back, no I/O) so it's safe here regardless of engine subsystem init
         // order -- see VPathRegisterLazyResolver's doc comment in VirtualPath.hpp. Registered
@@ -590,6 +640,52 @@ namespace wxl::scripts::creatureextension
         LoadCreatureSidecar(); // no-op after the first call; runs PreregisterSidecarCreatures at its end
     }
 
+
+    // [Creatures] RenderMode=Direct: a unit's (or mount's) model was built for displayId. Puts the sidecar's textures and geoset filter on THIS
+    // instance, the way the baked path wrote them into a per-display copy. The engine queues both until the model has loaded.
+    void CreatureExtension::OnCreatureModelBuilt(const ev::CreatureModelBuiltArgs& a)
+    {
+        if (!a.model || a.displayId == 0 || !CreaturesRenderModeDirect()) return;
+        LoadCreatureSidecar(); // no-op after the first call
+        if (!CreatureDrawnDirect(a.displayId)) return;
+
+        const WxlApi* api = wxl::module::Api();
+
+        uint32_t doneTypes[16] = {};
+        uint32_t nDone = 0;
+        auto texIt = g_sidecarCreatureTextures.find(a.displayId);
+        if (texIt != g_sidecarCreatureTextures.end())
+        {
+            for (const SidecarCreatureTextureEntry& e : texIt->second)
+            {
+                if (e.textureType == static_cast<uint32_t>(-1) || !e.texturePath[0]) continue;
+                bool seen = false; // first row of a type wins, as in the bake
+                for (uint32_t k = 0; k < nDone; ++k) if (doneTypes[k] == e.textureType) { seen = true; break; }
+                if (seen || nDone >= 16) continue;
+                doneTypes[nDone++] = e.textureType;
+
+                void* tex = api->loadTexture(e.texturePath);
+                if (!tex)
+                {
+                    CreatureLog("  direct: display=%u textureType=%u '%s' failed to load, left as the model has it", a.displayId,
+                                e.textureType, e.texturePath);
+                    continue;
+                }
+                api->bindTextureType(a.model, e.textureType, tex);
+                CreatureLog("  direct: display=%u instance=%p textureType=%u -> '%s'", a.displayId, a.model, e.textureType, e.texturePath);
+            }
+        }
+
+        auto geoIt = g_sidecarCreatureGeoset.find(a.displayId);
+        if (geoIt != g_sidecarCreatureGeoset.end() && geoIt->second.count > 0)
+        {
+            api->setGeosetVisible(a.model, 0, 0xFFFF, 0);
+            for (uint32_t i = 0; i < geoIt->second.count; ++i)
+                api->setGeosetVisible(a.model, geoIt->second.ids[i], geoIt->second.ids[i], 1);
+            CreatureLog("  direct: display=%u instance=%p geosets shown=%u, every other section of the instance hidden", a.displayId,
+                        a.model, geoIt->second.count);
+        }
+    }
 
     void Create()
     {

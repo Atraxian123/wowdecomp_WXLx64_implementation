@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "wxl_module.hpp"
+
 namespace wxl::scripts::weaponextension
 {
     /// The virtual path of a baked weapon model for (displayId, column); false when there is none.
@@ -21,4 +23,8 @@ namespace wxl::scripts::weaponextension
 
     /// [Weapons] GeometricMirror: whether off-hand models are mirrored in their bytes (then the render-time mirror must not run).
     bool WeaponMirrorIsGeometric();
+
+    /// [Weapons] RenderMode=Direct: the real model plus the textures / geosets to apply to its instance, for a held item of
+    /// (displayId, invSlot 15/16/17). false = this display stays on the baked or stock path.
+    bool WeaponGetDirectSpec(uint32_t displayId, uint32_t invSlot, WxlWeaponDirectSpec* out);
 }

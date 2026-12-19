@@ -36,6 +36,7 @@ using wxl::scripts::equipextension::VPathPopulateGlobal;
 using wxl::scripts::equipextension::VPathRegisterLazyResolver;
 using wxl::scripts::equipextension::VPathDecodeGlobalVirtualKey;
 using wxl::scripts::equipextension::WxlIniGetBool;
+using wxl::scripts::equipextension::WxlIniGetString;
 
 namespace wxl::scripts::weaponextension
 {
@@ -952,6 +953,75 @@ namespace wxl::scripts::weaponextension
     }
 
 
+    // [Weapons] RenderMode in WXLSetup.ini (default Baked): Direct = a sidecar weapon is drawn from its real, shared model and its
+    // textures / geoset filter are applied to the instance (Equip module, OnHandItemAttached), nothing is baked. Anything else
+    // (and 0 / 1) is read as Baked / Direct, like [Equip] RenderMode.
+    static bool WeaponsRenderModeDirect() noexcept
+    {
+        static const bool s_value = []() noexcept
+        {
+            char mode[32] = {};
+            if (!WxlIniGetString("Weapons", "RenderMode", mode, sizeof(mode)) || !mode[0]) return false;
+            return _strnicmp(mode, "Direct", 6) == 0 || mode[0] == '1';
+        }();
+        return s_value;
+    }
+
+    // Does not load the sidecar: PreregisterSidecarWeapons calls it from inside LoadWeaponSidecar.
+    static bool BuildWeaponDirectSpec(uint32_t displayId, uint32_t invSlot, WxlWeaponDirectSpec* out)
+    {
+        constexpr uint32_t kSlotOffHand = 16;
+        if (!out || !WeaponsRenderModeDirect()) return false;
+
+        const WxlApi* api = wxl::module::Api();
+        if (!api || !WXL_API_HAS(api, vpathModelNeedsBake) || !api->bindTextureType || !api->setGeosetVisible ||
+            !api->vpathModelNeedsBake || !api->loadTexture)
+            return false; // a core without the per-instance appearance API: stays baked
+
+        auto pathIt = g_sidecarWeaponModelPath.find(displayId);
+        if (pathIt == g_sidecarWeaponModelPath.end()) return false;
+        const WeaponModelPaths& row = pathIt->second;
+        if (!row.path[1].empty()) return false; // a Model2 column is attached by the baked off-hand handler only
+
+        auto geoIt = g_sidecarWeaponGeoset.find(displayId);
+        const std::string* real = &row.path[0];
+        const WeaponGeosetSpec* geo = geoIt != g_sidecarWeaponGeoset.end() ? &geoIt->second.spec[0] : nullptr;
+        bool mirror = false;
+        if (invSlot == kSlotOffHand)
+        {
+            if (!row.offhandPath[0].empty())
+            {
+                real = &row.offhandPath[0];
+                geo = geoIt != g_sidecarWeaponGeoset.end() ? &geoIt->second.offhandSpec[0] : nullptr;
+            }
+            mirror = row.mirrorOffhand;
+            if (mirror && GeometricMirror()) return false; // the mirror is written into the baked bytes
+        }
+        if (real->empty()) return false;
+        if (api->vpathModelNeedsBake(real->c_str())) return false; // WXLHelmOffsets.csv offset/scale lives in the baked bytes
+
+        // Materials of column 0. An off hand with no rows of its own for the off-hand model uses the display's rows, as the bake does.
+        BuildWeaponMaterialPatchSpec(out->materials, sizeof(out->materials), displayId, 0);
+        out->geoCount = 0;
+        if (geo && geo->count > 0)
+        {
+            out->geoCount = geo->count < 16u ? geo->count : 16u;
+            for (uint32_t i = 0; i < out->geoCount; ++i) out->geoIds[i] = geo->ids[i];
+        }
+        // Same rule as the bake: nothing to change = nothing to do, the stock path stays.
+        if (!out->materials[0] && out->geoCount == 0 && !mirror) return false;
+
+        CopyString(out->modelPath, sizeof(out->modelPath), real->c_str());
+        out->mirror = mirror ? 1u : 0u;
+        return true;
+    }
+
+    bool WeaponGetDirectSpec(uint32_t displayId, uint32_t invSlot, WxlWeaponDirectSpec* out)
+    {
+        LoadWeaponSidecar(); // no-op after the first call; guards against this being called before OnModelLoadPre ever fired
+        return BuildWeaponDirectSpec(displayId, invSlot, out);
+    }
+
     // Walks every displayId listed in WXLWeaponModels.csv and bakes both of its columns (whichever
     // are non-empty and have a matching texture row and/or geoset filter -- see BakeWeaponDisplay)
     // into the process-lifetime override table under the exact virtual .m2 names ItemModelData.dbc's
@@ -979,6 +1049,11 @@ namespace wxl::scripts::weaponextension
             for (uint32_t col = 0; col < 2; ++col)
             {
                 if (paths.path[col].empty()) continue;
+                if (col == 0)
+                {
+                    WxlWeaponDirectSpec direct;
+                    if (BuildWeaponDirectSpec(displayId, 15, &direct)) continue; // [Weapons] RenderMode=Direct: drawn from the real model
+                }
                 if (BakeWeaponDisplay(displayId, col)) ++registeredCount;
                 // Deliberately NOT eager-baking offhand here: BakeWeaponDisplayOffhand now bakes
                 // under its own distinct key (see its doc comment -- the old shared-key mainhand-

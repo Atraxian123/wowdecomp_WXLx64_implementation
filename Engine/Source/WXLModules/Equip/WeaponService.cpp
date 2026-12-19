@@ -51,4 +51,10 @@ namespace wxl::scripts::weaponextension
         const WxlWeaponService* s = Service();
         return s && s->mirrorIsGeometric && s->mirrorIsGeometric() != 0;
     }
+
+    bool WeaponGetDirectSpec(uint32_t displayId, uint32_t invSlot, WxlWeaponDirectSpec* out)
+    {
+        const WxlWeaponService* s = Service();
+        return s && out && s->getDirectSpec && s->getDirectSpec(displayId, invSlot, out) != 0;
+    }
 }

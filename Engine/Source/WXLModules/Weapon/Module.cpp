@@ -25,9 +25,13 @@ namespace
         return ok ? 1 : 0;
     }
     int ServiceMirrorIsGeometric() { return wxl::scripts::weaponextension::WeaponMirrorIsGeometric() ? 1 : 0; }
+    int ServiceGetDirectSpec(uint32_t displayId, uint32_t invSlot, WxlWeaponDirectSpec* out)
+    {
+        return wxl::scripts::weaponextension::WeaponGetDirectSpec(displayId, invSlot, out) ? 1 : 0;
+    }
 
     const WxlWeaponService g_service = { sizeof(WxlWeaponService), &ServiceGetVirtualPath, &ServiceGetOffhandVirtualPath,
-                                         &ServiceMirrorIsGeometric };
+                                         &ServiceMirrorIsGeometric, &ServiceGetDirectSpec };
 }
 
 WXL_MODULE_API int WxlModuleInit(const WxlApi* api, WxlModuleInfo* info)

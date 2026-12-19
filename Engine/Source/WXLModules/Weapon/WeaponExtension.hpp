@@ -111,6 +111,15 @@ namespace wxl::scripts::weaponextension
      */
     bool WeaponGetVirtualPath(uint32_t displayId, uint32_t column, char* out, size_t outSz);
 
+    /**
+     * @brief [Weapons] RenderMode=Direct: what a held weapon needs when it is drawn from its REAL model instead of a baked
+     *        virtual copy. Column 0 only (the one AddHandItem reads); a display with a Model2 column, a model that
+     *        WXLHelmOffsets.csv offsets/scales, a geometrically mirrored off hand ([Weapons] GeometricMirror=1) or nothing to
+     *        change (no texture row, no geoset filter) stays on the baked / stock path (returns false).
+     * @param invSlot 15 main hand, 16 off hand, 17 ranged.
+     */
+    bool WeaponGetDirectSpec(uint32_t displayId, uint32_t invSlot, WxlWeaponDirectSpec* out);
+
     /// Constructs the extension so its handlers bind to the event bus. Called once from wxl::equip::Init().
     void Create();
 }
