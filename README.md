@@ -140,6 +140,8 @@ CsvOnly=0         ; 1 = ignore what ItemDisplayInfo.dbc carries for extended equ
 
 [Weapons]
 GeometricMirror=0 ; 1 = bake the off-hand mirror into the model instead of mirroring the bone palette
+CsvOnly=0         ; 1 = a weapon display with a row in WXLWeaponModels.csv is owned by the sidecar alone: the ItemDisplayInfo record's own ModelTexture is left out of the
+                  ;     attach (the CSV's texture rows decide) and DBC-authored virtual model names are not baked on demand. Displays with no row are drawn as stock.
 ```
 
 ### Item and creature physics (`wxl_physics`)

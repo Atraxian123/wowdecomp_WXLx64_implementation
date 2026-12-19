@@ -7,7 +7,11 @@ namespace wxl::hooks
     {
         HandItemModelResolver g_resolver = nullptr;
         MirroredModelQuery g_mirrorQuery = nullptr;
+        bool g_ignoreRecordTexture = false;
     }
+
+    void SetHandItemIgnoresRecordTexture(bool ignore) { g_ignoreRecordTexture = ignore; }
+    bool HandItemIgnoresRecordTexture() { return g_ignoreRecordTexture; }
 
     void SetHandItemModelResolver(HandItemModelResolver fn)
     {
@@ -22,6 +26,7 @@ namespace wxl::hooks
         if (wxl::LogThrottle("handitem.called", 12, 500))
             wxl::LogCat("EVENT", "AddHandItem reached: displayId=%u slot=%u resolver=%s", displayId, invSlot,
                         g_resolver ? "installed" : "NOT INSTALLED");
+        g_ignoreRecordTexture = false;
         if (!g_resolver || !out || outSize == 0) return false;
         out[0] = '\0';
         return g_resolver(displayId, invSlot, out, outSize);

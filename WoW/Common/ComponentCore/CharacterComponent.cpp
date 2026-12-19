@@ -2328,10 +2328,16 @@ GEOCOMPONENTLINKS CCharacterComponent::AddHandItem(CM2Model* model, const ItemDi
     // Ask the resolver for its file name so the client loads that instead of the record's own Model1.
     // The record carries its own id, so no call-site stash is needed.
     const char* wxlModelName = displayRec->m_modelName[0];
+    const char* wxlModelTexture = displayRec->m_modelTexture[0];
     char wxlVirtualName[280];
     if (wxl::hooks::ResolveHandItemModel(static_cast<uint32_t>(displayRec->m_id), static_cast<uint32_t>(invSlot),
                                          wxlVirtualName, sizeof(wxlVirtualName))) {
         wxlModelName = wxlVirtualName;
+
+        // [Weapons] CsvOnly: the sidecar owns this display, so the record's own texture name is left out (the path ends up as for a record with none)
+        if (wxl::hooks::HandItemIgnoresRecordTexture()) {
+            wxlModelTexture = "";
+        }
     }
 
     strcpy(s_buffer, folder);
@@ -2339,7 +2345,7 @@ GEOCOMPONENTLINKS CCharacterComponent::AddHandItem(CM2Model* model, const ItemDi
     strcpy(s_pathEnd, s_buffer);
 
     strcpy(s_buffer, folder);
-    strcat(s_buffer, displayRec->m_modelTexture[0]);
+    strcat(s_buffer, wxlModelTexture);
     strcat(s_buffer, ".blp");
     strcpy(s_pathEnd2, s_buffer);
 

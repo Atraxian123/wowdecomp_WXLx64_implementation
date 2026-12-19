@@ -1009,8 +1009,19 @@ namespace wxl::scripts::weaponextension
     // actually matched, before BakeWeaponDisplay re-derives everything it bakes from the sidecar
     // tables (not from the decoded path itself), so a coincidental decode of an unrelated real
     // archive path can't smuggle in bytes for the wrong weapon.
+    // [Weapons] CsvOnly in WXLSetup.ini (default 0): see EquipExtension's HandItemResolverC. Here it stops the DBC from asking for a bake: a virtual
+    // model name that ItemModelData.dbc itself carries is not decoded on demand; only the sidecar rows bake a weapon (when the hand-item resolver asks).
+    static bool CsvOnly() noexcept
+    {
+        static const bool s_value = WxlIniGetBool("Weapons", "CsvOnly", false);
+        return s_value;
+    }
+
     static bool WeaponLazyResolve(const char* normVirtualPath)
     {
+        if (CsvOnly())
+            return false;
+
         LoadWeaponSidecar(); // no-op after the first call; must run before the sidecar tables are read
 
         char decodedPath[264] = {};

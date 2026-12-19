@@ -24,6 +24,11 @@ namespace wxl::hooks
     /// Called by AddHandItem before it builds the model path. false when no resolver is set or it declines.
     bool ResolveHandItemModel(uint32_t displayId, uint32_t invSlot, char* out, size_t outSize);
 
+    /// Set by the resolver's host when the display it just accepted is owned by the sidecar alone ([Weapons] CsvOnly): the record's own
+    /// ModelTexture is then not used. Reset by every ResolveHandItemModel; AddHandItem reads it right after the call.
+    void SetHandItemIgnoresRecordTexture(bool ignore);
+    bool HandItemIgnoresRecordTexture();
+
     /**
      * @brief Callback type: true when the given CM2Model instance is rendered with a mirrored (handedness-flipping)
      *        bone palette, so its triangle winding is reversed and the renderer must swap the cull direction.

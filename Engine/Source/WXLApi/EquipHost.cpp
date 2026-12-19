@@ -439,7 +439,9 @@ namespace wxl::api::equiphost
         bool HandItemTrampoline(uint32_t displayId, uint32_t invSlot, char* out, size_t outSize)
         {
             const WxlHandItemResolverFn fn = g_handResolver;
-            return fn && fn(displayId, invSlot, out, outSize) != 0;
+            const int result = fn ? fn(displayId, invSlot, out, outSize) : 0;
+            wxl::hooks::SetHandItemIgnoresRecordTexture(result == 2);       // 2: a replacement, and the record's ModelTexture is not used
+            return result != 0;
         }
 
         bool MirrorQueryTrampoline(const void* model)

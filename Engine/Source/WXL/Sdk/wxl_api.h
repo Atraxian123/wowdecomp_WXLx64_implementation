@@ -314,7 +314,8 @@ typedef struct WxlOutlineTracked
 } WxlOutlineTracked;
 
 /* The held-item model resolver: may replace the file name the client loads for a held weapon (a bare file name; the
- * client prepends its folder). 1 = out holds a replacement. */
+ * client prepends its folder). 1 = out holds a replacement. 2 = out holds a replacement and the ItemDisplayInfo record's own
+ * ModelTexture is not used either (the sidecar alone decides: [Weapons] CsvOnly). Appended: a core without it reads 2 as 1. */
 typedef int (*WxlHandItemResolverFn)(uint32_t displayId, uint32_t invSlot, char* out, size_t outSize);
 /* 1 when the instance is drawn with a mirrored (handedness-flipping) palette, so the renderer swaps the cull direction. */
 typedef int (*WxlMirroredModelQueryFn)(const void* model);

@@ -3504,9 +3504,19 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
     namespace
     {
         // The module API's hooks are C functions returning int.
+        // [Weapons] CsvOnly in WXLSetup.ini (default 0): a weapon display that has a WXLWeaponModels.csv row is owned by the sidecar alone. The
+        // resolver answers 2 for it, so the client leaves the ItemDisplayInfo record's own ModelTexture out of the attach (the CSV's texture rows
+        // decide), and the DBC-authored virtual model names are not baked on demand (WeaponLazyResolve). Displays with no row stay as stock.
+        bool WeaponsCsvOnly() noexcept
+        {
+            static const bool s_value = WxlIniGetBool("Weapons", "CsvOnly", false);
+            return s_value;
+        }
+
         int HandItemResolverC(uint32_t displayId, uint32_t invSlot, char* out, size_t outSize)
         {
-            return ResolveHandItemModelFile(displayId, invSlot, out, outSize) ? 1 : 0;
+            if (!ResolveHandItemModelFile(displayId, invSlot, out, outSize)) return 0;
+            return WeaponsCsvOnly() ? 2 : 1;
         }
 
         int MirroredModelQueryC(const void* model)

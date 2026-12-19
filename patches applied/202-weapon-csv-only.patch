@@ -1,0 +1,162 @@
+diff --git a/Engine/Source/WXL/HandItem.cpp b/Engine/Source/WXL/HandItem.cpp
+index 9d33ce8..ae7efac 100644
+--- a/Engine/Source/WXL/HandItem.cpp
++++ b/Engine/Source/WXL/HandItem.cpp
+@@ -7,8 +7,12 @@ namespace wxl::hooks
+     {
+         HandItemModelResolver g_resolver = nullptr;
+         MirroredModelQuery g_mirrorQuery = nullptr;
++        bool g_ignoreRecordTexture = false;
+     }
+ 
++    void SetHandItemIgnoresRecordTexture(bool ignore) { g_ignoreRecordTexture = ignore; }
++    bool HandItemIgnoresRecordTexture() { return g_ignoreRecordTexture; }
++
+     void SetHandItemModelResolver(HandItemModelResolver fn)
+     {
+         g_resolver = fn;
+@@ -22,6 +26,7 @@ namespace wxl::hooks
+         if (wxl::LogThrottle("handitem.called", 12, 500))
+             wxl::LogCat("EVENT", "AddHandItem reached: displayId=%u slot=%u resolver=%s", displayId, invSlot,
+                         g_resolver ? "installed" : "NOT INSTALLED");
++        g_ignoreRecordTexture = false;
+         if (!g_resolver || !out || outSize == 0) return false;
+         out[0] = '\0';
+         return g_resolver(displayId, invSlot, out, outSize);
+diff --git a/Engine/Source/WXL/HandItem.h b/Engine/Source/WXL/HandItem.h
+index 8edeeba..6e34c48 100644
+--- a/Engine/Source/WXL/HandItem.h
++++ b/Engine/Source/WXL/HandItem.h
+@@ -24,6 +24,11 @@ namespace wxl::hooks
+     /// Called by AddHandItem before it builds the model path. false when no resolver is set or it declines.
+     bool ResolveHandItemModel(uint32_t displayId, uint32_t invSlot, char* out, size_t outSize);
+ 
++    /// Set by the resolver's host when the display it just accepted is owned by the sidecar alone ([Weapons] CsvOnly): the record's own
++    /// ModelTexture is then not used. Reset by every ResolveHandItemModel; AddHandItem reads it right after the call.
++    void SetHandItemIgnoresRecordTexture(bool ignore);
++    bool HandItemIgnoresRecordTexture();
++
+     /**
+      * @brief Callback type: true when the given CM2Model instance is rendered with a mirrored (handedness-flipping)
+      *        bone palette, so its triangle winding is reversed and the renderer must swap the cull direction.
+diff --git a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+index ad6a89c..8e7c47a 100644
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -310,7 +310,8 @@ typedef struct WxlOutlineTracked
+ } WxlOutlineTracked;
+ 
+ /* The held-item model resolver: may replace the file name the client loads for a held weapon (a bare file name; the
+- * client prepends its folder). 1 = out holds a replacement. */
++ * client prepends its folder). 1 = out holds a replacement. 2 = out holds a replacement and the ItemDisplayInfo record's own
++ * ModelTexture is not used either (the sidecar alone decides: [Weapons] CsvOnly). Appended: a core without it reads 2 as 1. */
+ typedef int (*WxlHandItemResolverFn)(uint32_t displayId, uint32_t invSlot, char* out, size_t outSize);
+ /* 1 when the instance is drawn with a mirrored (handedness-flipping) palette, so the renderer swaps the cull direction. */
+ typedef int (*WxlMirroredModelQueryFn)(const void* model);
+diff --git a/Engine/Source/WXLApi/EquipHost.cpp b/Engine/Source/WXLApi/EquipHost.cpp
+index 4ab55fe..cf331be 100644
+--- a/Engine/Source/WXLApi/EquipHost.cpp
++++ b/Engine/Source/WXLApi/EquipHost.cpp
+@@ -438,7 +438,9 @@ namespace wxl::api::equiphost
+         bool HandItemTrampoline(uint32_t displayId, uint32_t invSlot, char* out, size_t outSize)
+         {
+             const WxlHandItemResolverFn fn = g_handResolver;
+-            return fn && fn(displayId, invSlot, out, outSize) != 0;
++            const int result = fn ? fn(displayId, invSlot, out, outSize) : 0;
++            wxl::hooks::SetHandItemIgnoresRecordTexture(result == 2);       // 2: a replacement, and the record's ModelTexture is not used
++            return result != 0;
+         }
+ 
+         bool MirrorQueryTrampoline(const void* model)
+diff --git a/Engine/Source/WXLModules/Equip/EquipExtension.cpp b/Engine/Source/WXLModules/Equip/EquipExtension.cpp
+index b049193..a488318 100644
+--- a/Engine/Source/WXLModules/Equip/EquipExtension.cpp
++++ b/Engine/Source/WXLModules/Equip/EquipExtension.cpp
+@@ -3479,9 +3479,19 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
+     namespace
+     {
+         // The module API's hooks are C functions returning int.
++        // [Weapons] CsvOnly in WXLSetup.ini (default 0): a weapon display that has a WXLWeaponModels.csv row is owned by the sidecar alone. The
++        // resolver answers 2 for it, so the client leaves the ItemDisplayInfo record's own ModelTexture out of the attach (the CSV's texture rows
++        // decide), and the DBC-authored virtual model names are not baked on demand (WeaponLazyResolve). Displays with no row stay as stock.
++        bool WeaponsCsvOnly() noexcept
++        {
++            static const bool s_value = WxlIniGetBool("Weapons", "CsvOnly", false);
++            return s_value;
++        }
++
+         int HandItemResolverC(uint32_t displayId, uint32_t invSlot, char* out, size_t outSize)
+         {
+-            return ResolveHandItemModelFile(displayId, invSlot, out, outSize) ? 1 : 0;
++            if (!ResolveHandItemModelFile(displayId, invSlot, out, outSize)) return 0;
++            return WeaponsCsvOnly() ? 2 : 1;
+         }
+ 
+         int MirroredModelQueryC(const void* model)
+diff --git a/Engine/Source/WXLModules/Weapon/WeaponExtension.cpp b/Engine/Source/WXLModules/Weapon/WeaponExtension.cpp
+index 91d8d61..d77a447 100644
+--- a/Engine/Source/WXLModules/Weapon/WeaponExtension.cpp
++++ b/Engine/Source/WXLModules/Weapon/WeaponExtension.cpp
+@@ -1009,8 +1009,19 @@ namespace wxl::scripts::weaponextension
+     // actually matched, before BakeWeaponDisplay re-derives everything it bakes from the sidecar
+     // tables (not from the decoded path itself), so a coincidental decode of an unrelated real
+     // archive path can't smuggle in bytes for the wrong weapon.
++    // [Weapons] CsvOnly in WXLSetup.ini (default 0): see EquipExtension's HandItemResolverC. Here it stops the DBC from asking for a bake: a virtual
++    // model name that ItemModelData.dbc itself carries is not decoded on demand; only the sidecar rows bake a weapon (when the hand-item resolver asks).
++    static bool CsvOnly() noexcept
++    {
++        static const bool s_value = WxlIniGetBool("Weapons", "CsvOnly", false);
++        return s_value;
++    }
++
+     static bool WeaponLazyResolve(const char* normVirtualPath)
+     {
++        if (CsvOnly())
++            return false;
++
+         LoadWeaponSidecar(); // no-op after the first call; must run before the sidecar tables are read
+ 
+         char decodedPath[264] = {};
+diff --git a/README.md b/README.md
+index 0ad932b..d7a945b 100644
+--- a/README.md
++++ b/README.md
+@@ -133,6 +133,8 @@ CrcPrimary=0      ; 1 = a bone-name CRC match is final when remapping a collecti
+ 
+ [Weapons]
+ GeometricMirror=0 ; 1 = bake the off-hand mirror into the model instead of mirroring the bone palette
++CsvOnly=0         ; 1 = a weapon display with a row in WXLWeaponModels.csv is owned by the sidecar alone: the ItemDisplayInfo record's own ModelTexture is left out of the
++                  ;     attach (the CSV's texture rows decide) and DBC-authored virtual model names are not baked on demand. Displays with no row are drawn as stock.
+ ```
+ 
+ ### Item and creature physics (`wxl_physics`)
+diff --git a/WoW/Common/ComponentCore/CharacterComponent.cpp b/WoW/Common/ComponentCore/CharacterComponent.cpp
+index 5ff676a..0b0f0f9 100644
+--- a/WoW/Common/ComponentCore/CharacterComponent.cpp
++++ b/WoW/Common/ComponentCore/CharacterComponent.cpp
+@@ -2328,10 +2328,16 @@ GEOCOMPONENTLINKS CCharacterComponent::AddHandItem(CM2Model* model, const ItemDi
+     // Ask the resolver for its file name so the client loads that instead of the record's own Model1.
+     // The record carries its own id, so no call-site stash is needed.
+     const char* wxlModelName = displayRec->m_modelName[0];
++    const char* wxlModelTexture = displayRec->m_modelTexture[0];
+     char wxlVirtualName[280];
+     if (wxl::hooks::ResolveHandItemModel(static_cast<uint32_t>(displayRec->m_id), static_cast<uint32_t>(invSlot),
+                                          wxlVirtualName, sizeof(wxlVirtualName))) {
+         wxlModelName = wxlVirtualName;
++
++        // [Weapons] CsvOnly: the sidecar owns this display, so the record's own texture name is left out (the path ends up as for a record with none)
++        if (wxl::hooks::HandItemIgnoresRecordTexture()) {
++            wxlModelTexture = "";
++        }
+     }
+ 
+     strcpy(s_buffer, folder);
+@@ -2339,7 +2345,7 @@ GEOCOMPONENTLINKS CCharacterComponent::AddHandItem(CM2Model* model, const ItemDi
+     strcpy(s_pathEnd, s_buffer);
+ 
+     strcpy(s_buffer, folder);
+-    strcat(s_buffer, displayRec->m_modelTexture[0]);
++    strcat(s_buffer, wxlModelTexture);
+     strcat(s_buffer, ".blp");
+     strcpy(s_pathEnd2, s_buffer);
+ 
