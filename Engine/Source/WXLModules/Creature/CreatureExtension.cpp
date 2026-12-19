@@ -16,6 +16,7 @@
 
 #include "CreatureExtension.hpp"
 #include "wxl_module.hpp"
+#include "wxl_csv.hpp"
 
 #include <windows.h>
 
@@ -69,101 +70,8 @@ namespace wxl::scripts::creatureextension
         out[outSz - 1] = '\0';
     }
 
-    static std::string TrimCopy(std::string value)
-    {
-        size_t first = 0;
-        while (first < value.size() && (value[first] == ' ' || value[first] == '\t')) ++first;
-        size_t last = value.size();
-        while (last > first)
-        {
-            const char c = value[last - 1];
-            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
-            --last;
-        }
-        return value.substr(first, last - first);
-    }
-
-    static std::string NormalizeCsvName(const std::string& value)
-    {
-        std::string out;
-        out.reserve(value.size());
-        for (char c : value)
-        {
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out.push_back(c);
-        }
-        return out;
-    }
-
-    // Field separator of a sidecar CSV, taken from its header line: ';' when the header has one (the column names never contain a
-    // separator), otherwise ','. Decided per file, never per row: a geoset list such as 401,2301 keeps its commas in a ';' file.
-    static char CsvDelimiterOf(const char* headerLine)
-    {
-        bool quoted = false;
-        for (const char* p = headerLine; p && *p && *p != '\r' && *p != '\n'; ++p)
-        {
-            if (*p == '"') quoted = !quoted;
-            else if (!quoted && *p == ';') return ';';
-        }
-        return ',';
-    }
-
-    static std::vector<std::string> ParseCsvLine(const char* line, char delim = ',')
-    {
-        std::vector<std::string> fields;
-        std::string field;
-        bool quoted = false;
-        for (const char* p = line; *p; ++p)
-        {
-            char c = *p;
-            if (c == '\r' || c == '\n')
-            {
-                if (!quoted) break;
-            }
-            if (quoted)
-            {
-                if (c == '"')
-                {
-                    if (p[1] == '"') { field.push_back('"'); ++p; }
-                    else quoted = false;
-                }
-                else field.push_back(c);
-            }
-            else
-            {
-                if (c == '"') quoted = true;
-                else if (c == delim) { fields.push_back(TrimCopy(field)); field.clear(); }
-                else field.push_back(c);
-            }
-        }
-        fields.push_back(TrimCopy(field));
-        return fields;
-    }
-
-    static int FindCsvColumn(const std::vector<std::string>& header, const char* name)
-    {
-        const std::string wanted = NormalizeCsvName(name);
-        for (size_t i = 0; i < header.size(); ++i)
-            if (NormalizeCsvName(header[i]) == wanted)
-                return static_cast<int>(i);
-        return -1;
-    }
-
-    static const char* CsvField(const std::vector<std::string>& row, int column) noexcept
-    {
-        if (column < 0 || static_cast<size_t>(column) >= row.size()) return "";
-        return row[static_cast<size_t>(column)].c_str();
-    }
-
-    static bool ParseU32(const char* text, uint32_t* out) noexcept
-    {
-        if (!text || !*text || !out) return false;
-        char* end = nullptr;
-        unsigned long value = std::strtoul(text, &end, 10);
-        if (end == text) return false;
-        *out = static_cast<uint32_t>(value);
-        return true;
-    }
+    // CSV reading (tokenizer, column lookup, number parsers) is shared: Engine/Source/WXL/Sdk/wxl_csv.hpp
+    namespace csv = ::wxl::csv;
 
     static bool ReadSidecarLines(const char* path, std::vector<std::string>& lines)
     {
@@ -287,16 +195,16 @@ namespace wxl::scripts::creatureextension
         std::vector<std::string> lines;
         if (!ReadSidecarLines(path, lines)) return;
 
-        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
+        const char delim = csv::DelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+        const std::vector<std::string> header = csv::ParseLine(lines[0].c_str(), delim);
         {
             std::string headerText = lines[0];
             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
             CreatureLog("sidecar '%s' header: %s", path, headerText.c_str());
         }
-        const int cDisplay     = FindCsvColumn(header, "DisplayID");
-        const int cTextureType = FindCsvColumn(header, "TextureType");
-        const int cTexturePath = FindCsvColumn(header, "TexturePath");
+        const int cDisplay     = csv::FindColumn(header, "DisplayID");
+        const int cTextureType = csv::FindColumn(header, "TextureType");
+        const int cTexturePath = csv::FindColumn(header, "TexturePath");
 
         if (cDisplay < 0 || cTextureType < 0 || cTexturePath < 0)
         {
@@ -309,14 +217,14 @@ namespace wxl::scripts::creatureextension
         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
         {
             if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
+            const std::vector<std::string> row = csv::ParseLine(lines[lineIndex].c_str(), delim);
 
             uint32_t displayId = 0;
-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
+            if (!csv::ParseU32(csv::Field(row, cDisplay), &displayId) || displayId == 0) continue;
 
             SidecarCreatureTextureEntry e = {};
-            if (!ParseU32(CsvField(row, cTextureType), &e.textureType)) continue;
-            CopyString(e.texturePath, sizeof(e.texturePath), CsvField(row, cTexturePath));
+            if (!csv::ParseU32(csv::Field(row, cTextureType), &e.textureType)) continue;
+            CopyString(e.texturePath, sizeof(e.texturePath), csv::Field(row, cTexturePath));
             if (!e.texturePath[0]) continue;
 
             // Dedup by (displayId, textureType), first-seen wins. LoadCreatureSidecar() checks
@@ -346,16 +254,16 @@ namespace wxl::scripts::creatureextension
         std::vector<std::string> lines;
         if (!ReadSidecarLines(path, lines)) return;
 
-        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
+        const char delim = csv::DelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+        const std::vector<std::string> header = csv::ParseLine(lines[0].c_str(), delim);
         {
             std::string headerText = lines[0];
             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
             CreatureLog("sidecar '%s' header: %s", path, headerText.c_str());
         }
-        const int cDisplay = FindCsvColumn(header, "DisplayID");
-        const int cModel   = FindCsvColumn(header, "CreatureModelPath");
-        const int cGeoset  = FindCsvColumn(header, "Geoset"); // optional -- absent is fine, not an error
+        const int cDisplay = csv::FindColumn(header, "DisplayID");
+        const int cModel   = csv::FindColumn(header, "CreatureModelPath");
+        const int cGeoset  = csv::FindColumn(header, "Geoset"); // optional -- absent is fine, not an error
 
         if (cDisplay < 0 || cModel < 0)
         {
@@ -368,13 +276,13 @@ namespace wxl::scripts::creatureextension
         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
         {
             if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
+            const std::vector<std::string> row = csv::ParseLine(lines[lineIndex].c_str(), delim);
 
             uint32_t displayId = 0;
-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
+            if (!csv::ParseU32(csv::Field(row, cDisplay), &displayId) || displayId == 0) continue;
 
             char modelPath[264];
-            CopyString(modelPath, sizeof(modelPath), CsvField(row, cModel));
+            CopyString(modelPath, sizeof(modelPath), csv::Field(row, cModel));
             if (!modelPath[0]) continue;
 
             // First-seen wins, same dedup convention as the texture sidecar -- guards against the
@@ -385,7 +293,7 @@ namespace wxl::scripts::creatureextension
 
             g_sidecarCreatureModelPath.emplace(displayId, modelPath);
             if (cGeoset >= 0)
-                g_sidecarCreatureGeoset.emplace(displayId, ParseCreatureGeosetSpec(CsvField(row, cGeoset)));
+                g_sidecarCreatureGeoset.emplace(displayId, ParseCreatureGeosetSpec(csv::Field(row, cGeoset)));
             ++loaded;
         }
 

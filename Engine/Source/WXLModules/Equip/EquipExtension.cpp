@@ -18,6 +18,7 @@
 #include "EngineApi.hpp"
 #include "WeaponService.hpp"
 #include "wxl_module.hpp"
+#include "wxl_csv.hpp"
 
 #include <windows.h>
 
@@ -933,101 +934,8 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         out[outSz - 1] = '\0';
     }
 
-    static std::string TrimCopy(std::string value)
-    {
-        size_t first = 0;
-        while (first < value.size() && (value[first] == ' ' || value[first] == '\t')) ++first;
-        size_t last = value.size();
-        while (last > first)
-        {
-            const char c = value[last - 1];
-            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
-            --last;
-        }
-        return value.substr(first, last - first);
-    }
-
-    static std::string NormalizeCsvName(const std::string& value)
-    {
-        std::string out;
-        out.reserve(value.size());
-        for (char c : value)
-        {
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out.push_back(c);
-        }
-        return out;
-    }
-
-    // Field separator of a sidecar CSV, taken from its header line: ';' when the header has one (the column names never contain a
-    // separator), otherwise ','. Decided per file, never per row: a geoset list such as 401,2301 keeps its commas in a ';' file.
-    static char CsvDelimiterOf(const char* headerLine)
-    {
-        bool quoted = false;
-        for (const char* p = headerLine; p && *p && *p != '\r' && *p != '\n'; ++p)
-        {
-            if (*p == '"') quoted = !quoted;
-            else if (!quoted && *p == ';') return ';';
-        }
-        return ',';
-    }
-
-    static std::vector<std::string> ParseCsvLine(const char* line, char delim = ',')
-    {
-        std::vector<std::string> fields;
-        std::string field;
-        bool quoted = false;
-        for (const char* p = line; *p; ++p)
-        {
-            char c = *p;
-            if (c == '\r' || c == '\n')
-            {
-                if (!quoted) break;
-            }
-            if (quoted)
-            {
-                if (c == '"')
-                {
-                    if (p[1] == '"') { field.push_back('"'); ++p; }
-                    else quoted = false;
-                }
-                else field.push_back(c);
-            }
-            else
-            {
-                if (c == '"') quoted = true;
-                else if (c == delim) { fields.push_back(TrimCopy(field)); field.clear(); }
-                else field.push_back(c);
-            }
-        }
-        fields.push_back(TrimCopy(field));
-        return fields;
-    }
-
-    static int FindCsvColumn(const std::vector<std::string>& header, const char* name)
-    {
-        const std::string wanted = NormalizeCsvName(name);
-        for (size_t i = 0; i < header.size(); ++i)
-            if (NormalizeCsvName(header[i]) == wanted)
-                return static_cast<int>(i);
-        return -1;
-    }
-
-    static const char* CsvField(const std::vector<std::string>& row, int column) noexcept
-    {
-        if (column < 0 || static_cast<size_t>(column) >= row.size()) return "";
-        return row[static_cast<size_t>(column)].c_str();
-    }
-
-    static bool ParseU32(const char* text, uint32_t* out) noexcept
-    {
-        if (!text || !*text || !out) return false;
-        char* end = nullptr;
-        unsigned long value = std::strtoul(text, &end, 10);
-        if (end == text) return false;
-        *out = static_cast<uint32_t>(value);
-        return true;
-    }
+    // CSV reading (tokenizer, column lookup, number parsers) is shared: Engine/Source/WXL/Sdk/wxl_csv.hpp
+    namespace csv = ::wxl::csv;
 
     static bool StartsWithCI(const char* s, const char* prefix) noexcept;
     static bool ContainsCI(const char* s, const char* needle) noexcept;
@@ -1036,7 +944,7 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
     {
         if (!value || !*value) return static_cast<uint32_t>(-1);
         uint32_t numeric = 0;
-        if (ParseU32(value, &numeric))
+        if (csv::ParseU32(value, &numeric))
         {
             if (numeric == 0 || numeric == 1) return numeric;
             if (numeric == 2) return 1;
@@ -1092,7 +1000,7 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
     {
         if (!slot || !*slot) return static_cast<uint32_t>(-1);
         uint32_t numeric = 0;
-        if (ParseU32(slot, &numeric) && numeric < 14) return numeric;
+        if (csv::ParseU32(slot, &numeric) && numeric < 14) return numeric;
 
         if (StartsWithCI(slot, "Head")) return 0;
         if (StartsWithCI(slot, "Shoulder")) return 1;
@@ -1548,27 +1456,27 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         std::vector<std::string> lines;
         if (!ReadSidecarLines(path, lines)) return;
 
-        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
+        const char delim = csv::DelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+        const std::vector<std::string> header = csv::ParseLine(lines[0].c_str(), delim);
         {
             std::string headerText = lines[0];
             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
             EquipLog("sidecar '%s' header: %s", path, headerText.c_str());
         }
-        const int cDisplay = FindCsvColumn(header, "DisplayID");
-        const int cSlot = FindCsvColumn(header, "Slot");
-        int cModel = FindCsvColumn(header, "Model");
-        if (cModel < 0) cModel = FindCsvColumn(header, "ModelStem");
-        if (cModel < 0) cModel = FindCsvColumn(header, "ModelName");
-        int cTexture = FindCsvColumn(header, "Texture");
-        if (cTexture < 0) cTexture = FindCsvColumn(header, "TextureStem");
-        if (cTexture < 0) cTexture = FindCsvColumn(header, "ModelTexture");
-        const int cFolder = FindCsvColumn(header, "Folder");
-        const int cGeosets = FindCsvColumn(header, "Geosets");
-        const int cAttach = FindCsvColumn(header, "Attach");
-        const int cSuffixPolicy = FindCsvColumn(header, "SuffixPolicy");
-        const int cTexturePolicy = FindCsvColumn(header, "TexturePolicy");
-        const int cFlags = FindCsvColumn(header, "Flags");
+        const int cDisplay = csv::FindColumn(header, "DisplayID");
+        const int cSlot = csv::FindColumn(header, "Slot");
+        int cModel = csv::FindColumn(header, "Model");
+        if (cModel < 0) cModel = csv::FindColumn(header, "ModelStem");
+        if (cModel < 0) cModel = csv::FindColumn(header, "ModelName");
+        int cTexture = csv::FindColumn(header, "Texture");
+        if (cTexture < 0) cTexture = csv::FindColumn(header, "TextureStem");
+        if (cTexture < 0) cTexture = csv::FindColumn(header, "ModelTexture");
+        const int cFolder = csv::FindColumn(header, "Folder");
+        const int cGeosets = csv::FindColumn(header, "Geosets");
+        const int cAttach = csv::FindColumn(header, "Attach");
+        const int cSuffixPolicy = csv::FindColumn(header, "SuffixPolicy");
+        const int cTexturePolicy = csv::FindColumn(header, "TexturePolicy");
+        const int cFlags = csv::FindColumn(header, "Flags");
 
         if (cDisplay < 0 || cModel < 0)
         {
@@ -1580,24 +1488,24 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
         {
             if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
+            const std::vector<std::string> row = csv::ParseLine(lines[lineIndex].c_str(), delim);
             uint32_t displayId = 0;
-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
+            if (!csv::ParseU32(csv::Field(row, cDisplay), &displayId) || displayId == 0) continue;
 
             SidecarModelEntry e = {};
-            e.modelSlot = ParseSidecarSlot(CsvField(row, cSlot));
-            e.modelFlags = ModelFlagsForSuffixPolicy(CsvField(row, cSuffixPolicy));
-            e.textureFlags = TextureFlagsForPolicy(CsvField(row, cTexturePolicy));
+            e.modelSlot = ParseSidecarSlot(csv::Field(row, cSlot));
+            e.modelFlags = ModelFlagsForSuffixPolicy(csv::Field(row, cSuffixPolicy));
+            e.textureFlags = TextureFlagsForPolicy(csv::Field(row, cTexturePolicy));
 
             uint32_t attach = static_cast<uint32_t>(-1);
-            if (ParseU32(CsvField(row, cAttach), &attach)) e.attachId = attach;
+            if (csv::ParseU32(csv::Field(row, cAttach), &attach)) e.attachId = attach;
 
             uint32_t extraFlags = 0;
-            if (ParseU32(CsvField(row, cFlags), &extraFlags)) e.modelFlags |= extraFlags;
+            if (csv::ParseU32(csv::Field(row, cFlags), &extraFlags)) e.modelFlags |= extraFlags;
 
-            CopyString(e.folder, sizeof(e.folder), CsvField(row, cFolder));
-            CopyString(e.model, sizeof(e.model), CsvField(row, cModel));
-            CopyString(e.texture, sizeof(e.texture), CsvField(row, cTexture));
+            CopyString(e.folder, sizeof(e.folder), csv::Field(row, cFolder));
+            CopyString(e.model, sizeof(e.model), csv::Field(row, cModel));
+            CopyString(e.texture, sizeof(e.texture), csv::Field(row, cTexture));
 
             char* colon = std::strchr(e.model, ':');
             if (colon)
@@ -1605,7 +1513,7 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
                 *colon = '\0';
                 e.geoFilter = ParseGeosetFilter(colon + 1);
             }
-            const char* geosets = CsvField(row, cGeosets);
+            const char* geosets = csv::Field(row, cGeosets);
             if (geosets && *geosets) e.geoFilter = ParseGeosetFilter(geosets);
             if (!e.model[0]) continue;
 
@@ -1623,21 +1531,21 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         std::vector<std::string> lines;
         if (!ReadSidecarLines(path, lines)) return;
 
-        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
+        const char delim = csv::DelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+        const std::vector<std::string> header = csv::ParseLine(lines[0].c_str(), delim);
         {
             std::string headerText = lines[0];
             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
             EquipLog("sidecar '%s' header: %s", path, headerText.c_str());
         }
-        const int cDisplay = FindCsvColumn(header, "DisplayID");
-        const int cModelIndex = FindCsvColumn(header, "ModelIndex");
-        const int cModelColumn = FindCsvColumn(header, "ModelColumn");
-        const int cModel = FindCsvColumn(header, "Model");
-        const int cTextureType = FindCsvColumn(header, "TextureType");
-        const int cFolder = FindCsvColumn(header, "Folder");
-        const int cTexture = FindCsvColumn(header, "Texture");
-        const int cTargetMode = FindCsvColumn(header, "TargetMode");
+        const int cDisplay = csv::FindColumn(header, "DisplayID");
+        const int cModelIndex = csv::FindColumn(header, "ModelIndex");
+        const int cModelColumn = csv::FindColumn(header, "ModelColumn");
+        const int cModel = csv::FindColumn(header, "Model");
+        const int cTextureType = csv::FindColumn(header, "TextureType");
+        const int cFolder = csv::FindColumn(header, "Folder");
+        const int cTexture = csv::FindColumn(header, "Texture");
+        const int cTargetMode = csv::FindColumn(header, "TargetMode");
         // NOTE: Layer, SkinSectionIDs, BatchIndexes, TargetSkinSectionIDs, and TargetBatchIndexes
         // are intentionally not looked up here -- texture-value patching is TextureType-keyed only
         // (see PatchTargetedMaterialTextures in VirtualPath.cpp), and the hide-by-batch machinery
@@ -1655,22 +1563,22 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
         {
             if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
+            const std::vector<std::string> row = csv::ParseLine(lines[lineIndex].c_str(), delim);
             uint32_t displayId = 0;
-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
+            if (!csv::ParseU32(csv::Field(row, cDisplay), &displayId) || displayId == 0) continue;
 
             SidecarMaterialEntry e = {};
-            ParseU32(CsvField(row, cModelIndex), &e.modelIndex);
-            e.modelColumn = ParseModelColumn(CsvField(row, cModelColumn));
+            csv::ParseU32(csv::Field(row, cModelIndex), &e.modelIndex);
+            e.modelColumn = ParseModelColumn(csv::Field(row, cModelColumn));
             if (e.modelColumn == static_cast<uint32_t>(-1))
-                e.modelColumn = ParseModelColumn(CsvField(row, cModelIndex));
+                e.modelColumn = ParseModelColumn(csv::Field(row, cModelIndex));
             if (cTextureType >= 0)
-                ParseU32(CsvField(row, cTextureType), &e.textureType);
+                csv::ParseU32(csv::Field(row, cTextureType), &e.textureType);
 
-            CopyString(e.folder, sizeof(e.folder), CsvField(row, cFolder));
-            CopyString(e.model, sizeof(e.model), CsvField(row, cModel));
-            CopyString(e.texture, sizeof(e.texture), CsvField(row, cTexture));
-            CopyString(e.targetMode, sizeof(e.targetMode), CsvField(row, cTargetMode));
+            CopyString(e.folder, sizeof(e.folder), csv::Field(row, cFolder));
+            CopyString(e.model, sizeof(e.model), csv::Field(row, cModel));
+            CopyString(e.texture, sizeof(e.texture), csv::Field(row, cTexture));
+            CopyString(e.targetMode, sizeof(e.targetMode), csv::Field(row, cTargetMode));
             if (!e.texture[0]) continue;
 
             g_sidecarMaterials[displayId].push_back(e);

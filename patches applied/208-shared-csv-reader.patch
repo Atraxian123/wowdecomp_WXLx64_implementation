@@ -1,0 +1,1056 @@
+--- a/Engine/Source/WXL/Sdk/wxl_csv.hpp
++++ b/Engine/Source/WXL/Sdk/wxl_csv.hpp
+@@ -0,0 +1,244 @@
++// Shared CSV reading for the client modules and the core: one tokenizer, one column lookup, one set of number parsers.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++//
++// Before this header the equip, weapon and creature modules each carried a byte-identical copy of these helpers. Header-only
++// (standard library only), so every module DLL that already includes wxl_module.hpp can include it without linking anything.
++//
++// What it reads
++//   * the field separator is ',' or ';' (tab too for Table::Parse), chosen PER FILE from its header line, never per row, so a
++//     geoset list such as 401,2301 keeps its commas in a ';' file;
++//   * double quotes group a field ("a;b", "" = a quote); a line ends at CR or LF unless it is inside quotes;
++//   * column names match without regard to case, spaces, '_' and any other non-alphanumeric: "spell_id" == "SpellID";
++//   * Table::Parse also skips empty lines and '#' comment lines (kept in Table::comments), accepts a header written as a comment
++//     ("#ID,ConeDegrees") and a UTF-8 BOM.
++#pragma once
++
++#include <cstdint>
++#include <cstdlib>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace wxl::csv
++{
++    /// Spaces and tabs off the front, spaces, tabs, CR and LF off the back.
++    inline std::string Trim(std::string value)
++    {
++        size_t first = 0;
++        while (first < value.size() && (value[first] == ' ' || value[first] == '\t')) ++first;
++        size_t last = value.size();
++        while (last > first)
++        {
++            const char c = value[last - 1];
++            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
++            --last;
++        }
++        return value.substr(first, last - first);
++    }
++
++    /// Lower-cased letters and digits only: the key two column names are compared by.
++    inline std::string NormalizeName(const std::string& value)
++    {
++        std::string out;
++        out.reserve(value.size());
++        for (char c : value)
++        {
++            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
++            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out.push_back(c);
++        }
++        return out;
++    }
++
++    /// ';' when the header line has one outside quotes (column names never contain a separator), otherwise ','.
++    inline char DelimiterOf(const char* headerLine)
++    {
++        bool quoted = false;
++        for (const char* p = headerLine; p && *p && *p != '\r' && *p != '\n'; ++p)
++        {
++            if (*p == '"') quoted = !quoted;
++            else if (!quoted && *p == ';') return ';';
++        }
++        return ',';
++    }
++
++    /// One line into trimmed fields. The last field is always added, so "a,b," is three fields.
++    inline std::vector<std::string> ParseLine(const char* line, char delim = ',')
++    {
++        std::vector<std::string> fields;
++        std::string field;
++        bool quoted = false;
++        for (const char* p = line; *p; ++p)
++        {
++            char c = *p;
++            if (c == '\r' || c == '\n')
++            {
++                if (!quoted) break;
++            }
++            if (quoted)
++            {
++                if (c == '"')
++                {
++                    if (p[1] == '"') { field.push_back('"'); ++p; }
++                    else quoted = false;
++                }
++                else field.push_back(c);
++            }
++            else
++            {
++                if (c == '"') quoted = true;
++                else if (c == delim) { fields.push_back(Trim(field)); field.clear(); }
++                else field.push_back(c);
++            }
++        }
++        fields.push_back(Trim(field));
++        return fields;
++    }
++
++    /// Index of the column called name (NormalizeName comparison), -1 when the header has none.
++    inline int FindColumn(const std::vector<std::string>& header, const char* name)
++    {
++        const std::string wanted = NormalizeName(name);
++        for (size_t i = 0; i < header.size(); ++i)
++            if (NormalizeName(header[i]) == wanted)
++                return static_cast<int>(i);
++        return -1;
++    }
++
++    /// The cell of a row, "" when the column is -1 or the row is shorter.
++    inline const char* Field(const std::vector<std::string>& row, int column) noexcept
++    {
++        if (column < 0 || static_cast<size_t>(column) >= row.size()) return "";
++        return row[static_cast<size_t>(column)].c_str();
++    }
++
++    /// Decimal digits at the start of text (strtoul semantics: leading sign/space accepted, trailing text ignored).
++    inline bool ParseU32(const char* text, uint32_t* out) noexcept
++    {
++        if (!text || !*text || !out) return false;
++        char* end = nullptr;
++        unsigned long value = std::strtoul(text, &end, 10);
++        if (end == text) return false;
++        *out = static_cast<uint32_t>(value);
++        return true;
++    }
++
++    /// Decimal or 0x hex, the whole text (surrounding blanks allowed). For masks such as the spell custom attributes.
++    inline bool ParseU64(const char* text, uint64_t* out) noexcept
++    {
++        if (!text || !out) return false;
++        while (*text == ' ' || *text == '\t') ++text;
++        if (!*text || *text == '-') return false;
++        char* end = nullptr;
++        const unsigned long long value = std::strtoull(text, &end, (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) ? 16 : 10);
++        if (end == text) return false;
++        while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
++        if (*end) return false;
++        *out = value;
++        return true;
++    }
++
++    /// A number with a decimal point allowed, the whole text.
++    inline bool ParseFloat(const char* text, float* out) noexcept
++    {
++        if (!text || !*text || !out) return false;
++        char* end = nullptr;
++        const float value = std::strtof(text, &end);
++        if (end == text) return false;
++        while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
++        if (*end) return false;
++        *out = value;
++        return true;
++    }
++
++    struct Options
++    {
++        char delim = 0;        ///< 0 = take it from the header line (';', tab, ','); with hasHeader = false, 0 means ','
++        bool hasHeader = true; ///< false: every non-comment line is a row (SpellCone.csv style, columns by position)
++    };
++
++    /// A whole file: comments, header, rows. Loaders that need the rows only (and their own log lines) use ParseLine on the lines.
++    struct Table
++    {
++        char delim = ',';
++        bool headerWasComment = false; ///< the header was written as "#Name,Name"
++        std::vector<std::string> header;
++        std::vector<std::vector<std::string>> rows;
++        std::vector<std::string> comments; ///< every '#' line that is not the header, without the line break
++
++        int col(const char* name) const { return FindColumn(header, name); }
++
++        /// Splits text into lines and fills the table. Returns false when hasHeader is set and no header line was found.
++        bool Parse(std::string_view text, const Options& opt = {})
++        {
++            *this = Table{};
++            if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
++                static_cast<unsigned char>(text[2]) == 0xBF)
++                text.remove_prefix(3);
++
++            bool haveHeader = !opt.hasHeader;
++            delim = opt.delim ? opt.delim : ',';
++            size_t pos = 0;
++            while (pos < text.size())
++            {
++                size_t end = text.find_first_of("\r\n", pos);
++                if (end == std::string_view::npos) end = text.size();
++                const std::string line(text.substr(pos, end - pos));
++                pos = end;
++                if (pos < text.size() && text[pos] == '\r' && pos + 1 < text.size() && text[pos + 1] == '\n') ++pos;
++                if (pos < text.size()) ++pos;
++
++                const std::string t = Trim(line);
++                if (t.empty()) continue;
++
++                if (!haveHeader)
++                {
++                    const bool commented = t[0] == '#';
++                    const std::string body = commented ? t.substr(1) : t;
++                    const char d = opt.delim ? opt.delim : DetectDelimiter(body);
++                    if (commented && !LooksLikeHeader(body, d))
++                    {
++                        comments.push_back(line);
++                        continue;
++                    }
++                    delim = d;
++                    header = ParseLine(body.c_str(), d);
++                    headerWasComment = commented;
++                    haveHeader = true;
++                    continue;
++                }
++                if (t[0] == '#') { comments.push_back(line); continue; }
++                rows.push_back(ParseLine(line.c_str(), delim));
++            }
++            return haveHeader && (!opt.hasHeader || !header.empty());
++        }
++
++    private:
++        static char DetectDelimiter(const std::string& line)
++        {
++            bool quoted = false;
++            size_t semi = 0, tab = 0, comma = 0;
++            for (char c : line)
++            {
++                if (c == '"') quoted = !quoted;
++                else if (!quoted) { if (c == ';') ++semi; else if (c == '\t') ++tab; else if (c == ',') ++comma; }
++            }
++            return semi ? ';' : tab ? '\t' : ',';
++            (void)comma;
++        }
++
++        // A '#' line is the header when it has at least two fields and every field is a bare identifier (letters, digits, '_');
++        // "# spell id, degrees" and "# SpellVisualExtra.csv: put it in ..." are comments.
++        static bool LooksLikeHeader(const std::string& body, char d)
++        {
++            const std::vector<std::string> f = ParseLine(body.c_str(), d);
++            if (f.size() < 2) return false;
++            for (const std::string& name : f)
++            {
++                if (name.empty()) return false;
++                for (char c : name)
++                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return false;
++            }
++            return true;
++        }
++    };
++}
+--- a/Engine/Source/WXLModules/Creature/CreatureExtension.cpp
++++ b/Engine/Source/WXLModules/Creature/CreatureExtension.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "CreatureExtension.hpp"
+ #include "wxl_module.hpp"
++#include "wxl_csv.hpp"
+ 
+ #include <windows.h>
+ 
+@@ -69,101 +70,8 @@
+         out[outSz - 1] = '\0';
+     }
+ 
+-    static std::string TrimCopy(std::string value)
+-    {
+-        size_t first = 0;
+-        while (first < value.size() && (value[first] == ' ' || value[first] == '\t')) ++first;
+-        size_t last = value.size();
+-        while (last > first)
+-        {
+-            const char c = value[last - 1];
+-            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+-            --last;
+-        }
+-        return value.substr(first, last - first);
+-    }
+-
+-    static std::string NormalizeCsvName(const std::string& value)
+-    {
+-        std::string out;
+-        out.reserve(value.size());
+-        for (char c : value)
+-        {
+-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+-            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out.push_back(c);
+-        }
+-        return out;
+-    }
+-
+-    // Field separator of a sidecar CSV, taken from its header line: ';' when the header has one (the column names never contain a
+-    // separator), otherwise ','. Decided per file, never per row: a geoset list such as 401,2301 keeps its commas in a ';' file.
+-    static char CsvDelimiterOf(const char* headerLine)
+-    {
+-        bool quoted = false;
+-        for (const char* p = headerLine; p && *p && *p != '\r' && *p != '\n'; ++p)
+-        {
+-            if (*p == '"') quoted = !quoted;
+-            else if (!quoted && *p == ';') return ';';
+-        }
+-        return ',';
+-    }
+-
+-    static std::vector<std::string> ParseCsvLine(const char* line, char delim = ',')
+-    {
+-        std::vector<std::string> fields;
+-        std::string field;
+-        bool quoted = false;
+-        for (const char* p = line; *p; ++p)
+-        {
+-            char c = *p;
+-            if (c == '\r' || c == '\n')
+-            {
+-                if (!quoted) break;
+-            }
+-            if (quoted)
+-            {
+-                if (c == '"')
+-                {
+-                    if (p[1] == '"') { field.push_back('"'); ++p; }
+-                    else quoted = false;
+-                }
+-                else field.push_back(c);
+-            }
+-            else
+-            {
+-                if (c == '"') quoted = true;
+-                else if (c == delim) { fields.push_back(TrimCopy(field)); field.clear(); }
+-                else field.push_back(c);
+-            }
+-        }
+-        fields.push_back(TrimCopy(field));
+-        return fields;
+-    }
+-
+-    static int FindCsvColumn(const std::vector<std::string>& header, const char* name)
+-    {
+-        const std::string wanted = NormalizeCsvName(name);
+-        for (size_t i = 0; i < header.size(); ++i)
+-            if (NormalizeCsvName(header[i]) == wanted)
+-                return static_cast<int>(i);
+-        return -1;
+-    }
+-
+-    static const char* CsvField(const std::vector<std::string>& row, int column) noexcept
+-    {
+-        if (column < 0 || static_cast<size_t>(column) >= row.size()) return "";
+-        return row[static_cast<size_t>(column)].c_str();
+-    }
+-
+-    static bool ParseU32(const char* text, uint32_t* out) noexcept
+-    {
+-        if (!text || !*text || !out) return false;
+-        char* end = nullptr;
+-        unsigned long value = std::strtoul(text, &end, 10);
+-        if (end == text) return false;
+-        *out = static_cast<uint32_t>(value);
+-        return true;
+-    }
++    // CSV reading (tokenizer, column lookup, number parsers) is shared: Engine/Source/WXL/Sdk/wxl_csv.hpp
++    namespace csv = ::wxl::csv;
+ 
+     static bool ReadSidecarLines(const char* path, std::vector<std::string>& lines)
+     {
+@@ -287,16 +195,16 @@
+         std::vector<std::string> lines;
+         if (!ReadSidecarLines(path, lines)) return;
+ 
+-        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
++        const char delim = csv::DelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
++        const std::vector<std::string> header = csv::ParseLine(lines[0].c_str(), delim);
+         {
+             std::string headerText = lines[0];
+             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
+             CreatureLog("sidecar '%s' header: %s", path, headerText.c_str());
+         }
+-        const int cDisplay     = FindCsvColumn(header, "DisplayID");
+-        const int cTextureType = FindCsvColumn(header, "TextureType");
+-        const int cTexturePath = FindCsvColumn(header, "TexturePath");
++        const int cDisplay     = csv::FindColumn(header, "DisplayID");
++        const int cTextureType = csv::FindColumn(header, "TextureType");
++        const int cTexturePath = csv::FindColumn(header, "TexturePath");
+ 
+         if (cDisplay < 0 || cTextureType < 0 || cTexturePath < 0)
+         {
+@@ -309,14 +217,14 @@
+         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
+         {
+             if (lines[lineIndex].empty()) continue;
+-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
++            const std::vector<std::string> row = csv::ParseLine(lines[lineIndex].c_str(), delim);
+ 
+             uint32_t displayId = 0;
+-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
++            if (!csv::ParseU32(csv::Field(row, cDisplay), &displayId) || displayId == 0) continue;
+ 
+             SidecarCreatureTextureEntry e = {};
+-            if (!ParseU32(CsvField(row, cTextureType), &e.textureType)) continue;
+-            CopyString(e.texturePath, sizeof(e.texturePath), CsvField(row, cTexturePath));
++            if (!csv::ParseU32(csv::Field(row, cTextureType), &e.textureType)) continue;
++            CopyString(e.texturePath, sizeof(e.texturePath), csv::Field(row, cTexturePath));
+             if (!e.texturePath[0]) continue;
+ 
+             // Dedup by (displayId, textureType), first-seen wins. LoadCreatureSidecar() checks
+@@ -346,16 +254,16 @@
+         std::vector<std::string> lines;
+         if (!ReadSidecarLines(path, lines)) return;
+ 
+-        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
++        const char delim = csv::DelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
++        const std::vector<std::string> header = csv::ParseLine(lines[0].c_str(), delim);
+         {
+             std::string headerText = lines[0];
+             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
+             CreatureLog("sidecar '%s' header: %s", path, headerText.c_str());
+         }
+-        const int cDisplay = FindCsvColumn(header, "DisplayID");
+-        const int cModel   = FindCsvColumn(header, "CreatureModelPath");
+-        const int cGeoset  = FindCsvColumn(header, "Geoset"); // optional -- absent is fine, not an error
++        const int cDisplay = csv::FindColumn(header, "DisplayID");
++        const int cModel   = csv::FindColumn(header, "CreatureModelPath");
++        const int cGeoset  = csv::FindColumn(header, "Geoset"); // optional -- absent is fine, not an error
+ 
+         if (cDisplay < 0 || cModel < 0)
+         {
+@@ -368,13 +276,13 @@
+         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
+         {
+             if (lines[lineIndex].empty()) continue;
+-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
++            const std::vector<std::string> row = csv::ParseLine(lines[lineIndex].c_str(), delim);
+ 
+             uint32_t displayId = 0;
+-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
++            if (!csv::ParseU32(csv::Field(row, cDisplay), &displayId) || displayId == 0) continue;
+ 
+             char modelPath[264];
+-            CopyString(modelPath, sizeof(modelPath), CsvField(row, cModel));
++            CopyString(modelPath, sizeof(modelPath), csv::Field(row, cModel));
+             if (!modelPath[0]) continue;
+ 
+             // First-seen wins, same dedup convention as the texture sidecar -- guards against the
+@@ -385,7 +293,7 @@
+ 
+             g_sidecarCreatureModelPath.emplace(displayId, modelPath);
+             if (cGeoset >= 0)
+-                g_sidecarCreatureGeoset.emplace(displayId, ParseCreatureGeosetSpec(CsvField(row, cGeoset)));
++                g_sidecarCreatureGeoset.emplace(displayId, ParseCreatureGeosetSpec(csv::Field(row, cGeoset)));
+             ++loaded;
+         }
+ 
+--- a/Engine/Source/WXLModules/Equip/EquipExtension.cpp
++++ b/Engine/Source/WXLModules/Equip/EquipExtension.cpp
+@@ -18,6 +18,7 @@
+ #include "EngineApi.hpp"
+ #include "WeaponService.hpp"
+ #include "wxl_module.hpp"
++#include "wxl_csv.hpp"
+ 
+ #include <windows.h>
+ 
+@@ -933,101 +934,8 @@
+         out[outSz - 1] = '\0';
+     }
+ 
+-    static std::string TrimCopy(std::string value)
+-    {
+-        size_t first = 0;
+-        while (first < value.size() && (value[first] == ' ' || value[first] == '\t')) ++first;
+-        size_t last = value.size();
+-        while (last > first)
+-        {
+-            const char c = value[last - 1];
+-            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+-            --last;
+-        }
+-        return value.substr(first, last - first);
+-    }
+-
+-    static std::string NormalizeCsvName(const std::string& value)
+-    {
+-        std::string out;
+-        out.reserve(value.size());
+-        for (char c : value)
+-        {
+-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+-            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out.push_back(c);
+-        }
+-        return out;
+-    }
+-
+-    // Field separator of a sidecar CSV, taken from its header line: ';' when the header has one (the column names never contain a
+-    // separator), otherwise ','. Decided per file, never per row: a geoset list such as 401,2301 keeps its commas in a ';' file.
+-    static char CsvDelimiterOf(const char* headerLine)
+-    {
+-        bool quoted = false;
+-        for (const char* p = headerLine; p && *p && *p != '\r' && *p != '\n'; ++p)
+-        {
+-            if (*p == '"') quoted = !quoted;
+-            else if (!quoted && *p == ';') return ';';
+-        }
+-        return ',';
+-    }
+-
+-    static std::vector<std::string> ParseCsvLine(const char* line, char delim = ',')
+-    {
+-        std::vector<std::string> fields;
+-        std::string field;
+-        bool quoted = false;
+-        for (const char* p = line; *p; ++p)
+-        {
+-            char c = *p;
+-            if (c == '\r' || c == '\n')
+-            {
+-                if (!quoted) break;
+-            }
+-            if (quoted)
+-            {
+-                if (c == '"')
+-                {
+-                    if (p[1] == '"') { field.push_back('"'); ++p; }
+-                    else quoted = false;
+-                }
+-                else field.push_back(c);
+-            }
+-            else
+-            {
+-                if (c == '"') quoted = true;
+-                else if (c == delim) { fields.push_back(TrimCopy(field)); field.clear(); }
+-                else field.push_back(c);
+-            }
+-        }
+-        fields.push_back(TrimCopy(field));
+-        return fields;
+-    }
+-
+-    static int FindCsvColumn(const std::vector<std::string>& header, const char* name)
+-    {
+-        const std::string wanted = NormalizeCsvName(name);
+-        for (size_t i = 0; i < header.size(); ++i)
+-            if (NormalizeCsvName(header[i]) == wanted)
+-                return static_cast<int>(i);
+-        return -1;
+-    }
+-
+-    static const char* CsvField(const std::vector<std::string>& row, int column) noexcept
+-    {
+-        if (column < 0 || static_cast<size_t>(column) >= row.size()) return "";
+-        return row[static_cast<size_t>(column)].c_str();
+-    }
+-
+-    static bool ParseU32(const char* text, uint32_t* out) noexcept
+-    {
+-        if (!text || !*text || !out) return false;
+-        char* end = nullptr;
+-        unsigned long value = std::strtoul(text, &end, 10);
+-        if (end == text) return false;
+-        *out = static_cast<uint32_t>(value);
+-        return true;
+-    }
++    // CSV reading (tokenizer, column lookup, number parsers) is shared: Engine/Source/WXL/Sdk/wxl_csv.hpp
++    namespace csv = ::wxl::csv;
+ 
+     static bool StartsWithCI(const char* s, const char* prefix) noexcept;
+     static bool ContainsCI(const char* s, const char* needle) noexcept;
+@@ -1036,7 +944,7 @@
+     {
+         if (!value || !*value) return static_cast<uint32_t>(-1);
+         uint32_t numeric = 0;
+-        if (ParseU32(value, &numeric))
++        if (csv::ParseU32(value, &numeric))
+         {
+             if (numeric == 0 || numeric == 1) return numeric;
+             if (numeric == 2) return 1;
+@@ -1092,7 +1000,7 @@
+     {
+         if (!slot || !*slot) return static_cast<uint32_t>(-1);
+         uint32_t numeric = 0;
+-        if (ParseU32(slot, &numeric) && numeric < 14) return numeric;
++        if (csv::ParseU32(slot, &numeric) && numeric < 14) return numeric;
+ 
+         if (StartsWithCI(slot, "Head")) return 0;
+         if (StartsWithCI(slot, "Shoulder")) return 1;
+@@ -1548,27 +1456,27 @@
+         std::vector<std::string> lines;
+         if (!ReadSidecarLines(path, lines)) return;
+ 
+-        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
++        const char delim = csv::DelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
++        const std::vector<std::string> header = csv::ParseLine(lines[0].c_str(), delim);
+         {
+             std::string headerText = lines[0];
+             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
+             EquipLog("sidecar '%s' header: %s", path, headerText.c_str());
+         }
+-        const int cDisplay = FindCsvColumn(header, "DisplayID");
+-        const int cSlot = FindCsvColumn(header, "Slot");
+-        int cModel = FindCsvColumn(header, "Model");
+-        if (cModel < 0) cModel = FindCsvColumn(header, "ModelStem");
+-        if (cModel < 0) cModel = FindCsvColumn(header, "ModelName");
+-        int cTexture = FindCsvColumn(header, "Texture");
+-        if (cTexture < 0) cTexture = FindCsvColumn(header, "TextureStem");
+-        if (cTexture < 0) cTexture = FindCsvColumn(header, "ModelTexture");
+-        const int cFolder = FindCsvColumn(header, "Folder");
+-        const int cGeosets = FindCsvColumn(header, "Geosets");
+-        const int cAttach = FindCsvColumn(header, "Attach");
+-        const int cSuffixPolicy = FindCsvColumn(header, "SuffixPolicy");
+-        const int cTexturePolicy = FindCsvColumn(header, "TexturePolicy");
+-        const int cFlags = FindCsvColumn(header, "Flags");
++        const int cDisplay = csv::FindColumn(header, "DisplayID");
++        const int cSlot = csv::FindColumn(header, "Slot");
++        int cModel = csv::FindColumn(header, "Model");
++        if (cModel < 0) cModel = csv::FindColumn(header, "ModelStem");
++        if (cModel < 0) cModel = csv::FindColumn(header, "ModelName");
++        int cTexture = csv::FindColumn(header, "Texture");
++        if (cTexture < 0) cTexture = csv::FindColumn(header, "TextureStem");
++        if (cTexture < 0) cTexture = csv::FindColumn(header, "ModelTexture");
++        const int cFolder = csv::FindColumn(header, "Folder");
++        const int cGeosets = csv::FindColumn(header, "Geosets");
++        const int cAttach = csv::FindColumn(header, "Attach");
++        const int cSuffixPolicy = csv::FindColumn(header, "SuffixPolicy");
++        const int cTexturePolicy = csv::FindColumn(header, "TexturePolicy");
++        const int cFlags = csv::FindColumn(header, "Flags");
+ 
+         if (cDisplay < 0 || cModel < 0)
+         {
+@@ -1580,24 +1488,24 @@
+         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
+         {
+             if (lines[lineIndex].empty()) continue;
+-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
++            const std::vector<std::string> row = csv::ParseLine(lines[lineIndex].c_str(), delim);
+             uint32_t displayId = 0;
+-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
++            if (!csv::ParseU32(csv::Field(row, cDisplay), &displayId) || displayId == 0) continue;
+ 
+             SidecarModelEntry e = {};
+-            e.modelSlot = ParseSidecarSlot(CsvField(row, cSlot));
+-            e.modelFlags = ModelFlagsForSuffixPolicy(CsvField(row, cSuffixPolicy));
+-            e.textureFlags = TextureFlagsForPolicy(CsvField(row, cTexturePolicy));
++            e.modelSlot = ParseSidecarSlot(csv::Field(row, cSlot));
++            e.modelFlags = ModelFlagsForSuffixPolicy(csv::Field(row, cSuffixPolicy));
++            e.textureFlags = TextureFlagsForPolicy(csv::Field(row, cTexturePolicy));
+ 
+             uint32_t attach = static_cast<uint32_t>(-1);
+-            if (ParseU32(CsvField(row, cAttach), &attach)) e.attachId = attach;
++            if (csv::ParseU32(csv::Field(row, cAttach), &attach)) e.attachId = attach;
+ 
+             uint32_t extraFlags = 0;
+-            if (ParseU32(CsvField(row, cFlags), &extraFlags)) e.modelFlags |= extraFlags;
++            if (csv::ParseU32(csv::Field(row, cFlags), &extraFlags)) e.modelFlags |= extraFlags;
+ 
+-            CopyString(e.folder, sizeof(e.folder), CsvField(row, cFolder));
+-            CopyString(e.model, sizeof(e.model), CsvField(row, cModel));
+-            CopyString(e.texture, sizeof(e.texture), CsvField(row, cTexture));
++            CopyString(e.folder, sizeof(e.folder), csv::Field(row, cFolder));
++            CopyString(e.model, sizeof(e.model), csv::Field(row, cModel));
++            CopyString(e.texture, sizeof(e.texture), csv::Field(row, cTexture));
+ 
+             char* colon = std::strchr(e.model, ':');
+             if (colon)
+@@ -1605,7 +1513,7 @@
+                 *colon = '\0';
+                 e.geoFilter = ParseGeosetFilter(colon + 1);
+             }
+-            const char* geosets = CsvField(row, cGeosets);
++            const char* geosets = csv::Field(row, cGeosets);
+             if (geosets && *geosets) e.geoFilter = ParseGeosetFilter(geosets);
+             if (!e.model[0]) continue;
+ 
+@@ -1623,21 +1531,21 @@
+         std::vector<std::string> lines;
+         if (!ReadSidecarLines(path, lines)) return;
+ 
+-        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
++        const char delim = csv::DelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
++        const std::vector<std::string> header = csv::ParseLine(lines[0].c_str(), delim);
+         {
+             std::string headerText = lines[0];
+             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
+             EquipLog("sidecar '%s' header: %s", path, headerText.c_str());
+         }
+-        const int cDisplay = FindCsvColumn(header, "DisplayID");
+-        const int cModelIndex = FindCsvColumn(header, "ModelIndex");
+-        const int cModelColumn = FindCsvColumn(header, "ModelColumn");
+-        const int cModel = FindCsvColumn(header, "Model");
+-        const int cTextureType = FindCsvColumn(header, "TextureType");
+-        const int cFolder = FindCsvColumn(header, "Folder");
+-        const int cTexture = FindCsvColumn(header, "Texture");
+-        const int cTargetMode = FindCsvColumn(header, "TargetMode");
++        const int cDisplay = csv::FindColumn(header, "DisplayID");
++        const int cModelIndex = csv::FindColumn(header, "ModelIndex");
++        const int cModelColumn = csv::FindColumn(header, "ModelColumn");
++        const int cModel = csv::FindColumn(header, "Model");
++        const int cTextureType = csv::FindColumn(header, "TextureType");
++        const int cFolder = csv::FindColumn(header, "Folder");
++        const int cTexture = csv::FindColumn(header, "Texture");
++        const int cTargetMode = csv::FindColumn(header, "TargetMode");
+         // NOTE: Layer, SkinSectionIDs, BatchIndexes, TargetSkinSectionIDs, and TargetBatchIndexes
+         // are intentionally not looked up here -- texture-value patching is TextureType-keyed only
+         // (see PatchTargetedMaterialTextures in VirtualPath.cpp), and the hide-by-batch machinery
+@@ -1655,22 +1563,22 @@
+         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
+         {
+             if (lines[lineIndex].empty()) continue;
+-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
++            const std::vector<std::string> row = csv::ParseLine(lines[lineIndex].c_str(), delim);
+             uint32_t displayId = 0;
+-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
++            if (!csv::ParseU32(csv::Field(row, cDisplay), &displayId) || displayId == 0) continue;
+ 
+             SidecarMaterialEntry e = {};
+-            ParseU32(CsvField(row, cModelIndex), &e.modelIndex);
+-            e.modelColumn = ParseModelColumn(CsvField(row, cModelColumn));
++            csv::ParseU32(csv::Field(row, cModelIndex), &e.modelIndex);
++            e.modelColumn = ParseModelColumn(csv::Field(row, cModelColumn));
+             if (e.modelColumn == static_cast<uint32_t>(-1))
+-                e.modelColumn = ParseModelColumn(CsvField(row, cModelIndex));
++                e.modelColumn = ParseModelColumn(csv::Field(row, cModelIndex));
+             if (cTextureType >= 0)
+-                ParseU32(CsvField(row, cTextureType), &e.textureType);
++                csv::ParseU32(csv::Field(row, cTextureType), &e.textureType);
+ 
+-            CopyString(e.folder, sizeof(e.folder), CsvField(row, cFolder));
+-            CopyString(e.model, sizeof(e.model), CsvField(row, cModel));
+-            CopyString(e.texture, sizeof(e.texture), CsvField(row, cTexture));
+-            CopyString(e.targetMode, sizeof(e.targetMode), CsvField(row, cTargetMode));
++            CopyString(e.folder, sizeof(e.folder), csv::Field(row, cFolder));
++            CopyString(e.model, sizeof(e.model), csv::Field(row, cModel));
++            CopyString(e.texture, sizeof(e.texture), csv::Field(row, cTexture));
++            CopyString(e.targetMode, sizeof(e.targetMode), csv::Field(row, cTargetMode));
+             if (!e.texture[0]) continue;
+ 
+             g_sidecarMaterials[displayId].push_back(e);
+--- a/Engine/Source/WXLModules/Weapon/WeaponExtension.cpp
++++ b/Engine/Source/WXLModules/Weapon/WeaponExtension.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "WeaponExtension.hpp"
+ #include "wxl_module.hpp"
++#include "wxl_csv.hpp"
+ 
+ #include <windows.h>
+ 
+@@ -65,101 +66,8 @@
+         out[outSz - 1] = '\0';
+     }
+ 
+-    static std::string TrimCopy(std::string value)
+-    {
+-        size_t first = 0;
+-        while (first < value.size() && (value[first] == ' ' || value[first] == '\t')) ++first;
+-        size_t last = value.size();
+-        while (last > first)
+-        {
+-            const char c = value[last - 1];
+-            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+-            --last;
+-        }
+-        return value.substr(first, last - first);
+-    }
+-
+-    static std::string NormalizeCsvName(const std::string& value)
+-    {
+-        std::string out;
+-        out.reserve(value.size());
+-        for (char c : value)
+-        {
+-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+-            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out.push_back(c);
+-        }
+-        return out;
+-    }
+-
+-    // Field separator of a sidecar CSV, taken from its header line: ';' when the header has one (the column names never contain a
+-    // separator), otherwise ','. Decided per file, never per row: a geoset list such as 401,2301 keeps its commas in a ';' file.
+-    static char CsvDelimiterOf(const char* headerLine)
+-    {
+-        bool quoted = false;
+-        for (const char* p = headerLine; p && *p && *p != '\r' && *p != '\n'; ++p)
+-        {
+-            if (*p == '"') quoted = !quoted;
+-            else if (!quoted && *p == ';') return ';';
+-        }
+-        return ',';
+-    }
+-
+-    static std::vector<std::string> ParseCsvLine(const char* line, char delim = ',')
+-    {
+-        std::vector<std::string> fields;
+-        std::string field;
+-        bool quoted = false;
+-        for (const char* p = line; *p; ++p)
+-        {
+-            char c = *p;
+-            if (c == '\r' || c == '\n')
+-            {
+-                if (!quoted) break;
+-            }
+-            if (quoted)
+-            {
+-                if (c == '"')
+-                {
+-                    if (p[1] == '"') { field.push_back('"'); ++p; }
+-                    else quoted = false;
+-                }
+-                else field.push_back(c);
+-            }
+-            else
+-            {
+-                if (c == '"') quoted = true;
+-                else if (c == delim) { fields.push_back(TrimCopy(field)); field.clear(); }
+-                else field.push_back(c);
+-            }
+-        }
+-        fields.push_back(TrimCopy(field));
+-        return fields;
+-    }
+-
+-    static int FindCsvColumn(const std::vector<std::string>& header, const char* name)
+-    {
+-        const std::string wanted = NormalizeCsvName(name);
+-        for (size_t i = 0; i < header.size(); ++i)
+-            if (NormalizeCsvName(header[i]) == wanted)
+-                return static_cast<int>(i);
+-        return -1;
+-    }
+-
+-    static const char* CsvField(const std::vector<std::string>& row, int column) noexcept
+-    {
+-        if (column < 0 || static_cast<size_t>(column) >= row.size()) return "";
+-        return row[static_cast<size_t>(column)].c_str();
+-    }
+-
+-    static bool ParseU32(const char* text, uint32_t* out) noexcept
+-    {
+-        if (!text || !*text || !out) return false;
+-        char* end = nullptr;
+-        unsigned long value = std::strtoul(text, &end, 10);
+-        if (end == text) return false;
+-        *out = static_cast<uint32_t>(value);
+-        return true;
+-    }
++    // CSV reading (tokenizer, column lookup, number parsers) is shared: Engine/Source/WXL/Sdk/wxl_csv.hpp
++    namespace csv = ::wxl::csv;
+ 
+     static bool ReadSidecarLines(const char* path, std::vector<std::string>& lines)
+     {
+@@ -365,23 +273,23 @@
+         std::vector<std::string> lines;
+         if (!ReadSidecarLines(path, lines)) return;
+ 
+-        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
++        const char delim = csv::DelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
++        const std::vector<std::string> header = csv::ParseLine(lines[0].c_str(), delim);
+         {
+             std::string headerText = lines[0];
+             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
+             WeaponLog("sidecar '%s' header: %s", path, headerText.c_str());
+         }
+-        const int cDisplay = FindCsvColumn(header, "DisplayID");
+-        const int cModel1  = FindCsvColumn(header, "Model1Path");
+-        const int cModel2  = FindCsvColumn(header, "Model2Path"); // optional -- blank column is fine
+-        const int cGeoset1 = FindCsvColumn(header, "Geoset1");    // optional -- absent is fine, not an error
+-        const int cGeoset2 = FindCsvColumn(header, "Geoset2");    // optional -- absent is fine, not an error
+-        const int cModel1Oh = FindCsvColumn(header, "Model1OffhandPath"); // optional -- see
+-        const int cModel2Oh = FindCsvColumn(header, "Model2OffhandPath"); // WeaponModelPaths::offhandPath
+-        const int cGeoset1Oh = FindCsvColumn(header, "Geoset1Offhand");   // optional -- see
+-        const int cGeoset2Oh = FindCsvColumn(header, "Geoset2Offhand");   // WeaponGeosetSpecs::offhandSpec
+-        const int cNoAutoMirror = FindCsvColumn(header, "AutoMirror");  // optional -- see
++        const int cDisplay = csv::FindColumn(header, "DisplayID");
++        const int cModel1  = csv::FindColumn(header, "Model1Path");
++        const int cModel2  = csv::FindColumn(header, "Model2Path"); // optional -- blank column is fine
++        const int cGeoset1 = csv::FindColumn(header, "Geoset1");    // optional -- absent is fine, not an error
++        const int cGeoset2 = csv::FindColumn(header, "Geoset2");    // optional -- absent is fine, not an error
++        const int cModel1Oh = csv::FindColumn(header, "Model1OffhandPath"); // optional -- see
++        const int cModel2Oh = csv::FindColumn(header, "Model2OffhandPath"); // WeaponModelPaths::offhandPath
++        const int cGeoset1Oh = csv::FindColumn(header, "Geoset1Offhand");   // optional -- see
++        const int cGeoset2Oh = csv::FindColumn(header, "Geoset2Offhand");   // WeaponGeosetSpecs::offhandSpec
++        const int cNoAutoMirror = csv::FindColumn(header, "AutoMirror");  // optional -- see
+             // WeaponModelPaths::mirrorOffhand's doc comment for this column's (inverted, opt-in)
+             // meaning. Absent column = false for every row, same as an explicit blank/false value.
+ 
+@@ -395,13 +303,13 @@
+         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
+         {
+             if (lines[lineIndex].empty()) continue;
+-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
++            const std::vector<std::string> row = csv::ParseLine(lines[lineIndex].c_str(), delim);
+ 
+             uint32_t displayId = 0;
+-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
++            if (!csv::ParseU32(csv::Field(row, cDisplay), &displayId) || displayId == 0) continue;
+ 
+             char model1[264] = {};
+-            CopyString(model1, sizeof(model1), CsvField(row, cModel1));
++            CopyString(model1, sizeof(model1), csv::Field(row, cModel1));
+             if (!model1[0]) continue; // Model1Path is required; a row with nothing at all is useless
+ 
+             // First-seen wins, same dedup convention as CreatureExtension's model-path sidecar --
+@@ -415,25 +323,25 @@
+             if (cModel2 >= 0)
+             {
+                 char model2[264] = {};
+-                CopyString(model2, sizeof(model2), CsvField(row, cModel2));
++                CopyString(model2, sizeof(model2), csv::Field(row, cModel2));
+                 entry.path[1] = model2; // stays empty if the column is blank/absent
+             }
+             if (cModel1Oh >= 0)
+             {
+                 char model1Oh[264] = {};
+-                CopyString(model1Oh, sizeof(model1Oh), CsvField(row, cModel1Oh));
++                CopyString(model1Oh, sizeof(model1Oh), csv::Field(row, cModel1Oh));
+                 entry.offhandPath[0] = model1Oh; // stays empty if blank/absent -- no offhand
+                                                    // override for column 0, mainhand bake used as-is
+             }
+             if (cModel2Oh >= 0)
+             {
+                 char model2Oh[264] = {};
+-                CopyString(model2Oh, sizeof(model2Oh), CsvField(row, cModel2Oh));
++                CopyString(model2Oh, sizeof(model2Oh), csv::Field(row, cModel2Oh));
+                 entry.offhandPath[1] = model2Oh;
+             }
+             if (cNoAutoMirror >= 0)
+             {
+-                const std::string v = NormalizeCsvName(CsvField(row, cNoAutoMirror));
++                const std::string v = csv::NormalizeName(csv::Field(row, cNoAutoMirror));
+                 // "shield" is deliberately NOT special-cased here anymore: under the old opt-out
+                 // semantics it meant "this is a shield-like item, suppress the mirror-by-default
+                 // fallback", which made sense when mirroring was the default. Under the new opt-in
+@@ -447,10 +355,10 @@
+             if (cGeoset1 >= 0 || cGeoset2 >= 0 || cGeoset1Oh >= 0 || cGeoset2Oh >= 0)
+             {
+                 WeaponGeosetSpecs geo;
+-                if (cGeoset1 >= 0) geo.spec[0] = ParseWeaponGeosetSpec(CsvField(row, cGeoset1));
+-                if (cGeoset2 >= 0) geo.spec[1] = ParseWeaponGeosetSpec(CsvField(row, cGeoset2));
+-                if (cGeoset1Oh >= 0) geo.offhandSpec[0] = ParseWeaponGeosetSpec(CsvField(row, cGeoset1Oh));
+-                if (cGeoset2Oh >= 0) geo.offhandSpec[1] = ParseWeaponGeosetSpec(CsvField(row, cGeoset2Oh));
++                if (cGeoset1 >= 0) geo.spec[0] = ParseWeaponGeosetSpec(csv::Field(row, cGeoset1));
++                if (cGeoset2 >= 0) geo.spec[1] = ParseWeaponGeosetSpec(csv::Field(row, cGeoset2));
++                if (cGeoset1Oh >= 0) geo.offhandSpec[0] = ParseWeaponGeosetSpec(csv::Field(row, cGeoset1Oh));
++                if (cGeoset2Oh >= 0) geo.offhandSpec[1] = ParseWeaponGeosetSpec(csv::Field(row, cGeoset2Oh));
+                 g_sidecarWeaponGeoset.emplace(displayId, geo);
+             }
+ 
+@@ -467,17 +375,17 @@
+         std::vector<std::string> lines;
+         if (!ReadSidecarLines(path, lines)) return;
+ 
+-        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
++        const char delim = csv::DelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
++        const std::vector<std::string> header = csv::ParseLine(lines[0].c_str(), delim);
+         {
+             std::string headerText = lines[0];
+             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
+             WeaponLog("sidecar '%s' header: %s", path, headerText.c_str());
+         }
+-        const int cDisplay = FindCsvColumn(header, "DisplayID");
+-        const int cColumn  = FindCsvColumn(header, "ModelColumn");
+-        const int cTexType = FindCsvColumn(header, "TextureType");
+-        const int cTexPath = FindCsvColumn(header, "TexturePath");
++        const int cDisplay = csv::FindColumn(header, "DisplayID");
++        const int cColumn  = csv::FindColumn(header, "ModelColumn");
++        const int cTexType = csv::FindColumn(header, "TextureType");
++        const int cTexPath = csv::FindColumn(header, "TexturePath");
+ 
+         if (cDisplay < 0 || cColumn < 0 || cTexType < 0 || cTexPath < 0)
+         {
+@@ -490,15 +398,15 @@
+         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
+         {
+             if (lines[lineIndex].empty()) continue;
+-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
++            const std::vector<std::string> row = csv::ParseLine(lines[lineIndex].c_str(), delim);
+ 
+             uint32_t displayId = 0;
+-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
++            if (!csv::ParseU32(csv::Field(row, cDisplay), &displayId) || displayId == 0) continue;
+ 
+             SidecarWeaponTextureEntry e = {};
+-            if (!ParseU32(CsvField(row, cColumn), &e.modelColumn) || e.modelColumn > 1) continue;
+-            if (!ParseU32(CsvField(row, cTexType), &e.textureType)) continue;
+-            CopyString(e.texturePath, sizeof(e.texturePath), CsvField(row, cTexPath));
++            if (!csv::ParseU32(csv::Field(row, cColumn), &e.modelColumn) || e.modelColumn > 1) continue;
++            if (!csv::ParseU32(csv::Field(row, cTexType), &e.textureType)) continue;
++            CopyString(e.texturePath, sizeof(e.texturePath), csv::Field(row, cTexPath));
+             if (!e.texturePath[0]) continue;
+ 
+             // Dedup by (displayId, modelColumn, textureType), first-seen wins -- same reasoning as
+--- a/Tools/WxlModuleTest/csv_test.cpp
++++ b/Tools/WxlModuleTest/csv_test.cpp
+@@ -0,0 +1,48 @@
++// Tests of Engine/Source/WXL/Sdk/wxl_csv.hpp. g++ -std=c++17 -I Engine/Source/WXL/Sdk csv_test.cpp && ./a.out [file.csv ...]
++// With file arguments it also prints how each file parses (header, delimiter, rows, comments).
++#include "wxl_csv.hpp"
++#include <cstdio>
++#include <fstream>
++#include <sstream>
++
++static int g_fail = 0;
++#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++g_fail; } } while (0)
++
++int main(int argc, char** argv)
++{
++    using namespace wxl::csv;
++    // tokenizer
++    { auto f = ParseLine("a, b ,\"c,d\",\"e\"\"f\","); CHECK(f.size() == 5); CHECK(f[1] == "b"); CHECK(f[2] == "c,d"); CHECK(f[3] == "e\"f"); CHECK(f[4] == ""); }
++    { auto f = ParseLine("71015;;Gloves;401,2301;19", ';'); CHECK(f.size() == 5); CHECK(f[3] == "401,2301"); CHECK(f[1] == ""); }
++    { auto f = ParseLine("\"a;b\";c", ';'); CHECK(f.size() == 2); CHECK(f[0] == "a;b"); }
++    CHECK(DelimiterOf("DisplayID;Slot;Model\r\n") == ';'); CHECK(DelimiterOf("DisplayID,Slot") == ','); CHECK(DelimiterOf("\"a;b\",c") == ',');
++    // columns
++    { auto h = ParseLine("DisplayID,Model1Path, Animations"); CHECK(FindColumn(h, "displayid") == 0); CHECK(FindColumn(h, "Model_1_Path") == 1);
++      CHECK(FindColumn(h, "Animations") == 2); CHECK(FindColumn(h, "Nope") == -1); CHECK(std::string(Field(h, 7)) == ""); CHECK(std::string(Field(h, -1)) == ""); }
++    // numbers
++    { uint32_t u = 0; CHECK(ParseU32("123abc", &u) && u == 123); CHECK(!ParseU32("", &u)); CHECK(!ParseU32("x1", &u));
++      uint64_t m = 0; CHECK(ParseU64("0x10", &m) && m == 16); CHECK(ParseU64(" 2147483648 ", &m) && m == 2147483648ull); CHECK(!ParseU64("12x", &m)); CHECK(!ParseU64("-1", &m));
++      float x = 0; CHECK(ParseFloat("0.08", &x) && x > 0.079f); CHECK(!ParseFloat("Default", &x)); CHECK(!ParseFloat("1.5x", &x)); }
++    // table: plain comma file, CRLF
++    { Table t; CHECK(t.Parse("DisplayID,Slot\r\n1,Head\r\n\r\n2,Chest\r\n")); CHECK(t.delim == ','); CHECK(t.rows.size() == 2); CHECK(t.col("slot") == 1); CHECK(t.rows[1][1] == "Chest"); }
++    // table: ';' file, geoset commas survive, BOM, LF only, no final newline
++    { Table t; CHECK(t.Parse("\xEF\xBB\xBF" "DisplayID;Geosets;Attach\n71015;401,2301;19")); CHECK(t.delim == ';'); CHECK(t.rows.size() == 1); CHECK(t.rows[0][1] == "401,2301"); CHECK(t.rows[0][2] == "19"); }
++    // table: header written as a comment, comment lines before and after
++    { Table t; CHECK(t.Parse("# spell id, degrees\n#ID,ConeDegrees\n4520,53\n# note\n5010,53\n")); CHECK(t.headerWasComment); CHECK(t.header.size() == 2);
++      CHECK(t.col("ConeDegrees") == 1); CHECK(t.rows.size() == 2); CHECK(t.comments.size() == 2); }
++    // table: documentation comment block is not mistaken for the header; ';' separated; tabs around cells
++    { Table t; CHECK(t.Parse("# SpellVisualExtra.csv: put it in the WXL folder\n#\n# TargetCastKit   drawn once\n\tID;\tTargetCastKit;\tSpellID\n\t5;\t100;\t\n")); CHECK(t.delim == ';');
++      CHECK(!t.headerWasComment); CHECK(t.col("SpellID") == 2); CHECK(t.rows.size() == 1); CHECK(t.rows[0][1] == "100"); CHECK(t.comments.size() == 3); }
++    // table: headerless file, columns by position
++    { Table t; Options o; o.hasHeader = false; CHECK(t.Parse("# spell id, degrees\n2643,60\n12345;90\n", o)); CHECK(t.rows.size() == 2); CHECK(t.rows[0][1] == "60"); CHECK(t.comments.size() == 1); }
++    // table: no header at all in a file that needs one
++    { Table t; CHECK(!t.Parse("# only a comment\n")); }
++    for (int i = 1; i < argc; ++i)
++    {
++        std::ifstream in(argv[i], std::ios::binary); std::stringstream ss; ss << in.rdbuf(); Table t;
++        const bool ok = t.Parse(ss.str());
++        std::printf("%-40s ok=%d delim='%c' header=%zu cols rows=%zu comments=%zu%s\n", argv[i], ok, t.delim == '\t' ? 'T' : t.delim, t.header.size(), t.rows.size(), t.comments.size(), t.headerWasComment ? " (header is a comment)" : "");
++    }
++    std::printf(g_fail ? "%d FAILED\n" : "all csv tests passed\n", g_fail);
++    return g_fail ? 1 : 0;
++}
+--- a/Tools/WxlModuleTest/run_csv_tests.sh
++++ b/Tools/WxlModuleTest/run_csv_tests.sh
+@@ -0,0 +1,10 @@
++#!/bin/sh
++# Builds the shared CSV header's test with g++ and runs it. Extra arguments are CSV files whose parse is printed.
++#   ./run_csv_tests.sh [file.csv ...]        (exit code 0 = everything passed)
++set -e
++HERE=$(cd "$(dirname "$0")" && pwd)
++R=$(cd "$HERE/../.." && pwd)
++OUT=${TMPDIR:-/tmp}/wxl_csv_test
++mkdir -p "$OUT"
++g++ -std=c++17 -O2 -Wall -Wextra -I "$R/Engine/Source/WXL/Sdk" "$HERE/csv_test.cpp" -o "$OUT/csv_test"
++"$OUT/csv_test" "$@"
