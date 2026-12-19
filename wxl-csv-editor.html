@@ -55,6 +55,17 @@ tr.w td.msg{color:var(--warn)}tr.e td.msg{color:var(--err)}
 .drop{position:fixed;inset:0;background:color-mix(in srgb,var(--acc) 22%,transparent);border:3px dashed var(--acc);display:none;align-items:center;justify-content:center;font:600 22px "Segoe UI",sans-serif;z-index:20;pointer-events:none}
 body.dragging .drop{display:flex}
 footer{padding:7px 18px;border-top:1px solid var(--line);background:var(--panel);color:var(--dim);font-size:12.5px;display:flex;gap:14px;flex-wrap:wrap}
+dialog{width:min(980px,94vw);max-height:88vh;padding:0;border:1px solid var(--line);border-radius:10px;background:var(--panel);color:var(--text)}
+dialog::backdrop{background:rgba(5,8,14,.55)}
+.mh{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--panel)}
+.mh h3{margin:0;font:600 18px "Bahnschrift","Segoe UI",sans-serif;flex:1}
+.mb{padding:6px 18px 18px;overflow:auto;max-height:calc(88vh - 62px)}
+.mb p{margin:10px 0;max-width:90ch}
+.mb table td,.mb table th{vertical-align:top;padding:7px 8px;border-bottom:1px solid var(--line);position:static}
+.mb td:first-child{font-family:"Cascadia Mono",Consolas,monospace;font-size:12.5px;white-space:nowrap;font-weight:600}
+.mb td.u{color:var(--dim);font-style:italic}
+.mb .vals{color:var(--dim);font-size:13px}
+.mb .note{border-left:4px solid var(--acc);padding:6px 12px;background:color-mix(in srgb,var(--acc) 8%,transparent);margin:12px 0}
 @media (max-width:760px){body{grid-template-columns:1fr;grid-template-rows:auto 1fr}aside{border-right:0;border-bottom:1px solid var(--line);max-height:38vh}main{height:auto;min-height:60vh}}
 @media (prefers-reduced-motion:no-preference){.nav{transition:background .12s}}
 </style>
@@ -80,21 +91,23 @@ footer{padding:7px 18px;border-top:1px solid var(--line);background:var(--panel)
       <button class="b" id="sort">Sort by first column</button>
       <button class="b" id="exp">Export this file</button>
       <button class="b" id="clr">Clear table</button>
+      <button class="b" id="help">Help</button>
     </div>
   </header>
   <div class="wrap" id="wrap"></div>
   <footer><span id="stat"></span><span>Drop CSV files anywhere to import. Files are matched by their header row, so names like WXLItemDisplayModels_1.csv work. Everything stays in this browser tab and is autosaved locally.</span></footer>
 </main>
+<dialog id="man" aria-labelledby="mt"><div class="mh"><h3 id="mt"></h3><button class="b" id="mx">Close</button></div><div class="mb" id="mbody"></div></dialog>
 <div class="drop">Drop CSV files to import</div>
 <script>
 "use strict";
 const SLOTS=["Head","Shoulder","Shirt","Chest","Belt","Waist","Pants","Leg","Gloves","Feet","Bracers","Cape","Tabard"];
 const FOLDERS=["Head","Shoulder","Collections","Waist","Hand","Foot","Leg","Torso","Cape","Tabard"];
-const C=(n,t,o,w,d)=>({n,t:t||"t",o,w:w||160,d:d||""});
+const C=(n,t,o,w,d,x)=>({n,t:t||"t",o,w:w||160,d:d||"",x:x||{}});
 const SCHEMA={
  equip:{g:"Equipment",label:"Display models",file:"WXLItemDisplayModels.csv",eol:"\r\n",ref:null,
-  hint:"One row per model piece of an item display. Shoulders use two rows (side L and R). Slot must match what the display really is: the equip module looks rows up by display id and slot.",
-  cols:[C("DisplayID","n",0,80),C("ItemID","n",0,70),C("Slot","e",SLOTS,95,"Chest"),C("Layer","e",["Base"],70,"Base"),C("Side","e",["C","L","R"],55,"C"),C("Folder","e",FOLDERS,105),C("Model","t",0,300),C("Texture","t",0,300),C("Geosets","t",0,110),C("Attach","n",0,60),C("SuffixPolicy","e",["DBC","None"],90,"DBC"),C("TexturePolicy","e",["Exact"],90,"Exact"),C("Flags","t",0,70)]},
+  hint:"One row per model piece of an item display. Shoulders use two rows (side L and R). The Slot column is ignored by the client.",
+  cols:[C("DisplayID","n",0,80),C("ItemID","n",0,70),C("Slot","e",SLOTS,95,""),C("Layer","e",["Base"],70,"Base"),C("Side","e",["C","L","R"],55,"C"),C("Folder","e",FOLDERS,105),C("Model","t",0,300),C("Texture","t",0,300),C("Geosets","t",0,110),C("Attach","n",0,60),C("SuffixPolicy","e",["DBC","None"],90,"DBC"),C("TexturePolicy","e",["Exact"],90,"Exact"),C("Flags","t",0,70)]},
  mats:{g:"Equipment",label:"Materials",file:"WXLItemDisplayModelMaterials.csv",eol:"\r\n",ref:["equip","DisplayID"],
   hint:"Extra texture layers per model, by texture type (2 = object skin, 3, 4 ...). The DisplayID must exist in the display models file.",
   cols:[C("DisplayID","n",0,80),C("ModelIndex","n",0,80,"0"),C("ModelColumn","e",["ModelName_1","ModelName_2"],115,"ModelName_1"),C("Model","t",0,300),C("TextureType","n",0,80),C("Folder","e",FOLDERS,105),C("Texture","t",0,320),C("TargetMode","e",["SkinMapOnly"],110,"SkinMapOnly")]},
@@ -117,6 +130,36 @@ const SCHEMA={
   hint:"Texture per type for a creature display id (11, 12, 13 are the creature skin slots).",
   cols:[C("DisplayID","n",0,80),C("TextureType","n",0,100),C("TexturePath","t",0,520)]}
 };
+const I=(n,w,x)=>C(n,"n",0,w||90,"",x), F=(n,w,x)=>C(n,"f",0,w||90,"",x);
+const K="Kit", FX=(n)=>I(n,105);
+const PHR={r:[0,100]}, PHN={r:[-100,100]};
+Object.assign(SCHEMA,{
+ cone:{g:"Spells",label:"Cone angles",file:"SpellsCone.csv",eol:"\r\n",delim:",",hp:"#",uniq:"spell id",ref:null,
+  hint:"Spells whose area is a cone, with the cone's opening in degrees. Read by the spell area module (no header needed there).",
+  cols:[I("ID",100),C("ConeDegrees","f",0,120,"90",{r:[0.001,360]})]},
+ attr:{g:"Spells",label:"Custom attributes",file:"SpellsCustomAttribute.csv",eol:"\r\n",delim:",",hp:"#",uniq:"spell id",ref:null,
+  hint:"Export of the server's custom spell attributes. Only bit 2 (cone behind) and bit 4 (cone is a line) matter to the client; the other bits are ignored.",
+  cols:[I("spell_id",100),C("attributes","a",0,170,"4")]},
+ jump:{g:"Spells",label:"Jump distance",file:"SpellsJumpDistance.csv",eol:"\r\n",delim:",",hp:"#",uniq:"spell id",ref:null,
+  hint:"Radius in yards of the first jump of chain spells, from the server's spell_jump_distance table.",
+  cols:[I("ID",100),C("JumpDistance","f",0,130,"",{r:[0.001,1000]})]},
+ sve:{g:"Spells",label:"Spell visual extra",file:"SpellVisualExtra.csv",eol:"\r\n",delim:";",idOpt:true,uniq:"ID or SpellID",
+  key:r=>r.ID?"v"+r.ID:r.SpellID?"s"+r.SpellID:"",ref:null,
+  hint:"Extra visual kits and effects per SpellVisual id (an ID row) or per single spell (a SpellID row, leave ID empty). Separator is ';'.",
+  cols:[I("ID",80),I("TargetPrecastKit",125),I("TargetCastKit",110),I("TargetChannelKit",125),I("TargetPrecastAreaKit",150),I("SecondProjectile",125),I("SecondImpactKit",120),I("SecondPrecastKit",125),I("SecondCastKit",115),I("SecondProjectileMotion",160),I("ProjectileFlags",120,{in:["0","1","2"]}),
+   FX("CasterPrecastEffect"),FX("CasterCastEffect"),FX("CasterChannelEffect"),FX("CasterStateEffect"),FX("TargetPrecastEffect"),FX("TargetCastEffect"),FX("TargetChannelEffect"),FX("TargetStateEffect"),I("SpellID",90)]},
+ vfx:{g:"Spells",label:"Visual effects",file:"VisualEffectsExtra.csv",eol:"\r\n",delim:";",uniq:"ID",ref:null,
+  hint:"Library of ghost looks. The Effect columns of Spell visual extra name them by ID. Separator is ';'.",
+  cols:[I("ID",70,{r:[1,4294967295]}),F("StateTransparency",120,{r:[1,100]}),F("AlphaRampUp",100,{r:[0,100]}),I("Color",80),C("ColorLevel","i",0,90,"",{in:["-1","0","1","2"]}),I("ColorSlot",80,{r:[0,2]}),I("ColorShiftTime",110),I("EffectType",90,{in:["0","1"]}),F("FresnelPower",100),F("FresnelIntensity",110),I("FadeMs",80),I("DurationMs",100),I("KeepModel",90,{in:["0","1","3"]}),I("FresnelColor",100),C("FresnelColorLevel","i",0,120,"",{in:["-1","0","1","2"]}),I("FresnelColorSlot",115,{r:[0,2]}),I("FresnelColorShiftTime",150),I("ApplicationPoint",125),C("OverlayTexture","t",0,300),F("OverlayIntensity",115,{r:[0,100]}),F("OverlayScrollX",105,{r:[-100,100]}),F("OverlayScrollY",105,{r:[-100,100]}),I("TextureMode",95,{in:["0","1"]})]},
+ phys:{g:"Physics",label:"Physics override",file:"PhysicsOverride.csv",eol:"\r\n",delim:",",uniq:"kind and display id",key:r=>(r.Kind||"")+"|"+(r.DisplayId||""),ref:null,
+  hint:"Physics multipliers for one item or creature display. A number replaces the ini value; empty, NA or Default keeps it.",
+  cols:[C("Kind","e",["Item","Creature"],85,"Item",{in:["Item","Creature"]}),I("DisplayId",90),
+   ...["GravityScale","LinearDampingScale","AngularDampingScale","InertiaScale","MassScale","FrictionScale","RestitutionScale","SwingLimitScale","TwistLimitScale","JointStiffnessScale","JointDampingScale","MotorTorqueScale","FollowScale","Buoyancy"].map(n=>C(n,"p",0,n.length*8.5+20,"",n=="GravityScale"||n=="Buoyancy"?PHN:PHR)),C("Note","t",0,260)]}
+});
+SCHEMA.equip.key=r=>[r.DisplayID,r.Side,r.Layer,r.Model].join("|");SCHEMA.equip.uniq="display id, side, layer and model";
+SCHEMA.wmod.uniq="display id";SCHEMA.cmod.uniq="display id";
+function rowKey(k,r){const s=SCHEMA[k];return s.key?s.key(r):(r[s.cols[0].n]||"").trim()}
+["equip","mats","anim","helm","wmod","wtex","cmod","ctex"].forEach(k=>SCHEMA[k].delim=";"); // exported with ";" (the client reads ";" or ",")
 const KEYS=Object.keys(SCHEMA);
 let data={},cur="equip",filter="";
 KEYS.forEach(k=>data[k]={rows:[],eol:SCHEMA[k].eol,hdr:null});
@@ -124,28 +167,37 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
 /* ---- CSV ---- */
-function parseCSV(t){t=t.replace(/^\uFEFF/,"");const out=[];let r=[],f="",q=false;
+function parseCSV(t,d){d=d||",";t=t.replace(/^\uFEFF/,"");const out=[];let r=[],f="",q=false;
  for(let i=0;i<t.length;i++){const c=t[i];
   if(q){if(c=='"'){if(t[i+1]=='"'){f+='"';i++}else q=false}else f+=c}
-  else if(c=='"')q=true;else if(c==","){r.push(f);f=""}
+  else if(c=='"')q=true;else if(c==d){r.push(f);f=""}
   else if(c=="\n"||c=="\r"){if(c=="\r"&&t[i+1]=="\n")i++;r.push(f);out.push(r);r=[];f=""}
   else f+=c}
  if(f!==""||r.length){r.push(f);out.push(r)}
  return out.filter(x=>!(x.length==1&&x[0]===""))}
-const q1=v=>/[",\r\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;
-function toCSV(k){const s=SCHEMA[k],d=data[k];const hdr=d.hdr||s.cols.map(c=>c.n);
- return [hdr.join(","),...d.rows.map(r=>s.cols.map(c=>q1(r[c.n]??"")).join(","))].join(d.eol)+d.eol}
+const q1=(v,d)=>(v.includes(d)||/["\r\n]/.test(v))?'"'+v.replace(/"/g,'""')+'"':v;
+function toCSV(k){const s=SCHEMA[k],d=data[k],dl=s.delim||",";const names=d.hdr||s.cols.map(c=>c.n);
+ const hp=d.hp!==undefined?d.hp:(s.hp||"");
+ return [...(d.pre||[]),hp+names.join(dl),...d.rows.map(r=>s.cols.map(c=>q1(r[c.n]??"",dl)).join(dl)),...(d.tail||[])].join(d.eol)+d.eol}
 function detect(hdr,name){const h=hdr.map(x=>x.trim());
  for(const k of KEYS){const n=SCHEMA[k].cols.map(c=>c.n);if(n.length==h.length&&n.every((x,i)=>x==h[i]))return k}
  let best=null,sc=0;for(const k of KEYS){const n=SCHEMA[k].cols.map(c=>c.n),m=n.filter(x=>h.includes(x)).length;if(m>sc){sc=m;best=k}}
  return sc>=2?best:null}
+// A file = comment lines, one header line (a leading # is allowed), data rows, comment lines. Comments are kept and written back.
+function readFile(txt,name){const lines=txt.replace(/^\uFEFF/,"").split(/\r\n|\n|\r/),pre=[],tail=[],body=[];
+ let k=null,hp="",dl=",",raw=null;
+ for(const L of lines){const t=L.trim();if(!t)continue;
+  if(!k){const p=t[0]=="#"?"#":"",h=p?t.slice(1):t;
+   for(const d of [";","\t",","]){if(!h.includes(d))continue;const toks=h.split(d),kk=detect(toks,name);
+    if(kk&&toks.map(x=>x.trim()).every(x=>SCHEMA[kk].cols.some(c=>c.n==x))){k=kk;hp=p;dl=d;raw=toks;break}}
+   if(!k)pre.push(L);continue}
+  (t[0]=="#"?tail:body).push(L)}
+ if(!k)return null;const s=SCHEMA[k],h=raw.map(x=>x.trim());
+ const rows=parseCSV(body.join("\n"),dl).map(r=>{const o={};s.cols.forEach(c=>o[c.n]=(r[h.indexOf(c.n)]??"").trim());return o});
+ return{k,d:{rows,eol:txt.includes("\r\n")?"\r\n":"\n",hdr:dl==";"?null:raw,dl,hp,pre,tail}}}
 async function importFiles(files){const msgs=[];
- for(const f of files){const rows=parseCSV(await f.text());if(!rows.length){msgs.push(f.name+": empty");continue}
-  const k=detect(rows[0],f.name);if(!k){msgs.push(f.name+": header not recognised");continue}
-  const s=SCHEMA[k],h=rows[0].map(x=>x.trim());const txt=await f.text();
-  data[k]={rows:rows.slice(1).map(r=>{const o={};s.cols.forEach(c=>o[c.n]=(r[h.indexOf(c.n)]??"").trim());return o}),
-   eol:txt.includes("\r\n")?"\r\n":"\n",hdr:rows[0]};
-  msgs.push(f.name+" → "+s.label+" ("+data[k].rows.length+" rows)");cur=k}
+ for(const f of files){const r=readFile(await f.text(),f.name);if(!r){msgs.push(f.name+": header not recognised");continue}
+  data[r.k]=r.d;cur=r.k;msgs.push(f.name+" → "+SCHEMA[r.k].label+" ("+r.d.rows.length+" rows, "+(r.d.pre.length+r.d.tail.length)+" comment lines kept)")}
  save();render();$("#stat").textContent=msgs.join("   ")}
 
 /* ---- validation ---- */
@@ -153,25 +205,139 @@ const KW=[[/helm/,["Head"]],[/shoulder/,["Shoulder"]],[/glove|gauntlet|hand_/,["
 const CANON={Waist:"Belt",Leg:"Pants"};
 function check(k,r,ctx){const s=SCHEMA[k],m=[];let lvl="";
  const bad=t=>{m.push(t);lvl="e"},warn=t=>{m.push(t);if(!lvl)lvl="w"};
- s.cols.forEach(c=>{const v=r[c.n]??"";if(c.t=="n"&&v!==""&&!/^\d+$/.test(v))bad(c.n+" must be a whole number");
-  if(c.t=="f"&&v!==""&&isNaN(+v))bad(c.n+" must be a number")});
- const idc=s.cols[0].n;if(!(r[idc]||"").trim())bad(idc+" is required");
- const req={equip:["Slot","Model"],mats:["Model","TextureType","Texture"],wmod:["Model1Path"],wtex:["TextureType","TexturePath"],cmod:["CreatureModelPath"],ctex:["TextureType","TexturePath"],helm:["Model"]}[k]||[];
+ s.cols.forEach(c=>{const v=r[c.n]??"";if(v==="")return;const x=c.x||{};
+  if(c.t=="n"&&!/^\d+$/.test(v))return bad(c.n+" must be a whole number");
+  if(c.t=="i"&&!/^-?\d+$/.test(v))return bad(c.n+" must be a whole number");
+  if(c.t=="a"&&!/^(0x[0-9a-f]+|\d+)$/i.test(v))return bad(c.n+" must be a number (0x hex is allowed)");
+  if(c.t=="p"&&/^(default|na)$/i.test(v))return;
+  if((c.t=="f"||c.t=="p")&&(isNaN(+v)||/^\s*$/.test(v)))return bad(c.n+" must be a number"+(c.t=="p"?", NA or Default":""));
+  if(x.r&&+v<x.r[0]||x.r&&+v>x.r[1])warn(c.n+" should be "+x.r[0]+" to "+x.r[1]+(c.t=="p"?" (the module clamps it)":""));
+  if(x.in&&!x.in.includes(v))warn(c.n+" should be one of "+x.in.join(", "))});
+ const idc=s.cols[0].n;if(!(r[idc]||"").trim()&&!s.idOpt)bad(idc+" is required");
+ const req={equip:["Model"],phys:["Kind"],mats:["Model","TextureType","Texture"],wmod:["Model1Path"],wtex:["TextureType","TexturePath"],cmod:["CreatureModelPath"],ctex:["TextureType","TexturePath"],helm:["Model"]}[k]||[];
  req.forEach(n=>{if(!(r[n]||"").trim())bad(n+" is empty")});
  s.cols.forEach(c=>{if(/Path$|^Texture$|^Model$/.test(c.n)&&(r[c.n]||"").includes("/"))warn(c.n+" uses '/', the client expects '\\'")});
  ["Geosets","Geoset","Geoset1","Geoset2","Geoset1Offhand","Geoset2Offhand"].forEach(n=>{const v=r[n];if(v&&!/^\d+(,\d+)*$/.test(v.replace(/\s/g,"")))bad(n+" must be numbers separated by commas")});
- if(k=="equip"&&r.Model&&r.Slot){const mod=r.Model.toLowerCase();for(const[re,ok]of KW)if(re.test(mod)){if(!ok.includes(r.Slot))warn("Model looks like "+ok[0]+" but Slot is "+r.Slot+" (lookups are by slot)");break}}
  if(k=="wmod"&&r.AutoMirror&&r.AutoMirror!="1")bad("AutoMirror is empty or 1");
  if(s.ref){const[pk,pc]=s.ref;if(r[idc]&&!ctx.ids[pk].has(r[idc].trim()))warn("No row with this id in "+SCHEMA[pk].label)}
- const key=k=="equip"?[r.DisplayID,CANON[r.Slot]||r.Slot,r.Side,r.Layer].join("|"):k=="wmod"||k=="cmod"?r[idc]:null;
- if(key&&ctx.dup[k][key]>1)warn(k=="equip"?"Another row has the same display id, slot, side and layer":"Duplicate id");
+ if(s.uniq){const key=rowKey(k,r);if(key.replace(/[|]/g,"")&&ctx.dup[k][key]>1)warn("Duplicate: another row has the same "+s.uniq)}
+ if(k=="attr"&&r.attributes!==""&&!/^\s*$/.test(r.attributes||"")&&/^(0x[0-9a-f]+|\d+)$/i.test(r.attributes)){const v=Number(r.attributes),b=!!(v&2),l=!!(v&4);
+  m.push(b&&l?"CONE_BACK + CONE_LINE: a line pointing behind the caster":b?"CONE_BACK: the cone is behind the caster":l?"CONE_LINE: the cone is a line in front":"no effect in the client (neither bit 2 nor bit 4)")}
+ if(k=="sve"){const id=(r.ID||"").trim(),sp=(r.SpellID||"").trim();
+  if(!id&&!sp)bad("ID or SpellID is required");else if(id&&sp)warn("A SpellID row should leave ID empty");
+  if(sp&&["SecondProjectile","SecondImpactKit","SecondPrecastKit","SecondCastKit","SecondProjectileMotion","ProjectileFlags"].some(n=>r[n]))warn("Second-projectile columns are for ID rows only");
+  s.cols.forEach(c=>{if(/Effect$/.test(c.n)&&r[c.n]&&r[c.n]!="0"&&/^\d+$/.test(r[c.n])&&!ctx.ids.vfx.has(r[c.n]))warn(c.n+" "+r[c.n]+" is not in Visual effects")})}
+ if(k=="vfx"){if(r.ColorLevel=="-1"&&!r.ColorShiftTime)warn("ColorLevel -1 needs ColorShiftTime");if(r.FresnelColorLevel=="-1"&&!r.FresnelColorShiftTime)warn("FresnelColorLevel -1 needs FresnelColorShiftTime");
+  if(r.OverlayTexture&&(r.OverlayTexture.length>95||!/\.blp$/i.test(r.OverlayTexture)))warn("OverlayTexture must be a .blp path of up to 95 characters");
+  if(/^\d+$/.test(r.ApplicationPoint||"")&&+r.ApplicationPoint){const n=[[1,"mount"],[2,"body and armor"],[4,"main hand"],[8,"off hand"],[16,"ranged"],[32,"shield"],[64,"quiver"],[2147483648,"other models"]].filter(([b])=>Math.floor(+r.ApplicationPoint/b)%2==1).map(x=>x[1]);m.push("on: "+(n.join(", ")||"nothing"))}}
  return{lvl,msg:m.join("; ")}}
 function context(){const ids={},dup={};
  KEYS.forEach(k=>{const idc=SCHEMA[k].cols[0].n;ids[k]=new Set(data[k].rows.map(r=>(r[idc]||"").trim()));dup[k]={};
-  data[k].rows.forEach(r=>{const key=k=="equip"?[r.DisplayID,CANON[r.Slot]||r.Slot,r.Side,r.Layer].join("|"):r[idc];dup[k][key]=(dup[k][key]||0)+1})});
+  data[k].rows.forEach(r=>{const key=rowKey(k,r);dup[k][key]=(dup[k][key]||0)+1})});
  return{ids,dup}}
 
 /* ---- UI ---- */
+const SV="Head, Shoulder, Shirt, Chest (or Robe), Belt (or Waist), Pants (or Leg), Feet (or Boot), Bracers (or Wrist), Gloves (or Hand), Cape (or Back), Tabard, or the numbers 0 to 13. Empty = any slot.";
+const GEO="Comma-separated geoset (skin section) ids, up to 16, for example 1301 or 401,2301. Only these sections of the model are shown. Empty = show the whole model.";
+const TT="Texture type declared by the model: 1 skin, 2 object skin, 3 weapon blade, 4 weapon handle, 6 hair, 8 skin extra, 11 / 12 / 13 creature skin 1 / 2 / 3 (others exist).";
+const U="Not read by the game module";
+const HELP={
+equip:{about:"Describes the model pieces drawn for an item display: helms, shoulders, chests, belts and so on. Read by the equip module at start-up. A row is found by DisplayID; rows with the same id are all attached. With [Equip] CsvOnly=1 a display with no row here gets nothing at all.",
+ c:{DisplayID:["The ItemDisplayInfo id the client asks for when the item is equipped. Required.","Whole number above 0."],
+ ItemID:[U+". Free field for your own notes.","Whole number or empty."],
+ Slot:["Ignored by the client since patch 206: every row of the display id is used whatever slot the item is equipped in. Leave it empty or fill it for your own reference.",SV],
+ Layer:[U+". Kept for readability.","Base"],
+ Side:[U+". Documents which shoulder the row is for; the Attach value is what really separates left from right.","C (centre), L, R"],
+ Folder:["Folder the model is looked up in. Empty = the slot's own default folder. Collections are always drawn with race and gender suffixes.","Head, Shoulder, Waist, Hand, Foot, Leg, Torso, Cape, Tabard, Collections, or a custom folder name."],
+ Model:["Model file name without folder, like the DBC writes it (.mdx accepted). A suffix may be added by SuffixPolicy. 'name:401,2301' is read as a geoset filter if Geosets is empty. Required.","File name such as leather_raiddruid_d_01_helm.mdx"],
+ Texture:["Base texture name, no extension, bound to the model. Empty = no texture from this row.","Texture name"],
+ Geosets:[GEO,"e.g. 1301, 401,2301, empty"],
+ Attach:["Attachment point on the character the model is attached to. 'left|right' gives each side its own point. Empty = the slot default.","A number. In your files: 11 helm, 6 left shoulder, 5 right shoulder, 19 and 53 body pieces."],
+ SuffixPolicy:["How race and gender are appended to the model name. If the file is not found and [Equip] SuffixFallback=1, the other forms are tried in turn.","DBC (slot defaults, same as Slot): the slot's default rules. None / Exact: the name exactly as written. Retail / New: _race_gender (Ni_F). Legacy / Race: racegender (NiF)."],
+ TexturePolicy:["The same for the texture name.","Exact / None: as written (default). DBC / Slot: slot defaults. Retail / New: with race and gender. Legacy / Race: legacy form."],
+ Flags:["Extra number ORed into the model suffix flags, for experts. Usually empty.","Whole number, e.g. 32 = sub-folder per race. Empty = none."]}},
+mats:{about:"Extra textures for the models in the display models file, bound by texture type. The DisplayID must also exist in the display models file. Read by the equip module.",
+ c:{DisplayID:["The display id these textures belong to. Required.","Whole number above 0."],
+ ModelIndex:["Which model of the display (0 = first, 1 = second). Only used when ModelColumn is empty.","0 or 1"],
+ ModelColumn:["Which model the texture is for.","ModelName_1 or 0 = first model; ModelName_2 or 1 = second model."],
+ Model:["Model name the row refers to, for reading the file. Not used to find it.","Model file name"],
+ TextureType:["The texture type of the model that receives this texture. Required. "+TT,"Whole number."],
+ Folder:["Folder of the texture.","Same list as the Folder column of the display models file."],
+ Texture:["Texture name, no extension. Required.","Texture name. A row with the value hide is skipped."],
+ TargetMode:["Only one value matters.","Hide = skip this row. Anything else, such as SkinMapOnly, is ignored."]}},
+anim:{about:"Opt-in animation sync. A display id listed with 1 has its collection, shoulder, waist or head model follow the character's current animation. A display id with no row never syncs. Read by the equip module.",
+ c:{ItemDisplayID:["The item display id.","Whole number above 0."],Animations:["1 = sync the model with the character's animation, 0 = never.","1 or 0"]}},
+helm:{about:"Moves or scales a helm model by writing the change into a copy of it. A model listed here is always baked, even with [Equip] RenderMode=Direct. Read by the equip module.",
+ c:{Model:["Model name without extension, case does not matter. Required.","e.g. armor_darkmoonjester_d_01_helm"],
+ RaceSex:["Limits the rule to one race and gender.","Empty or all = every race and gender; otherwise a race+gender code, compared without case."],
+ Mode:["How X, Y, Z are applied.","Add (default): added to the usual offset. Set (or Absolute, Override): replaces it. Disable (or None, Skip): no offset for this model."],
+ Kind:["Marks the rule as a helm rule.","Helm"],
+ X:["Offset along X. Empty = unchanged.","A number, e.g. 0.08"],Y:["Offset along Y. Empty = unchanged.","A number"],Z:["Offset along Z. Empty = unchanged.","A number"],
+ Scale:["Scale factor. Empty = unchanged.","A number, 1 = normal size"]}},
+wmod:{about:"Real model of a weapon display, drawn as is. With [Weapons] RenderMode=Direct the textures and geosets are applied to that model's instance; otherwise a baked copy is made. Read by the weapon module.",
+ c:{DisplayID:["The weapon's ItemDisplayInfo id. Required.","Whole number above 0."],
+ Model1Path:["Real model file used for the main hand (and for the off hand when no off-hand path is set). Required. The client adds the weapon or shield folder in front of the file name.","Path or file name of a model the client can open."],
+ Model2Path:["Second model of the display, for example a quiver or sheath. A display with a Model2 stays on the baked path.","Path or empty."],
+ Geoset1:["Sections of Model1 to show. "+GEO,"e.g. 0 or 101,201"],Geoset2:["Sections of Model2 to show. "+GEO,"As Geoset1"],
+ Model1OffhandPath:["Model used instead of Model1 when the item is in the off hand.","Path or empty."],Model2OffhandPath:["Same for Model2.","Path or empty."],
+ Geoset1Offhand:["Geosets for the off-hand model 1.","As Geoset1"],Geoset2Offhand:["Geosets for the off-hand model 2.","As Geoset1"],
+ AutoMirror:["1 = the off hand uses the main-hand model flipped (mirrored when drawn). Needs no off-hand path.","1 or empty"]}},
+wtex:{about:"Textures for the weapon displays of the weapon models file, one row per texture type. Read by the weapon module.",
+ c:{DisplayID:["Weapon display id the texture belongs to. Required.","Whole number; must exist in Weapon models."],
+ ModelColumn:["Which model of the display gets the texture.","0 = Model1, 1 = Model2"],
+ TextureType:["Texture type that receives the texture. Required. If several rows have the same type, the first wins. "+TT,"Whole number."],
+ TexturePath:["Full archive path of the BLP file. Required.","Path with backslashes, e.g. Item\\ObjectComponents\\Weapon\\Name.blp"]}},
+cmod:{about:"Gives a creature display id its real model and an optional geoset filter. Read by the creature module.",
+ c:{DisplayID:["The CreatureDisplayInfo id. Required.","Whole number above 0."],
+ CreatureModelPath:["Real model file of the creature. Required.","Path to an .m2 or .mdx the client can open."],
+ Geoset:[GEO,"e.g. 0, 101,201, empty"]}},
+ctex:{about:"Textures per type for the creature displays of the creature models file. Read by the creature module.",
+ c:{DisplayID:["Creature display id. Required.","Whole number; must exist in Creature models."],
+ TextureType:["Texture type that receives the texture. The first row of a type wins. "+TT,"Whole number, normally 11, 12 or 13."],
+ TexturePath:["Full archive path of the BLP file. Required.","Path with backslashes."]}},
+cone:{about:"Spells whose area is a cone, and the cone's opening. A listed spell is drawn as a cone even if its data says 'area around the caster'. Read by the spell area module (setting ConeFile; default WXL\\SpellCone.csv). Lines starting with # are comments and are kept.",
+ c:{ID:["Spell id (Spell.dbc). Required.","Whole number."],ConeDegrees:["Opening of the cone in degrees. The radius stays the spell's own.","A number above 0 up to 360, e.g. 53, 90, 180."]}},
+attr:{about:"Export of the server's custom spell attribute column. Read by the spell area module (setting CustomAttributeFile). The other bits of an export are harmless and ignored.",
+ c:{spell_id:["Spell id. Required.","Whole number."],attributes:["Attribute mask. Bit 2 (CONE_BACK): the cone is behind the caster, like a tail sweep. Bit 4 (CONE_LINE): the cone is a line in front as long as the spell's radius. Both (6): the line points behind. A spell with either bit is treated as a cone.","Decimal or 0x hex. 2, 4 or 6 matter; the Check column says what a value does."]}},
+jump:{about:"Jump radius of chain spells (Chain Lightning, Chain Heal ...). It beats the radius in the spell data. Read by the spell area module (setting JumpDistanceFile). If the file is a database export, it needs the column names the module looks for (one holding distance, radius or jump).",
+ c:{ID:["Spell id. Required.","Whole number."],JumpDistance:["Radius of the first jump, in yards.","A number above 0, e.g. 5, 15."]}},
+sve:{about:"Extra visuals for spells, read by the spell visual module and re-read whenever the file is saved. A row with ID applies to every spell using that SpellVisual.dbc id. A row with SpellID (and ID empty) applies to that one spell only and replaces the visual's row for it. 0 or empty = nothing. The comment block of the file (examples, long descriptions) is kept on export.",
+ c:{ID:["SpellVisual.dbc id (the SpellVisualID in Spell.dbc). Empty on a SpellID row.","Whole number."],
+ TargetPrecastKit:["SpellVisualKit id drawn on the target(s) while the caster is precasting.","Kit id or 0."],TargetCastKit:["Kit drawn once on every unit the spell hit, when it goes off.","Kit id or 0."],
+ TargetChannelKit:["Kit drawn on the target of the channel while it channels.","Kit id or 0."],TargetPrecastAreaKit:["Kit drawn on the target area (ground point, else under the target, else around the caster) while precasting, like Blizzard or Consecration.","Kit id or 0."],
+ SecondProjectile:["SpellVisual.dbc id the second projectile is taken from. Empty = the spell's own second SpellVisualID. A visual gets a second projectile only when one of the six second-projectile columns is filled.","Visual id or empty."],
+ SecondImpactKit:["Kit played at the second projectile's impact. Empty = that visual's own.","Kit id or empty."],SecondPrecastKit:["Kit played on the caster while precasting, instead of the visual's own, when the second projectile is also queued.","Kit id or empty."],
+ SecondCastKit:["Kit played once on the caster when the spell goes off, instead of the visual's own, when the second projectile is also played.","Kit id or empty."],SecondProjectileMotion:["SpellMissileMotion.dbc id the second projectile flies with. Empty or 0 = same as the first.","Motion id or empty."],
+ ProjectileFlags:["How the two projectiles are used.","0 = both every time, 1 = take turns, 2 = random."],
+ CasterPrecastEffect:["Visual effect (id in Visual effects) on the casting unit while it precasts.","Effect id or 0."],CasterCastEffect:["On the caster when the spell goes off, for the effect's DurationMs.","Effect id or 0."],
+ CasterChannelEffect:["On the caster while it channels.","Effect id or 0."],CasterStateEffect:["On the caster while some unit carries an aura of the spell it cast.","Effect id or 0."],
+ TargetPrecastEffect:["On the target of the cast.","Effect id or 0."],TargetCastEffect:["On every unit hit.","Effect id or 0."],TargetChannelEffect:["On the target of the channel.","Effect id or 0."],TargetStateEffect:["On every unit that carries an aura of the spell.","Effect id or 0."],
+ SpellID:["Optional. Makes the row about this one spell (Spell.dbc id) instead of a visual id. Only kits and effects work here, not the second-projectile columns.","Spell id or empty."]}},
+vfx:{about:"A library of ghost looks used by the Effect columns of Spell visual extra. An effect makes the unit's model translucent in one color, optionally with an edge sheen. Read by the spell visual module. The comment block of the file is kept on export.",
+ c:{ID:["The effect's id. Required, unique.","Whole number above 0."],StateTransparency:["Opacity once ramped up, in percent. Empty = 100.","1 to 100."],AlphaRampUp:["Percent of the model's height, from the bottom, over which opacity rises from 0 to StateTransparency. Empty or 0 = no ramp.","0 to 100."],
+ Color:["ParticleColor.dbc id used as tint and sheen color. Empty or 0 = the model keeps its own colors.","Color id or empty."],ColorLevel:["Which of the color's three levels is used.","0 start, 1 middle, 2 end, -1 shifts 0 > 1 > 2 > 0 over ColorShiftTime."],
+ ColorSlot:["Which of the row's three color slots. Empty = 0.","0 to 2"],ColorShiftTime:["With ColorLevel -1: milliseconds for a whole round.","Milliseconds."],EffectType:["Ghost only, or ghost plus edge sheen.","0 = ghost, 1 = plus Fresnel sheen."],
+ FresnelPower:["How tight the sheen hugs the edges (higher = thinner). Empty = [Ghost] FresnelPower of the ini.","A number, e.g. 3."],FresnelIntensity:["Brightness of the sheen. Empty = ini value.","A number, e.g. 1.5."],FadeMs:["Fade in at start and out at end. Empty = none.","Milliseconds."],
+ DurationMs:["For a Cast effect: how long it lasts. Empty = 3000.","Milliseconds."],KeepModel:["What happens to the unit's own model. Empty = [Ghost] KeepModel.","0 = replaced by the effect, 1 = normal model stays, effect blended over it, 3 = as 1 and the model takes the same alpha and ramp."],
+ FresnelColor:["ParticleColor id of the sheen, apart from Color. Empty or 0 = the tint half way to white.","Color id or empty."],FresnelColorLevel:["Level of the sheen color.","0, 1, 2 or -1 (shifts, needs FresnelColorShiftTime)."],FresnelColorSlot:["Color slot of the sheen. Empty = 0.","0 to 2"],FresnelColorShiftTime:["With FresnelColorLevel -1: milliseconds for a whole round.","Milliseconds."],
+ ApplicationPoint:["Where on the unit the effect is. 0 or empty = the whole unit. Otherwise only the parts whose bits are set, added together. The Check column lists the parts.","1 mount, 2 body and armor, 4 main hand, 8 off hand, 16 ranged, 32 shield, 64 quiver, 2147483648 other models. e.g. 20 = main hand + ranged."],
+ OverlayTexture:["A .blp the client can open, used in place of the model's environment maps. Empty = none.","Path such as Spells\\EnvironmentFx\\Shine.blp, up to 95 characters."],OverlayIntensity:["Brightness of the swapped texture.","0 to 100. 1 or empty = as in the file."],
+ OverlayScrollX:["Texture movement in texture lengths per second. Empty = still.","-100 to 100"],OverlayScrollY:["Same, vertical.","-100 to 100"],TextureMode:["What the overlay texture does.","0 or empty = additive layer on every surface, 1 = replaces the environment maps."]}},
+phys:{about:"Physics multipliers for single displays. One row is one item display (Kind Item, ItemDisplayInfo id) or creature or mount display (Kind Creature, CreatureDisplayInfo id). A number replaces the ini's value for that display and is a factor of the model's .phy2 numbers (1 = as the file has it). Empty, NA or Default = the ini's value. Read by the physics module. All 14 parameter columns must be present in the file.",
+ c:{Kind:["Which kind of display. Item rows apply to held items (main hand, off hand, ranged, shield).","Item or Creature."],DisplayId:["Display id of that kind. Required.","Whole number above 0."],
+ GravityScale:["Pull down. 0 = parts float where the model puts them. Negative = they rise.","-100 to 100"],LinearDampingScale:["Drag on movement. Up: settles sooner. Down: swings longer.","0 to 100"],AngularDampingScale:["Drag on turning and twisting.","0 to 100"],
+ InertiaScale:["Resistance to being rotated.","0.01 to 100"],MassScale:["Weight of the parts.","0.01 to 100"],FrictionScale:["Grip against the collider.","0 to 100 (result 0 to 10)"],RestitutionScale:["Bounce.","0 to 100 (result 0 to 1)"],
+ SwingLimitScale:["Shoulder joint cone.","0 to 100 (result 10 to 170 degrees)"],TwistLimitScale:["Twist range, scaled about its centre. 0 = a tight limit.","0 to 100"],JointStiffnessScale:["Joint spring frequency (only where the model file has a motor torque).","0 to 100"],
+ JointDampingScale:["Joint spring damping (same).","0 to 100"],MotorTorqueScale:["Strongest motor push (same).","0 to 100"],FollowScale:["How much of a fast move the anchors take at once.","0 to 100 (result 0 to 1)"],
+ Buoyancy:["Gravity multiplier while the unit is underwater. It replaces GravityScale there. Negative = parts float up. Does nothing out of water.","-100 to 100"],Note:["Free text, ignored by the module.","Text"]}}
+};
+function manual(){const s=SCHEMA[cur],h=HELP[cur];$("#mt").textContent="Manual: "+s.label+" ("+s.file+")";
+ let b='<p>'+esc(h.about)+'</p><div class="note">Empty cells are allowed unless the manual says Required. The Check column of the table warns about the problems listed here. This file is exported with "'+esc(s.delim||",")+'" as the separator.</div><table><thead><tr><th>Column</th><th>What it does</th><th>Values</th></tr></thead><tbody>';
+ s.cols.forEach(c=>{const d=h.c[c.n]||["",""];b+='<tr><td>'+c.n+'</td><td class="'+(d[0].startsWith(U)?"u":"")+'">'+esc(d[0])+'</td><td class="vals">'+esc(d[1])+"</td></tr>"});
+ $("#mbody").innerHTML=b+"</tbody></table>";$("#man").showModal()}
+$("#help").onclick=manual;$("#mx").onclick=()=>$("#man").close();
+$("#man").addEventListener("click",e=>{if(e.target.id=="man")e.target.close()});
+
 function nav(){const ctx=context();let h="",lastG="";
  for(const k of KEYS){const s=SCHEMA[k];if(s.g!=lastG){h+='<div class="grp">'+s.g+"</div>";lastG=s.g}
   let e=0,w=0;data[k].rows.forEach(r=>{const x=check(k,r,ctx).lvl;if(x=="e")e++;else if(x=="w")w++});

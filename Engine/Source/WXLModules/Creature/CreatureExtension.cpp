@@ -95,7 +95,20 @@ namespace wxl::scripts::creatureextension
         return out;
     }
 
-    static std::vector<std::string> ParseCsvLine(const char* line)
+    // Field separator of a sidecar CSV, taken from its header line: ';' when the header has one (the column names never contain a
+    // separator), otherwise ','. Decided per file, never per row: a geoset list such as 401,2301 keeps its commas in a ';' file.
+    static char CsvDelimiterOf(const char* headerLine)
+    {
+        bool quoted = false;
+        for (const char* p = headerLine; p && *p && *p != '\r' && *p != '\n'; ++p)
+        {
+            if (*p == '"') quoted = !quoted;
+            else if (!quoted && *p == ';') return ';';
+        }
+        return ',';
+    }
+
+    static std::vector<std::string> ParseCsvLine(const char* line, char delim = ',')
     {
         std::vector<std::string> fields;
         std::string field;
@@ -119,7 +132,7 @@ namespace wxl::scripts::creatureextension
             else
             {
                 if (c == '"') quoted = true;
-                else if (c == ',') { fields.push_back(TrimCopy(field)); field.clear(); }
+                else if (c == delim) { fields.push_back(TrimCopy(field)); field.clear(); }
                 else field.push_back(c);
             }
         }
@@ -274,7 +287,8 @@ namespace wxl::scripts::creatureextension
         std::vector<std::string> lines;
         if (!ReadSidecarLines(path, lines)) return;
 
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str());
+        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
         {
             std::string headerText = lines[0];
             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
@@ -295,7 +309,7 @@ namespace wxl::scripts::creatureextension
         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
         {
             if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str());
+            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
 
             uint32_t displayId = 0;
             if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
@@ -332,7 +346,8 @@ namespace wxl::scripts::creatureextension
         std::vector<std::string> lines;
         if (!ReadSidecarLines(path, lines)) return;
 
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str());
+        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
         {
             std::string headerText = lines[0];
             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
@@ -353,7 +368,7 @@ namespace wxl::scripts::creatureextension
         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
         {
             if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str());
+            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
 
             uint32_t displayId = 0;
             if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;

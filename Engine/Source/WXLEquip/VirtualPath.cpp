@@ -959,15 +959,18 @@ namespace wxl::scripts::equipextension
     {
         std::vector<std::string> header;
         size_t pos = 0;
+        char delim = ',';
         {
             const size_t nl = text.find_first_of("\r\n");
             const std::string headerLine = text.substr(0, nl == std::string::npos ? text.size() : nl);
+            // ',' or ';' by the header line (no column name contains either); the rows below use the same one.
+            delim = headerLine.find(';') != std::string::npos ? ';' : ',';
             std::string field; bool quoted = false;
             for (char c : headerLine)
             {
                 if (quoted) { if (c == '"') quoted = false; else field.push_back(c); }
                 else if (c == '"') quoted = true;
-                else if (c == ',') { header.push_back(field); field.clear(); }
+                else if (c == delim) { header.push_back(field); field.clear(); }
                 else field.push_back(c);
             }
             header.push_back(field);
@@ -1012,7 +1015,7 @@ namespace wxl::scripts::equipextension
             {
                 if (quoted) { if (c == '"') quoted = false; else field.push_back(c); }
                 else if (c == '"') quoted = true;
-                else if (c == ',') { row.push_back(field); field.clear(); }
+                else if (c == delim) { row.push_back(field); field.clear(); }
                 else field.push_back(c);
             }
             row.push_back(field);

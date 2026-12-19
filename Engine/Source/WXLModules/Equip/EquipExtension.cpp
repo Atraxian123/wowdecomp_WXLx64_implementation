@@ -327,13 +327,13 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
             pos = (nl == std::string::npos) ? text.size() : nl + 1;
             if (line.empty()) continue;
 
-            const size_t comma = line.find(',');
+            const size_t comma = line.find_first_of(",;"); // either separator
             if (comma == std::string::npos) continue;
 
             std::string idField  = line.substr(0, comma);
             std::string valField = line.substr(comma + 1);
             // tolerate a trailing comment/extra column and surrounding whitespace
-            if (const size_t c2 = valField.find(','); c2 != std::string::npos) valField = valField.substr(0, c2);
+            if (const size_t c2 = valField.find_first_of(",;"); c2 != std::string::npos) valField = valField.substr(0, c2);
             auto trim = [](std::string& s) {
                 size_t a = s.find_first_not_of(" \t");
                 size_t b = s.find_last_not_of(" \t");
@@ -959,7 +959,20 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         return out;
     }
 
-    static std::vector<std::string> ParseCsvLine(const char* line)
+    // Field separator of a sidecar CSV, taken from its header line: ';' when the header has one (the column names never contain a
+    // separator), otherwise ','. Decided per file, never per row: a geoset list such as 401,2301 keeps its commas in a ';' file.
+    static char CsvDelimiterOf(const char* headerLine)
+    {
+        bool quoted = false;
+        for (const char* p = headerLine; p && *p && *p != '\r' && *p != '\n'; ++p)
+        {
+            if (*p == '"') quoted = !quoted;
+            else if (!quoted && *p == ';') return ';';
+        }
+        return ',';
+    }
+
+    static std::vector<std::string> ParseCsvLine(const char* line, char delim = ',')
     {
         std::vector<std::string> fields;
         std::string field;
@@ -983,7 +996,7 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
             else
             {
                 if (c == '"') quoted = true;
-                else if (c == ',') { fields.push_back(TrimCopy(field)); field.clear(); }
+                else if (c == delim) { fields.push_back(TrimCopy(field)); field.clear(); }
                 else field.push_back(c);
             }
         }
@@ -1535,7 +1548,8 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         std::vector<std::string> lines;
         if (!ReadSidecarLines(path, lines)) return;
 
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str());
+        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
         {
             std::string headerText = lines[0];
             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
@@ -1566,7 +1580,7 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
         {
             if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str());
+            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
             uint32_t displayId = 0;
             if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
 
@@ -1609,7 +1623,8 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         std::vector<std::string> lines;
         if (!ReadSidecarLines(path, lines)) return;
 
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str());
+        const char delim = CsvDelimiterOf(lines[0].c_str()); // ',' or ';', by the header line
+        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str(), delim);
         {
             std::string headerText = lines[0];
             while (!headerText.empty() && (headerText.back() == '\r' || headerText.back() == '\n')) headerText.pop_back();
@@ -1640,7 +1655,7 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
         {
             if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str());
+            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str(), delim);
             uint32_t displayId = 0;
             if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
 
@@ -3006,8 +3021,10 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
             uint32_t sidecarIndex = 0;
             for (const SidecarModelEntry& sc : it->second)
             {
-                if (sc.modelSlot != static_cast<uint32_t>(-1) && sc.modelSlot != a.modelSlot)
-                    continue;
+                // The Slot column of WXLItemDisplayModels.csv is NOT a filter any more: every row of the display id is used for
+                // whatever slot the item is equipped in (sc.modelSlot is parsed only to be shown in the log below). A display id
+                // is bound to one slot by the item that uses it, so the column added nothing but a way to hide a row by
+                // writing the wrong slot ("no sidecar row" for displayId 71055 filed under Chest, requested as Pants).
 
                 uint32_t attach = sc.attachId;
                 if (attach == static_cast<uint32_t>(-1))

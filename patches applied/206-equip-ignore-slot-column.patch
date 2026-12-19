@@ -1,0 +1,15 @@
+--- a/Engine/Source/WXLModules/Equip/EquipExtension.cpp
++++ b/Engine/Source/WXLModules/Equip/EquipExtension.cpp
+@@ -3006,8 +3006,10 @@
+             uint32_t sidecarIndex = 0;
+             for (const SidecarModelEntry& sc : it->second)
+             {
+-                if (sc.modelSlot != static_cast<uint32_t>(-1) && sc.modelSlot != a.modelSlot)
+-                    continue;
++                // The Slot column of WXLItemDisplayModels.csv is NOT a filter any more: every row of the display id is used for
++                // whatever slot the item is equipped in (sc.modelSlot is parsed only to be shown in the log below). A display id
++                // is bound to one slot by the item that uses it, so the column added nothing but a way to hide a row by
++                // writing the wrong slot ("no sidecar row" for displayId 71055 filed under Chest, requested as Pants).
+ 
+                 uint32_t attach = sc.attachId;
+                 if (attach == static_cast<uint32_t>(-1))
