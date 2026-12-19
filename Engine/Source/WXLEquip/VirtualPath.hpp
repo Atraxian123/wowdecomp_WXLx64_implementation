@@ -80,6 +80,14 @@ namespace wxl::scripts::equipextension
     void VPathEvictCmo(void* cmo);
 
     /**
+     * @brief True when WXLHelmOffsets.csv gives realMdxPath an offset and/or scale that VPathPopulate would
+     *        write INTO the model bytes. Such a model cannot be shown from the real, shared .m2 -- the offset
+     *        lives in the baked copy -- so the equip module keeps it on the baked virtual model even when
+     *        [Equip] RenderMode=Direct.
+     */
+    bool VPathModelNeedsBake(const char* realMdxPath);
+
+    /**
      * @brief Registers a texture/material-patched version of a model under a per-itemDisplayId
      *        VIRTUAL archive path (real path with "_<itemDisplayId>" inserted before the
      *        extension), so every future load of that virtual path -- from any character, any

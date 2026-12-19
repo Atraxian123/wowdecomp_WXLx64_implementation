@@ -226,6 +226,18 @@ namespace wxl::api::equiphost
             __except (EXCEPTION_EXECUTE_HANDLER) { LogEquip("  BindTexSlot CRASH CAUGHT rctx=%p tex=%p", instance, texture); }
         }
 
+        void SafeBindType(void* instance, uint32_t type, void* texture) noexcept
+        {
+            __try { eng::BindTexType(instance, type, texture); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { LogEquip("  bindTextureType CRASH CAUGHT rctx=%p type=%u tex=%p", instance, type, texture); }
+        }
+
+        void SafeSetGeoset(void* instance, uint32_t first, uint32_t last, int visible) noexcept
+        {
+            __try { eng::SetGeosetVisible(instance, first, last, visible != 0); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { LogEquip("  setGeosetVisible CRASH CAUGHT rctx=%p [%u..%u]=%d", instance, first, last, visible); }
+        }
+
         void* SafeLoadTexture(const char* path) noexcept
         {
             __try { return eng::LoadResource(path); }
@@ -512,6 +524,9 @@ namespace wxl::api::equiphost
     void  ReleaseModel(void* instance) { if (instance) SafeRelease(instance); }
     void  BindTexture(void* instance, void* texture) { if (instance) SafeBind(instance, texture); }
     void* LoadTexture(const char* path) { return path ? SafeLoadTexture(path) : nullptr; }
+    void  BindTextureType(void* instance, uint32_t type, void* texture) { if (instance) SafeBindType(instance, type, texture); }
+    void  SetGeosetVisible(void* instance, uint32_t first, uint32_t last, int visible) { if (instance) SafeSetGeoset(instance, first, last, visible); }
+    int   VPathModelNeedsBake(const char* realMdxPath) { return wxl::scripts::equipextension::VPathModelNeedsBake(realMdxPath) ? 1 : 0; }
     void* FindAttachedChild(void* parent, uint32_t attachId, const char* name) { return parent && name ? SafeFindAttachedChild(parent, attachId, name) : nullptr; }
 
     int      HasSequence(void* instance, uint32_t sequenceId) { return instance && SafeHasSequence(instance, sequenceId) ? 1 : 0; }

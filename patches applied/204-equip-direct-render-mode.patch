@@ -1,0 +1,471 @@
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -869,6 +869,18 @@
+      * (stage 0), bit 1 = unit 1 (stage 1); bit 4 = unit 0's texture matrix is the one of stage 1. Valid inside OnM2BatchDrawPre / OnM2BatchDraw, 0
+      * otherwise. Check WXL_API_HAS(api, ghostBatchEnvUnits): a core without it has no environment textures to swap. */
+     uint32_t (*ghostBatchEnvUnits)(void);
++
++    /* ---- per-instance appearance, added for the equip module's direct render mode: check WXL_API_HAS(api, bindTextureType) ---- */
++
++    /* Binds a texture (loadTexture's result) to every texture record of `instance` that declares replaceable `type` (2 = object skin,
++     * 3 = weapon blade, ...). Like bindTexture, which is this with type 2. Only that instance changes, never the shared model. */
++    void (*bindTextureType)(void* instance, uint32_t type, void* texture);
++    /* Shows (visible 1) or hides (0) the skin sections of `instance` whose section id is in [first, last]. Only that instance changes,
++     * never the shared skin (filterSkin does). Applied once the model has loaded when it has not yet. */
++    void (*setGeosetVisible)(void* instance, uint32_t first, uint32_t last, int visible);
++    /* 1 when the real model at `realMdxPath` is only right once WXLHelmOffsets.csv's offset/scale is written into a copy of it (the
++     * baked virtual model); 0 when the real, shared file can be used as is. */
++    int  (*vpathModelNeedsBake)(const char* realMdxPath);
+ } WxlApi;
+ 
+ #define WXL_API_HAS(api, member) \
+--- a/Engine/Source/WXLApi/ApiTable.cpp
++++ b/Engine/Source/WXLApi/ApiTable.cpp
+@@ -278,6 +278,10 @@
+             &wxl::api::ghosthost::ShadersEnabled,
+             &wxl::api::ghosthost::ModelBoundsZ,
+             &wxl::api::ghosthost::BatchEnvUnits,
++            // per-instance appearance for the equip module's direct render mode (EquipHost.cpp)
++            &wxl::api::equiphost::BindTextureType,
++            &wxl::api::equiphost::SetGeosetVisible,
++            &wxl::api::equiphost::VPathModelNeedsBake,
+         };
+     }
+ 
+--- a/Engine/Source/WXLApi/EquipHost.cpp
++++ b/Engine/Source/WXLApi/EquipHost.cpp
+@@ -226,6 +226,18 @@
+             __except (EXCEPTION_EXECUTE_HANDLER) { LogEquip("  BindTexSlot CRASH CAUGHT rctx=%p tex=%p", instance, texture); }
+         }
+ 
++        void SafeBindType(void* instance, uint32_t type, void* texture) noexcept
++        {
++            __try { eng::BindTexType(instance, type, texture); }
++            __except (EXCEPTION_EXECUTE_HANDLER) { LogEquip("  bindTextureType CRASH CAUGHT rctx=%p type=%u tex=%p", instance, type, texture); }
++        }
++
++        void SafeSetGeoset(void* instance, uint32_t first, uint32_t last, int visible) noexcept
++        {
++            __try { eng::SetGeosetVisible(instance, first, last, visible != 0); }
++            __except (EXCEPTION_EXECUTE_HANDLER) { LogEquip("  setGeosetVisible CRASH CAUGHT rctx=%p [%u..%u]=%d", instance, first, last, visible); }
++        }
++
+         void* SafeLoadTexture(const char* path) noexcept
+         {
+             __try { return eng::LoadResource(path); }
+@@ -512,6 +524,9 @@
+     void  ReleaseModel(void* instance) { if (instance) SafeRelease(instance); }
+     void  BindTexture(void* instance, void* texture) { if (instance) SafeBind(instance, texture); }
+     void* LoadTexture(const char* path) { return path ? SafeLoadTexture(path) : nullptr; }
++    void  BindTextureType(void* instance, uint32_t type, void* texture) { if (instance) SafeBindType(instance, type, texture); }
++    void  SetGeosetVisible(void* instance, uint32_t first, uint32_t last, int visible) { if (instance) SafeSetGeoset(instance, first, last, visible); }
++    int   VPathModelNeedsBake(const char* realMdxPath) { return wxl::scripts::equipextension::VPathModelNeedsBake(realMdxPath) ? 1 : 0; }
+     void* FindAttachedChild(void* parent, uint32_t attachId, const char* name) { return parent && name ? SafeFindAttachedChild(parent, attachId, name) : nullptr; }
+ 
+     int      HasSequence(void* instance, uint32_t sequenceId) { return instance && SafeHasSequence(instance, sequenceId) ? 1 : 0; }
+--- a/Engine/Source/WXLApi/EquipHost.h
++++ b/Engine/Source/WXLApi/EquipHost.h
+@@ -45,4 +45,8 @@
+ 
+     size_t   VPathBuildKey(char* out, size_t outSz, void* cmo, const char* realMdxPath, const uint16_t* geoIds,
+                            uint32_t geoCount, const char* texPath, uint32_t variantKey, const char* materialPatchSpec);
++
++    void     BindTextureType(void* instance, uint32_t type, void* texture);
++    void     SetGeosetVisible(void* instance, uint32_t first, uint32_t last, int visible);
++    int      VPathModelNeedsBake(const char* realMdxPath);
+ }
+--- a/Engine/Source/WXLEquip/EngineAccess.h
++++ b/Engine/Source/WXLEquip/EngineAccess.h
+@@ -127,6 +127,19 @@
+     {
+         static_cast<CM2Model*>(model)->ReplaceTexture(2, static_cast<CTexture*>(texture));
+     }
++    /// Binds a texture to EVERY texture record of the instance that declares replaceable `type`
++    /// (CM2Model::ReplaceTexture; BindTexSlot above is this with type 2). Per instance: the shared .m2 is untouched.
++    /// Before the model has loaded the call is queued and replayed in order.
++    inline void BindTexType(void* model, uint32_t type, void* texture)
++    {
++        static_cast<CM2Model*>(model)->ReplaceTexture(type, static_cast<CTexture*>(texture));
++    }
++    /// Shows or hides the instance's skin sections whose section id is in [first, last] (0x0082C7C0,
++    /// CM2Model::SetGeometryVisible). Per instance, queued until the model has loaded; every section starts visible.
++    inline void SetGeosetVisible(void* model, uint32_t first, uint32_t last, bool visible)
++    {
++        static_cast<CM2Model*>(model)->SetGeometryVisible(first, last, visible ? 1 : 0);
++    }
+     /// Loads a texture by path (0x004B9760, TextureCreate) with all-zero texture flags, as before.
+     inline void* LoadResource(const char* path)
+     {
+--- a/Engine/Source/WXLEquip/VirtualPath.cpp
++++ b/Engine/Source/WXLEquip/VirtualPath.cpp
+@@ -1217,10 +1217,13 @@
+     // No-op (returns without modifying model) if nothing in WXLHelmOffsets.csv applies and the
+     // model's own filename doesn't parse as a per-race helm suffix -- i.e. touching zero bytes and
+     // zero bone flags for every model that was never meant to be offset/scaled at all.
+-    static void ApplyModelOffsetAndScale(const char* name, std::vector<uint8_t>& model)
++    static bool ResolveModelOffsetAndScale(const char* name, bool& haveOffset, float& x, float& y, float& z,
++                                           bool& haveScale, float& scale)
+     {
++        haveOffset = false; haveScale = false;
++        x = 0.0f; y = 0.0f; z = 0.0f; scale = 1.0f;
+         LoadModelOffsets();
+-        if (g_modelOffsetRules.empty()) return;
++        if (g_modelOffsetRules.empty()) return false;
+ 
+         char id[8] = {};
+         const bool hasRaceId = ModelRaceId(name, id, sizeof(id));
+@@ -1240,11 +1243,8 @@
+                                              hasRaceId ? id : "");
+             if (score > bestScore) { best = &rule; bestScore = score; }
+         }
+-        if (!best) return;               // no CSV row at all for this model: do nothing (opt-in)
+-        if (best->disable) return;        // explicit disable: do nothing
+-
+-        float x = 0.0f, y = 0.0f, z = 0.0f, scale = 1.0f;
+-        bool haveOffset = false, haveScale = false;
++        if (!best) return false;         // no CSV row at all for this model: do nothing (opt-in)
++        if (best->disable) return false;  // explicit disable: do nothing
+ 
+         if (best->isHelm && hasRaceId)
+         {
+@@ -1267,7 +1267,14 @@
+         }
+         if (best->hasScale) { scale = best->scale; haveScale = true; }
+ 
+-        if (!haveOffset && !haveScale) return;
++        return haveOffset || haveScale;
++    }
++
++    static void ApplyModelOffsetAndScale(const char* name, std::vector<uint8_t>& model)
++    {
++        bool haveOffset = false, haveScale = false;
++        float x = 0.0f, y = 0.0f, z = 0.0f, scale = 1.0f;
++        if (!ResolveModelOffsetAndScale(name, haveOffset, x, y, z, haveScale, scale)) return;
+         InjectModelOffsetAndScale(name, model, haveOffset, x, y, z, haveScale, scale);
+     }
+ 
+@@ -1644,6 +1651,15 @@
+         return true;
+     }
+ 
++    bool VPathModelNeedsBake(const char* realMdxPath)
++    {
++        if (!realMdxPath || !*realMdxPath) return false;
++        std::lock_guard<std::recursive_mutex> vpLock(g_vpMutex);
++        bool haveOffset = false, haveScale = false;
++        float x = 0.0f, y = 0.0f, z = 0.0f, scale = 1.0f;
++        return ResolveModelOffsetAndScale(realMdxPath, haveOffset, x, y, z, haveScale, scale);
++    }
++
+     void VPathEvictCmo(void* cmo)
+     {
+         std::lock_guard<std::recursive_mutex> vpLock(g_vpMutex);
+--- a/Engine/Source/WXLEquip/VirtualPath.hpp
++++ b/Engine/Source/WXLEquip/VirtualPath.hpp
+@@ -80,6 +80,14 @@
+     void VPathEvictCmo(void* cmo);
+ 
+     /**
++     * @brief True when WXLHelmOffsets.csv gives realMdxPath an offset and/or scale that VPathPopulate would
++     *        write INTO the model bytes. Such a model cannot be shown from the real, shared .m2 -- the offset
++     *        lives in the baked copy -- so the equip module keeps it on the baked virtual model even when
++     *        [Equip] RenderMode=Direct.
++     */
++    bool VPathModelNeedsBake(const char* realMdxPath);
++
++    /**
+      * @brief Registers a texture/material-patched version of a model under a per-itemDisplayId
+      *        VIRTUAL archive path (real path with "_<itemDisplayId>" inserted before the
+      *        extension), so every future load of that virtual path -- from any character, any
+--- a/Engine/Source/WXLModules/Equip/EngineApi.hpp
++++ b/Engine/Source/WXLModules/Equip/EngineApi.hpp
+@@ -78,6 +78,31 @@
+     inline void  ReleaseRenderCtx(void* model)               { if (detail::Ready()) detail::Api()->releaseModel(model); }
+     inline void  BindTexSlot(void* model, void* texture)     { if (detail::Ready()) detail::Api()->bindTexture(model, texture); }
+     inline void* LoadResource(const char* path)              { return detail::Ready() ? detail::Api()->loadTexture(path) : nullptr; }
++
++    // --- per-instance appearance (direct render mode): need a core with bindTextureType / setGeosetVisible / vpathModelNeedsBake ---
++
++    /// True when the core offers everything the direct render mode calls.
++    inline bool HasDirectApi()
++    {
++        const WxlApi* api = detail::Api();
++        return detail::Ready() && WXL_API_HAS(api, vpathModelNeedsBake) && api->bindTextureType && api->setGeosetVisible &&
++               api->vpathModelNeedsBake;
++    }
++    /// Binds `texture` to every texture record of this instance declaring replaceable `type` (BindTexSlot is type 2).
++    inline void BindTexType(void* model, uint32_t type, void* texture)
++    {
++        if (HasDirectApi()) detail::Api()->bindTextureType(model, type, texture);
++    }
++    /// Shows/hides this instance's skin sections with id in [first, last]; the shared model is never touched.
++    inline void SetGeosetVisible(void* model, uint32_t first, uint32_t last, bool visible)
++    {
++        if (HasDirectApi()) detail::Api()->setGeosetVisible(model, first, last, visible ? 1 : 0);
++    }
++    /// True when WXLHelmOffsets.csv puts an offset/scale on this model, which only the baked copy carries.
++    inline bool ModelNeedsBake(const char* realMdxPath)
++    {
++        return HasDirectApi() && detail::Api()->vpathModelNeedsBake(realMdxPath) != 0;
++    }
+     inline void* FindAttachedChild(void* parent, uint32_t attachId, const char* name)
+     {
+         return detail::Ready() ? detail::Api()->findAttachedChild(parent, attachId, name) : nullptr;
+--- a/Engine/Source/WXLModules/Equip/EquipExtension.cpp
++++ b/Engine/Source/WXLModules/Equip/EquipExtension.cpp
+@@ -141,10 +141,12 @@
+         bool        charSweepApplied = false; // set when character-model PerFrame sweep first copies bones
+         bool        bbpLogDone       = false; // suppress OnBuildBonePalette remap dump after first fire
+         bool        cloneBbpLogDone  = false; // suppress duplicate-ModelFrame fallback noise
+-        bool        suffixNotFound = false; // [Equip] SuffixFallback=1 tried every suffix logic and none names an
+-            // existing .m2. Only meaningful together with virtualPopulateFailed: Phase1 then hands the engine the
+-            // (missing) raw path so it draws its own not-found model (the cube), and Phase3 attaches that cube
+-            // WITHOUT texture bind, bone remap or geoset filter (those assume the real mesh's layout).
++        bool        suffixNotFound = false; // the model file is missing: [Equip] SuffixFallback=1 tried every suffix logic
++            // and none names an existing .m2, or (direct mode) the real path does not exist. Phase1 then hands the engine the
++            // (missing) raw path so it draws its own not-found model (the cube, Spells\ErrorCube.mdx), and Phase3 attaches that cube
++            // WITHOUT texture bind, bone remap or geoset filter (those assume the real mesh's layout). See UsesBareCube.
++        bool        direct = false; // [Equip] RenderMode=Direct: this entry uses the real, shared .m2 and gets its textures and
++            // geoset visibility applied to the INSTANCE (ApplyDirectAppearance) instead of a baked virtual copy (VPathPopulate).
+         bool        virtualPopulateFailed = false; // NeedsVirtualModel() was true but VPathPopulate
+             // could not read the real backing file (mdx/skin read failure -- see VPathPopulate log).
+             // Phase1 must NOT fall back to e.keyBuf (the raw, unpatched path) for these: that path was
+@@ -685,6 +687,24 @@
+         return s_value;
+     }
+ 
++    /// [Equip] RenderMode in WXLSetup.ini (default Baked). How an entry that needs more than one texture and/or a geoset filter is drawn:
++    ///   Baked  = a virtual copy of the model is generated per character with the textures written into its texture table and the unused
++    ///            geosets collapsed in its skin (VPathPopulate): the original behaviour.
++    ///   Direct = the real .m2 is used as it is and the textures (ReplaceTexture per declared type) and the geosets (per-instance section
++    ///            visibility) are set on the model INSTANCE, the way a plain one-texture item already works. No copy, no bake.
++    /// Anything else (and 0 / 1) is read as Baked / Direct. A model that WXLHelmOffsets.csv offsets or scales stays Baked either way: the
++    /// offset exists only in the baked bytes.
++    static bool RenderModeDirect() noexcept
++    {
++        static const bool s_value = []() noexcept
++        {
++            char mode[32] = {};
++            if (!WxlIniGetString("Equip", "RenderMode", mode, sizeof(mode)) || !mode[0]) return false;
++            return _strnicmp(mode, "Direct", 6) == 0 || mode[0] == '1';
++        }();
++        return s_value;
++    }
++
+     /// [Bones] CrcPrimary in WXLSetup.ini (default 0). Read once, outside the SEH-guarded matcher.
+     static bool CrcPrimaryBones() noexcept
+     {
+@@ -1398,6 +1418,16 @@
+                (IsCollectionEntry(e) || e.equipSlot == 10);
+     }
+ 
++    // True when this entry shows the engine's not-found model bare (no texture bind, bone remap or geoset filter):
++    //  - a baked entry whose every suffix logic failed (SuffixFallback + SuffixFallbackCube, see Phase1), or
++    //  - a direct entry whose real path does not exist (there is no bake that could fail, the path simply is not there).
++    static bool UsesBareCube(const AttachEntry& e) noexcept
++    {
++        if (!e.suffixNotFound) return false;
++        if (e.direct) return true;
++        return e.virtualPopulateFailed && SuffixFallback() && SuffixFallbackCube();
++    }
++
+     static bool NeedsManualBoneRemap(const AttachEntry& e) noexcept
+     {
+         // Full-body collection overlays are attached to the character root and need their
+@@ -1729,6 +1759,113 @@
+         *p++ = '.'; *p++ = 'm'; *p++ = 'd'; *p++ = 'x'; *p = '\0';
+     }
+ 
++    // ─── [Equip] RenderMode=Direct ─────────────────────────────────────────────────
++    //
++    // What the baked path does to a COPY of the model (VPathPopulate), this does to the INSTANCE of the real model:
++    //   materials : the "<type>=<blp>|<type>=<blp>" spec (WXLItemDisplayModelMaterials.csv) -> CM2Model::ReplaceTexture(type, tex),
++    //               i.e. every texture record declaring that type shows that texture, for this instance only. First entry of a type
++    //               wins, exactly like the bake ("the first patch claims every record of that type"). Done AFTER the entry's own
++    //               texBuf was bound to type 2, so a material row for type 2 overrides it, as it does in the bake.
++    //   geosets   : the merged filter of the group -> every skin section of the instance hidden, then the listed ones shown
++    //               (CM2Model::SetGeometryVisible). The shared skin is never modified, so other characters wearing the same model with
++    //               other geosets are unaffected. (The baked path must collapse triangles in a per-character skin copy for this.)
++    // Both are queued by the engine until the model has loaded, and replayed in order.
++
++    // Decides, once per entry, whether it is drawn directly. Only entries that the baked path would have generated a virtual model for
++    // are candidates (NeedsVirtualModel); a model carrying a WXLHelmOffsets.csv offset/scale stays baked, since that lives in the bytes.
++    static bool WantsDirect(const AttachEntry& e) noexcept
++    {
++        if (!RenderModeDirect() || !NeedsVirtualModel(e)) return false;
++        if (!eng::HasDirectApi())
++        {
++            EquipLog("  RenderMode=Direct: this core has no per-instance texture/geoset API, '%s' stays baked", e.keyBuf);
++            return false;
++        }
++        if (eng::ModelNeedsBake(e.keyBuf))
++        {
++            EquipLog("  RenderMode=Direct: '%s' has a WXLHelmOffsets.csv offset/scale, stays baked", e.keyBuf);
++            return false;
++        }
++        return true;
++    }
++
++    static void ApplyDirectAppearance(void* rctx, const std::vector<AttachEntry>& entries, const AttachEntry& head,
++                                      const char* phase)
++    {
++        if (!rctx) return;
++
++        // 1. textures, by declared type
++        uint32_t doneTypes[16] = {};
++        uint32_t nDone = 0;
++        const char* part = head.matTexBuf;
++        while (part && *part)
++        {
++            const char* end = part;
++            while (*end && *end != '|') ++end;
++            const char* eq = part;
++            while (eq < end && *eq != '=') ++eq;
++            if (eq < end)
++            {
++                uint32_t type = 0;
++                bool typeOk = eq > part;
++                for (const char* q = part; q < eq; ++q)
++                {
++                    if (*q >= '0' && *q <= '9') type = type * 10u + static_cast<uint32_t>(*q - '0');
++                    else if (*q != ' ' && *q != '\t') { typeOk = false; break; }
++                }
++                const char* path = eq + 1;
++                while (path < end && (*path == ' ' || *path == '\t')) ++path;
++                const char* pathEnd = end;
++                while (pathEnd > path && (pathEnd[-1] == ' ' || pathEnd[-1] == '\t')) --pathEnd;
++                const size_t pathLen = static_cast<size_t>(pathEnd - path);
++
++                bool seen = false;
++                for (uint32_t k = 0; k < nDone; ++k) if (doneTypes[k] == type) { seen = true; break; }
++                if (typeOk && pathLen > 0 && pathLen < 264 && !seen)
++                {
++                    if (nDone < 16) doneTypes[nDone++] = type;
++                    char tex[264];
++                    std::memcpy(tex, path, pathLen);
++                    tex[pathLen] = '\0';
++                    void* handle = SafeLoadResourceOrFallback(tex, 0, type, phase);
++                    if (handle)
++                    {
++                        eng::BindTexType(rctx, type, handle);
++                        EquipLog("  %s Direct: textureType=%u -> '%s'", phase, type, tex);
++                    }
++                    else
++                        EquipLog("  %s Direct: textureType=%u '%s' failed to load (fallback also failed), left as the model has it",
++                                 phase, type, tex);
++                }
++            }
++            if (!*end) break;
++            part = end + 1;
++        }
++
++        // 2. geosets: the union of the filters of every entry of this group
++        GeosetFilter merged = {};
++        for (const auto& e2 : entries)
++        {
++            if (!SameAttachModelGroup(e2, head)) continue;
++            for (uint32_t fi = 0; fi < e2.geoFilter.count && merged.count < 16; ++fi)
++            {
++                bool dup = false;
++                for (uint32_t fj = 0; fj < merged.count; ++fj)
++                    if (merged.ids[fj] == e2.geoFilter.ids[fi]) { dup = true; break; }
++                if (!dup) merged.ids[merged.count++] = e2.geoFilter.ids[fi];
++            }
++        }
++        if (merged.count > 0)
++        {
++            eng::SetGeosetVisible(rctx, 0, 0xFFFF, false);
++            for (uint32_t i = 0; i < merged.count; ++i)
++                eng::SetGeosetVisible(rctx, merged.ids[i], merged.ids[i], true);
++            EquipLog("  %s Direct: geosets shown=%u [%u %u %u %u], every other section of the instance hidden", phase, merged.count,
++                     merged.ids[0], merged.count > 1 ? merged.ids[1] : 0, merged.count > 2 ? merged.ids[2] : 0,
++                     merged.count > 3 ? merged.ids[3] : 0);
++        }
++    }
++
+     // True when the client can open the model the virtual M2 path 'mdxPath' stands for: lowercased, .mdx -> .m2 (the same
+     // normalisation VPathPopulate reads the real file with). When the host API has no fileExists the answer is "yes", so
+     // nothing changes without it.
+@@ -2072,7 +2209,7 @@
+         for (size_t i = 0; i < entries.size(); ++i)
+         {
+             AttachEntry& e = entries[i];
+-            if (!NeedsVirtualModel(e)) continue;
++            if (!NeedsVirtualModel(e) || e.direct) continue; // direct entries are never baked
+             // Skip if a sibling already processed this (keyBuf, attachId, texBuf) group.
+             bool done = false;
+             for (size_t j = 0; j < i; ++j)
+@@ -2143,7 +2280,7 @@
+         {
+             AttachEntry& e = entries[i];
+             if (e.renderCtx) continue;  // already set by a sibling
+-            if (e.virtualPopulateFailed && e.suffixNotFound && SuffixFallback() && SuffixFallbackCube())
++            if (UsesBareCube(e))
+             {
+                 // [Equip] SuffixFallback: every suffix logic failed. Ask the engine for the raw (missing) path: it answers
+                 // with its own not-found model (the cube). That context is NOT a real mesh, so Phase3 attaches it bare.
+@@ -2251,7 +2388,7 @@
+             void* rctx = e.renderCtx;
+             bool isCollection = IsCollectionEntry(e);
+ 
+-            if (e.suffixNotFound && e.virtualPopulateFailed)
++            if (UsesBareCube(e))
+             {
+                 // The engine's not-found cube: attach it as is. No texture bind, no bone remap, no geoset filter -- all of
+                 // those assume the layout of the real mesh. boneRemap.resolved=true with count 0 makes the per-frame and
+@@ -2292,6 +2429,10 @@
+                 }
+             }
+ 
++            // RenderMode=Direct: this instance of the REAL model gets its extra textures and its geoset visibility now (queued by the
++            // engine until the model has loaded). Nothing was baked for it.
++            if (e.direct) ApplyDirectAppearance(rctx, entries, e, "Phase3");
++
+             // subObj->initFlags & 1: when set (character fully initialised), sub_831630 checks the
+             // BoneIndicesByID LUT; if the attach point is absent and zero2==0 it exits silently.
+             // Passing forceAttach=true (zero2=1) bypasses the early-exit for non-standard points
+@@ -2831,6 +2972,8 @@
+                 std::memcpy(e.matTexBuf, matTexSpec, sizeof(e.matTexBuf));
+                 e.geoFilter = geo;
+                 e.suffixNotFound = !modelFound;
++                e.direct = WantsDirect(e);
++                if (e.direct && !e.suffixNotFound && !ModelFileExists(e.keyBuf)) e.suffixNotFound = true;
+                 if (isCollection && mixedCollectionRow)
+                     e.mergeKey = ((a.modelSlot + 1) << 16) |
+                                  ((label && label[1] == '1' ? 1u : 2u) << 8) |
+@@ -2911,6 +3054,8 @@
+                 std::memcpy(e.matTexBuf, matTexSpec, sizeof(e.matTexBuf));
+                 e.geoFilter = sc.geoFilter;
+                 e.suffixNotFound = !modelFound;
++                e.direct = WantsDirect(e);
++                if (e.direct && !e.suffixNotFound && !ModelFileExists(e.keyBuf)) e.suffixNotFound = true;
+                 g_attached[cmo].push_back(e);
+                 added = true;
+                 ++sidecarIndex;
+@@ -3088,6 +3233,7 @@
+                                     // Keep the texture handle alive for the attached render context.
+                                 }
+                             }
++                            if (entry.direct) ApplyDirectAppearance(rctx, entries, entry, "PerFrameReattach");
+                             eng::AttachToScene(rctx, entry.subObj, entry.attachId, IsCollectionEntry(entry));
+                             for (auto& e2 : entries)
+                                 if (e2.renderCtx == renderCtx) e2.renderCtx = rctx;
+@@ -3256,7 +3402,8 @@
+                              merged.count > 1 ? merged.ids[1] : 0,
+                              merged.count > 2 ? merged.ids[2] : 0,
+                              merged.count > 3 ? merged.ids[3] : 0);
+-                    if (skin) ApplyRawTriFilter(skin, merged);
++                    // A direct entry never touches the shared skin: its geosets are per-instance (ApplyDirectAppearance).
++                    if (skin && !entry.direct) ApplyRawTriFilter(skin, merged);
+ 
+ 
+                 // Bone remap: apply immediately on async load completion.
+@@ -3326,7 +3473,7 @@
+             bool found = false;
+             for (auto& entry : it2->second)
+             {
+-                if (entry.geoFilter.count == 0 || entry.renderCtx) continue;
++                if (entry.geoFilter.count == 0 || entry.renderCtx || entry.direct) continue;
+                 // modelStem (model+0x3C) may be a full path or just a filename stem, and may
+                 // differ in case from keyBuf (DBC uses mixed case; host files are lowercase).
+                 // Extract filename part from both sides, strip any extension, compare ignoring case.

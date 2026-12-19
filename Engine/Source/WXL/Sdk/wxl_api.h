@@ -869,6 +869,18 @@ typedef struct WxlApi
      * (stage 0), bit 1 = unit 1 (stage 1); bit 4 = unit 0's texture matrix is the one of stage 1. Valid inside OnM2BatchDrawPre / OnM2BatchDraw, 0
      * otherwise. Check WXL_API_HAS(api, ghostBatchEnvUnits): a core without it has no environment textures to swap. */
     uint32_t (*ghostBatchEnvUnits)(void);
+
+    /* ---- per-instance appearance, added for the equip module's direct render mode: check WXL_API_HAS(api, bindTextureType) ---- */
+
+    /* Binds a texture (loadTexture's result) to every texture record of `instance` that declares replaceable `type` (2 = object skin,
+     * 3 = weapon blade, ...). Like bindTexture, which is this with type 2. Only that instance changes, never the shared model. */
+    void (*bindTextureType)(void* instance, uint32_t type, void* texture);
+    /* Shows (visible 1) or hides (0) the skin sections of `instance` whose section id is in [first, last]. Only that instance changes,
+     * never the shared skin (filterSkin does). Applied once the model has loaded when it has not yet. */
+    void (*setGeosetVisible)(void* instance, uint32_t first, uint32_t last, int visible);
+    /* 1 when the real model at `realMdxPath` is only right once WXLHelmOffsets.csv's offset/scale is written into a copy of it (the
+     * baked virtual model); 0 when the real, shared file can be used as is. */
+    int  (*vpathModelNeedsBake)(const char* realMdxPath);
 } WxlApi;
 
 #define WXL_API_HAS(api, member) \

@@ -1217,10 +1217,13 @@ namespace wxl::scripts::equipextension
     // No-op (returns without modifying model) if nothing in WXLHelmOffsets.csv applies and the
     // model's own filename doesn't parse as a per-race helm suffix -- i.e. touching zero bytes and
     // zero bone flags for every model that was never meant to be offset/scaled at all.
-    static void ApplyModelOffsetAndScale(const char* name, std::vector<uint8_t>& model)
+    static bool ResolveModelOffsetAndScale(const char* name, bool& haveOffset, float& x, float& y, float& z,
+                                           bool& haveScale, float& scale)
     {
+        haveOffset = false; haveScale = false;
+        x = 0.0f; y = 0.0f; z = 0.0f; scale = 1.0f;
         LoadModelOffsets();
-        if (g_modelOffsetRules.empty()) return;
+        if (g_modelOffsetRules.empty()) return false;
 
         char id[8] = {};
         const bool hasRaceId = ModelRaceId(name, id, sizeof(id));
@@ -1240,11 +1243,8 @@ namespace wxl::scripts::equipextension
                                              hasRaceId ? id : "");
             if (score > bestScore) { best = &rule; bestScore = score; }
         }
-        if (!best) return;               // no CSV row at all for this model: do nothing (opt-in)
-        if (best->disable) return;        // explicit disable: do nothing
-
-        float x = 0.0f, y = 0.0f, z = 0.0f, scale = 1.0f;
-        bool haveOffset = false, haveScale = false;
+        if (!best) return false;         // no CSV row at all for this model: do nothing (opt-in)
+        if (best->disable) return false;  // explicit disable: do nothing
 
         if (best->isHelm && hasRaceId)
         {
@@ -1267,7 +1267,14 @@ namespace wxl::scripts::equipextension
         }
         if (best->hasScale) { scale = best->scale; haveScale = true; }
 
-        if (!haveOffset && !haveScale) return;
+        return haveOffset || haveScale;
+    }
+
+    static void ApplyModelOffsetAndScale(const char* name, std::vector<uint8_t>& model)
+    {
+        bool haveOffset = false, haveScale = false;
+        float x = 0.0f, y = 0.0f, z = 0.0f, scale = 1.0f;
+        if (!ResolveModelOffsetAndScale(name, haveOffset, x, y, z, haveScale, scale)) return;
         InjectModelOffsetAndScale(name, model, haveOffset, x, y, z, haveScale, scale);
     }
 
@@ -1642,6 +1649,15 @@ namespace wxl::scripts::equipextension
         paths.emplace_back(vMdx);
         if (g_virtualBytes.count(vSkin)) paths.emplace_back(vSkin);
         return true;
+    }
+
+    bool VPathModelNeedsBake(const char* realMdxPath)
+    {
+        if (!realMdxPath || !*realMdxPath) return false;
+        std::lock_guard<std::recursive_mutex> vpLock(g_vpMutex);
+        bool haveOffset = false, haveScale = false;
+        float x = 0.0f, y = 0.0f, z = 0.0f, scale = 1.0f;
+        return ResolveModelOffsetAndScale(realMdxPath, haveOffset, x, y, z, haveScale, scale);
     }
 
     void VPathEvictCmo(void* cmo)

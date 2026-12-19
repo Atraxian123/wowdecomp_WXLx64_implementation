@@ -278,6 +278,10 @@ namespace wxl::api
             &wxl::api::ghosthost::ShadersEnabled,
             &wxl::api::ghosthost::ModelBoundsZ,
             &wxl::api::ghosthost::BatchEnvUnits,
+            // per-instance appearance for the equip module's direct render mode (EquipHost.cpp)
+            &wxl::api::equiphost::BindTextureType,
+            &wxl::api::equiphost::SetGeosetVisible,
+            &wxl::api::equiphost::VPathModelNeedsBake,
         };
     }
 

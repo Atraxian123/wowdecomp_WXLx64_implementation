@@ -127,6 +127,19 @@ namespace wxl::equip::eng
     {
         static_cast<CM2Model*>(model)->ReplaceTexture(2, static_cast<CTexture*>(texture));
     }
+    /// Binds a texture to EVERY texture record of the instance that declares replaceable `type`
+    /// (CM2Model::ReplaceTexture; BindTexSlot above is this with type 2). Per instance: the shared .m2 is untouched.
+    /// Before the model has loaded the call is queued and replayed in order.
+    inline void BindTexType(void* model, uint32_t type, void* texture)
+    {
+        static_cast<CM2Model*>(model)->ReplaceTexture(type, static_cast<CTexture*>(texture));
+    }
+    /// Shows or hides the instance's skin sections whose section id is in [first, last] (0x0082C7C0,
+    /// CM2Model::SetGeometryVisible). Per instance, queued until the model has loaded; every section starts visible.
+    inline void SetGeosetVisible(void* model, uint32_t first, uint32_t last, bool visible)
+    {
+        static_cast<CM2Model*>(model)->SetGeometryVisible(first, last, visible ? 1 : 0);
+    }
     /// Loads a texture by path (0x004B9760, TextureCreate) with all-zero texture flags, as before.
     inline void* LoadResource(const char* path)
     {

@@ -141,6 +141,12 @@ namespace wxl::scripts::equipextension
         bool        charSweepApplied = false; // set when character-model PerFrame sweep first copies bones
         bool        bbpLogDone       = false; // suppress OnBuildBonePalette remap dump after first fire
         bool        cloneBbpLogDone  = false; // suppress duplicate-ModelFrame fallback noise
+        bool        suffixNotFound = false; // the model file is missing: [Equip] SuffixFallback=1 tried every suffix logic
+            // and none names an existing .m2, or (direct mode) the real path does not exist. Phase1 then hands the engine the
+            // (missing) raw path so it draws its own not-found model (the cube, Spells\ErrorCube.mdx), and Phase3 attaches that cube
+            // WITHOUT texture bind, bone remap or geoset filter (those assume the real mesh's layout). See UsesBareCube.
+        bool        direct = false; // [Equip] RenderMode=Direct: this entry uses the real, shared .m2 and gets its textures and
+            // geoset visibility applied to the INSTANCE (ApplyDirectAppearance) instead of a baked virtual copy (VPathPopulate).
         bool        virtualPopulateFailed = false; // NeedsVirtualModel() was true but VPathPopulate
             // could not read the real backing file (mdx/skin read failure -- see VPathPopulate log).
             // Phase1 must NOT fall back to e.keyBuf (the raw, unpatched path) for these: that path was
@@ -659,6 +665,43 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
     static bool CsvOnly() noexcept
     {
         static const bool s_value = WxlIniGetBool("Equip", "CsvOnly", false);
+        return s_value;
+    }
+
+    /// [Equip] SuffixFallback in WXLSetup.ini (default 0). 1 = when the model path built from the configured suffix logic
+    /// does not name a file the client can open, the module tries the other suffix logics in turn (see
+    /// BuildSlotPathWithSuffixFallback) and stops at the first path that exists. Applies to the sidecar CSV rows and to the
+    /// DBC model lists alike.
+    static bool SuffixFallback() noexcept
+    {
+        static const bool s_value = WxlIniGetBool("Equip", "SuffixFallback", false);
+        return s_value;
+    }
+
+    /// [Equip] SuffixFallbackCube in WXLSetup.ini (default 1; only read when SuffixFallback=1). 1 = when every suffix logic
+    /// failed, a model that needs the virtual-path bake is attached as the client's own not-found model (the cube) instead of
+    /// being left out. 0 = leave the slot empty (the behaviour before SuffixFallback existed).
+    static bool SuffixFallbackCube() noexcept
+    {
+        static const bool s_value = WxlIniGetBool("Equip", "SuffixFallbackCube", true);
+        return s_value;
+    }
+
+    /// [Equip] RenderMode in WXLSetup.ini (default Baked). How an entry that needs more than one texture and/or a geoset filter is drawn:
+    ///   Baked  = a virtual copy of the model is generated per character with the textures written into its texture table and the unused
+    ///            geosets collapsed in its skin (VPathPopulate): the original behaviour.
+    ///   Direct = the real .m2 is used as it is and the textures (ReplaceTexture per declared type) and the geosets (per-instance section
+    ///            visibility) are set on the model INSTANCE, the way a plain one-texture item already works. No copy, no bake.
+    /// Anything else (and 0 / 1) is read as Baked / Direct. A model that WXLHelmOffsets.csv offsets or scales stays Baked either way: the
+    /// offset exists only in the baked bytes.
+    static bool RenderModeDirect() noexcept
+    {
+        static const bool s_value = []() noexcept
+        {
+            char mode[32] = {};
+            if (!WxlIniGetString("Equip", "RenderMode", mode, sizeof(mode)) || !mode[0]) return false;
+            return _strnicmp(mode, "Direct", 6) == 0 || mode[0] == '1';
+        }();
         return s_value;
     }
 
@@ -1375,6 +1418,16 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
                (IsCollectionEntry(e) || e.equipSlot == 10);
     }
 
+    // True when this entry shows the engine's not-found model bare (no texture bind, bone remap or geoset filter):
+    //  - a baked entry whose every suffix logic failed (SuffixFallback + SuffixFallbackCube, see Phase1), or
+    //  - a direct entry whose real path does not exist (there is no bake that could fail, the path simply is not there).
+    static bool UsesBareCube(const AttachEntry& e) noexcept
+    {
+        if (!e.suffixNotFound) return false;
+        if (e.direct) return true;
+        return e.virtualPopulateFailed && SuffixFallback() && SuffixFallbackCube();
+    }
+
     static bool NeedsManualBoneRemap(const AttachEntry& e) noexcept
     {
         // Full-body collection overlays are attached to the character root and need their
@@ -1706,6 +1759,200 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         *p++ = '.'; *p++ = 'm'; *p++ = 'd'; *p++ = 'x'; *p = '\0';
     }
 
+    // ─── [Equip] RenderMode=Direct ─────────────────────────────────────────────────
+    //
+    // What the baked path does to a COPY of the model (VPathPopulate), this does to the INSTANCE of the real model:
+    //   materials : the "<type>=<blp>|<type>=<blp>" spec (WXLItemDisplayModelMaterials.csv) -> CM2Model::ReplaceTexture(type, tex),
+    //               i.e. every texture record declaring that type shows that texture, for this instance only. First entry of a type
+    //               wins, exactly like the bake ("the first patch claims every record of that type"). Done AFTER the entry's own
+    //               texBuf was bound to type 2, so a material row for type 2 overrides it, as it does in the bake.
+    //   geosets   : the merged filter of the group -> every skin section of the instance hidden, then the listed ones shown
+    //               (CM2Model::SetGeometryVisible). The shared skin is never modified, so other characters wearing the same model with
+    //               other geosets are unaffected. (The baked path must collapse triangles in a per-character skin copy for this.)
+    // Both are queued by the engine until the model has loaded, and replayed in order.
+
+    // Decides, once per entry, whether it is drawn directly. Only entries that the baked path would have generated a virtual model for
+    // are candidates (NeedsVirtualModel); a model carrying a WXLHelmOffsets.csv offset/scale stays baked, since that lives in the bytes.
+    static bool WantsDirect(const AttachEntry& e) noexcept
+    {
+        if (!RenderModeDirect() || !NeedsVirtualModel(e)) return false;
+        if (!eng::HasDirectApi())
+        {
+            EquipLog("  RenderMode=Direct: this core has no per-instance texture/geoset API, '%s' stays baked", e.keyBuf);
+            return false;
+        }
+        if (eng::ModelNeedsBake(e.keyBuf))
+        {
+            EquipLog("  RenderMode=Direct: '%s' has a WXLHelmOffsets.csv offset/scale, stays baked", e.keyBuf);
+            return false;
+        }
+        return true;
+    }
+
+    static void ApplyDirectAppearance(void* rctx, const std::vector<AttachEntry>& entries, const AttachEntry& head,
+                                      const char* phase)
+    {
+        if (!rctx) return;
+
+        // 1. textures, by declared type
+        uint32_t doneTypes[16] = {};
+        uint32_t nDone = 0;
+        const char* part = head.matTexBuf;
+        while (part && *part)
+        {
+            const char* end = part;
+            while (*end && *end != '|') ++end;
+            const char* eq = part;
+            while (eq < end && *eq != '=') ++eq;
+            if (eq < end)
+            {
+                uint32_t type = 0;
+                bool typeOk = eq > part;
+                for (const char* q = part; q < eq; ++q)
+                {
+                    if (*q >= '0' && *q <= '9') type = type * 10u + static_cast<uint32_t>(*q - '0');
+                    else if (*q != ' ' && *q != '\t') { typeOk = false; break; }
+                }
+                const char* path = eq + 1;
+                while (path < end && (*path == ' ' || *path == '\t')) ++path;
+                const char* pathEnd = end;
+                while (pathEnd > path && (pathEnd[-1] == ' ' || pathEnd[-1] == '\t')) --pathEnd;
+                const size_t pathLen = static_cast<size_t>(pathEnd - path);
+
+                bool seen = false;
+                for (uint32_t k = 0; k < nDone; ++k) if (doneTypes[k] == type) { seen = true; break; }
+                if (typeOk && pathLen > 0 && pathLen < 264 && !seen)
+                {
+                    if (nDone < 16) doneTypes[nDone++] = type;
+                    char tex[264];
+                    std::memcpy(tex, path, pathLen);
+                    tex[pathLen] = '\0';
+                    void* handle = SafeLoadResourceOrFallback(tex, 0, type, phase);
+                    if (handle)
+                    {
+                        eng::BindTexType(rctx, type, handle);
+                        EquipLog("  %s Direct: textureType=%u -> '%s'", phase, type, tex);
+                    }
+                    else
+                        EquipLog("  %s Direct: textureType=%u '%s' failed to load (fallback also failed), left as the model has it",
+                                 phase, type, tex);
+                }
+            }
+            if (!*end) break;
+            part = end + 1;
+        }
+
+        // 2. geosets: the union of the filters of every entry of this group
+        GeosetFilter merged = {};
+        for (const auto& e2 : entries)
+        {
+            if (!SameAttachModelGroup(e2, head)) continue;
+            for (uint32_t fi = 0; fi < e2.geoFilter.count && merged.count < 16; ++fi)
+            {
+                bool dup = false;
+                for (uint32_t fj = 0; fj < merged.count; ++fj)
+                    if (merged.ids[fj] == e2.geoFilter.ids[fi]) { dup = true; break; }
+                if (!dup) merged.ids[merged.count++] = e2.geoFilter.ids[fi];
+            }
+        }
+        if (merged.count > 0)
+        {
+            eng::SetGeosetVisible(rctx, 0, 0xFFFF, false);
+            for (uint32_t i = 0; i < merged.count; ++i)
+                eng::SetGeosetVisible(rctx, merged.ids[i], merged.ids[i], true);
+            EquipLog("  %s Direct: geosets shown=%u [%u %u %u %u], every other section of the instance hidden", phase, merged.count,
+                     merged.ids[0], merged.count > 1 ? merged.ids[1] : 0, merged.count > 2 ? merged.ids[2] : 0,
+                     merged.count > 3 ? merged.ids[3] : 0);
+        }
+    }
+
+    // True when the client can open the model the virtual M2 path 'mdxPath' stands for: lowercased, .mdx -> .m2 (the same
+    // normalisation VPathPopulate reads the real file with). When the host API has no fileExists the answer is "yes", so
+    // nothing changes without it.
+    static bool ModelFileExists(const char* mdxPath) noexcept
+    {
+        const WxlApi* api = wxl::module::Api();
+        if (!api || !WXL_API_HAS(api, fileExists) || !api->fileExists) return true;
+        char norm[264];
+        size_t n = 0;
+        for (const char* s = mdxPath; *s && n + 1 < sizeof(norm); ++s)
+            norm[n++] = static_cast<char>(std::tolower(static_cast<unsigned char>(*s)));
+        norm[n] = '\0';
+        char* lastDot = nullptr;
+        for (char* q = norm; *q; ++q) if (*q == '.') lastDot = q;
+        if (lastDot && std::strcmp(lastDot, ".mdx") == 0 && (lastDot + 4) < norm + sizeof(norm))
+        { lastDot[1] = 'm'; lastDot[2] = '2'; lastDot[3] = '\0'; }
+        return api->fileExists(norm) != 0;
+    }
+
+    // BuildSlotPath, plus the [Equip] SuffixFallback cycle. With the toggle off this is exactly BuildSlotPath. With it on:
+    // the path of the configured flags is tried first; when the client cannot open that model, these suffix logics follow, in
+    // this order, and the first path that exists wins (identical paths are tried once):
+    //   1. _race_gender  (0x40, "Retail"/"New":  leather_x_helm_Ni_F)
+    //   2. _racegender   (no 0x40, "Legacy":     leather_x_helm_NiF)
+    //   3. _race only    (gender dropped)
+    //   4. _gender only  (race dropped)
+    //   5. no suffix     ("Exact")
+    // The subfolder bit (0x20) of the configured flags is kept in every attempt. Returns true when the model was found by
+    // some logic or the cycle did not run; false when EVERY logic failed (outPath then holds the configured logic's path, so
+    // the log and the engine's not-found name still show what the CSV asked for).
+    static bool BuildSlotPathWithSuffixFallback(char* buf, const char* modelName,
+                                                const char* raceCode, const char* genderStr,
+                                                uint32_t flags, const char* slotFolder, bool isCollection,
+                                                const char* customFolder, const char* what)
+    {
+        BuildSlotPath(buf, modelName, raceCode, genderStr, flags, slotFolder, isCollection, customFolder);
+        if (!SuffixFallback()) return true;
+
+        const WxlApi* api = wxl::module::Api();
+        if (!api || !WXL_API_HAS(api, fileExists) || !api->fileExists) return true; // cannot probe: leave as configured
+
+        if (ModelFileExists(buf)) return true; // the configured logic works: nothing to cycle
+
+        const uint32_t keep = flags & 0x20u;
+        const uint32_t candidates[] = {
+            keep | 0x40u,                  // _race_gender
+            keep,                          // _racegender
+            keep | 0x2u,                   // _race   (no gender)
+            keep | 0x4u,                   // _gender (no race)
+            keep | 0x2u | 0x4u,            // exact, no suffix
+        };
+        static const char* const kNames[] = { "_race_gender", "_racegender", "_race", "_gender", "(no suffix)" };
+
+        char tried[8][264];
+        size_t triedCount = 0;
+        std::strncpy(tried[triedCount], buf, sizeof(tried[0]) - 1);
+        tried[triedCount][sizeof(tried[0]) - 1] = '\0';
+        ++triedCount;
+
+        EquipLog("  SuffixFallback[%s]: '%s' not found, cycling suffix logics", what ? what : "?", buf);
+        for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i)
+        {
+            char cand[264];
+            BuildSlotPath(cand, modelName, raceCode, genderStr, candidates[i], slotFolder, isCollection, customFolder);
+            bool dup = false;
+            for (size_t j = 0; j < triedCount; ++j)
+                if (_stricmp(tried[j], cand) == 0) { dup = true; break; }
+            if (dup) continue;
+            if (triedCount < sizeof(tried) / sizeof(tried[0]))
+            {
+                std::strncpy(tried[triedCount], cand, sizeof(tried[0]) - 1);
+                tried[triedCount][sizeof(tried[0]) - 1] = '\0';
+                ++triedCount;
+            }
+            const bool ok = ModelFileExists(cand);
+            EquipLog("  SuffixFallback[%s]: try %s '%s' -> %s", what ? what : "?", kNames[i], cand, ok ? "FOUND" : "missing");
+            if (ok)
+            {
+                std::strncpy(buf, cand, 263);
+                buf[263] = '\0';
+                return true;
+            }
+        }
+        EquipLog("  SuffixFallback[%s]: every suffix logic failed for '%s'", what ? what : "?", modelName);
+        return false;
+    }
+
     // Builds the virtual BLP texture path.
     // flags: 0x8=append race, 0x10=append gender, 0x20=subfolder, 0x40=new underscore.
     // modelStem: when 0x20 set, names the subfolder after the model stem (not the texture name).
@@ -1962,7 +2209,7 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         for (size_t i = 0; i < entries.size(); ++i)
         {
             AttachEntry& e = entries[i];
-            if (!NeedsVirtualModel(e)) continue;
+            if (!NeedsVirtualModel(e) || e.direct) continue; // direct entries are never baked
             // Skip if a sibling already processed this (keyBuf, attachId, texBuf) group.
             bool done = false;
             for (size_t j = 0; j < i; ++j)
@@ -2033,6 +2280,23 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
         {
             AttachEntry& e = entries[i];
             if (e.renderCtx) continue;  // already set by a sibling
+            if (UsesBareCube(e))
+            {
+                // [Equip] SuffixFallback: every suffix logic failed. Ask the engine for the raw (missing) path: it answers
+                // with its own not-found model (the cube). That context is NOT a real mesh, so Phase3 attaches it bare.
+                void* cube = SafeGetRenderCtx(owner28, e.keyBuf);
+                EquipLog("  Phase1 NOT-FOUND CUBE key='%s' -> 0x%p", e.keyBuf, cube);
+                if (cube)
+                {
+                    for (size_t j = i; j < entries.size(); ++j)
+                    {
+                        AttachEntry& e2 = entries[j];
+                        if (!e2.renderCtx && SameAttachModelGroup(e2, e))
+                            e2.renderCtx = cube;
+                    }
+                }
+                continue;
+            }
             if (e.virtualPopulateFailed)
             {
                 // The real backing file for this entry was already proven unreadable when the
@@ -2097,6 +2361,7 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
                 // Loading collection entries are NOT nulled by Phase 2.5; they reach here with a
                 // non-null renderCtx (Phase1's rctx) and fall through to the attach below.
                 if (!NeedsVirtualModel(e)) continue;
+                if (e.virtualPopulateFailed) continue; // no real model to re-acquire (a cube entry has its ctx from Phase1)
                 const char* p3Key = e.mangledKeyBuf[0] ? e.mangledKeyBuf : e.keyBuf;
                 void* rctx = SafeGetRenderCtx(owner28, p3Key);
                 EquipLog("  Phase3[%zu] collection re-acquire key='%s' -> 0x%p", i, p3Key, rctx);
@@ -2123,6 +2388,23 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
             void* rctx = e.renderCtx;
             bool isCollection = IsCollectionEntry(e);
 
+            if (UsesBareCube(e))
+            {
+                // The engine's not-found cube: attach it as is. No texture bind, no bone remap, no geoset filter -- all of
+                // those assume the layout of the real mesh. boneRemap.resolved=true with count 0 makes the per-frame and
+                // palette code treat the entry as "already resolved, nothing to remap" instead of retrying on the cube.
+                EquipLog("  Phase3[%zu] attach NOT-FOUND CUBE attach=%u rctx=0x%p", i, e.attachId, rctx);
+                eng::AttachToScene(rctx, subObj, e.attachId, isCollection);
+                for (auto& e2 : entries)
+                {
+                    if (!SameAttachModelGroup(e2, e)) continue;
+                    e2.boneRemap = {};
+                    e2.boneRemap.resolved = true;
+                }
+                eng::ReleaseRenderCtx(rctx);
+                continue;
+            }
+
             if (e.texBuf[0])
             {
                 EquipLog("  Phase3[%zu] LoadResource tex='%s'", i, e.texBuf);
@@ -2146,6 +2428,10 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
                     // leave the attached M2 sampling the client's missing-texture green.
                 }
             }
+
+            // RenderMode=Direct: this instance of the REAL model gets its extra textures and its geoset visibility now (queued by the
+            // engine until the model has loaded). Nothing was baked for it.
+            if (e.direct) ApplyDirectAppearance(rctx, entries, e, "Phase3");
 
             // subObj->initFlags & 1: when set (character fully initialised), sub_831630 checks the
             // BoneIndicesByID LUT; if the attach point is absent and zero2==0 it exits silently.
@@ -2658,8 +2944,8 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
                 }
 
                 char modelPath[264];
-                BuildSlotPath(modelPath, stem, raceCode, genderStr, ef, cfg.folder,
-                              isCollection, customFolder);
+                const bool modelFound = BuildSlotPathWithSuffixFallback(modelPath, stem, raceCode, genderStr, ef,
+                                                                        cfg.folder, isCollection, customFolder, label);
 
                 char texPath[264] = {};
                 if (texPart[0])
@@ -2685,6 +2971,9 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
                 std::memcpy(e.texBuf, texPath,   sizeof(e.texBuf));
                 std::memcpy(e.matTexBuf, matTexSpec, sizeof(e.matTexBuf));
                 e.geoFilter = geo;
+                e.suffixNotFound = !modelFound;
+                e.direct = WantsDirect(e);
+                if (e.direct && !e.suffixNotFound && !ModelFileExists(e.keyBuf)) e.suffixNotFound = true;
                 if (isCollection && mixedCollectionRow)
                     e.mergeKey = ((a.modelSlot + 1) << 16) |
                                  ((label && label[1] == '1' ? 1u : 2u) << 8) |
@@ -2735,8 +3024,9 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
                     (sc.textureFlags == 0xffffffffu) ? effectiveFlags(isCollectionPath) : sc.textureFlags;
 
                 char modelPath[264];
-                BuildSlotPath(modelPath, sc.model, raceCode, genderStr, modelFlags, cfg.folder,
-                              isCollectionPath, sc.folder[0] ? sc.folder : nullptr);
+                const bool modelFound = BuildSlotPathWithSuffixFallback(modelPath, sc.model, raceCode, genderStr, modelFlags,
+                                                                        cfg.folder, isCollectionPath,
+                                                                        sc.folder[0] ? sc.folder : nullptr, "SC");
 
                 char texPath[264] = {};
                 if (sc.texture[0])
@@ -2763,6 +3053,9 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
                 std::memcpy(e.texBuf, texPath,   sizeof(e.texBuf));
                 std::memcpy(e.matTexBuf, matTexSpec, sizeof(e.matTexBuf));
                 e.geoFilter = sc.geoFilter;
+                e.suffixNotFound = !modelFound;
+                e.direct = WantsDirect(e);
+                if (e.direct && !e.suffixNotFound && !ModelFileExists(e.keyBuf)) e.suffixNotFound = true;
                 g_attached[cmo].push_back(e);
                 added = true;
                 ++sidecarIndex;
@@ -2940,6 +3233,7 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
                                     // Keep the texture handle alive for the attached render context.
                                 }
                             }
+                            if (entry.direct) ApplyDirectAppearance(rctx, entries, entry, "PerFrameReattach");
                             eng::AttachToScene(rctx, entry.subObj, entry.attachId, IsCollectionEntry(entry));
                             for (auto& e2 : entries)
                                 if (e2.renderCtx == renderCtx) e2.renderCtx = rctx;
@@ -3108,7 +3402,8 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
                              merged.count > 1 ? merged.ids[1] : 0,
                              merged.count > 2 ? merged.ids[2] : 0,
                              merged.count > 3 ? merged.ids[3] : 0);
-                    if (skin) ApplyRawTriFilter(skin, merged);
+                    // A direct entry never touches the shared skin: its geosets are per-instance (ApplyDirectAppearance).
+                    if (skin && !entry.direct) ApplyRawTriFilter(skin, merged);
 
 
                 // Bone remap: apply immediately on async load completion.
@@ -3178,7 +3473,7 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
             bool found = false;
             for (auto& entry : it2->second)
             {
-                if (entry.geoFilter.count == 0 || entry.renderCtx) continue;
+                if (entry.geoFilter.count == 0 || entry.renderCtx || entry.direct) continue;
                 // modelStem (model+0x3C) may be a full path or just a filename stem, and may
                 // differ in case from keyBuf (DBC uses mixed case; host files are lowercase).
                 // Extract filename part from both sides, strip any extension, compare ignoring case.

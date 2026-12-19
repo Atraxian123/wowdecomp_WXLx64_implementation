@@ -78,6 +78,31 @@ namespace wxl::equip::eng
     inline void  ReleaseRenderCtx(void* model)               { if (detail::Ready()) detail::Api()->releaseModel(model); }
     inline void  BindTexSlot(void* model, void* texture)     { if (detail::Ready()) detail::Api()->bindTexture(model, texture); }
     inline void* LoadResource(const char* path)              { return detail::Ready() ? detail::Api()->loadTexture(path) : nullptr; }
+
+    // --- per-instance appearance (direct render mode): need a core with bindTextureType / setGeosetVisible / vpathModelNeedsBake ---
+
+    /// True when the core offers everything the direct render mode calls.
+    inline bool HasDirectApi()
+    {
+        const WxlApi* api = detail::Api();
+        return detail::Ready() && WXL_API_HAS(api, vpathModelNeedsBake) && api->bindTextureType && api->setGeosetVisible &&
+               api->vpathModelNeedsBake;
+    }
+    /// Binds `texture` to every texture record of this instance declaring replaceable `type` (BindTexSlot is type 2).
+    inline void BindTexType(void* model, uint32_t type, void* texture)
+    {
+        if (HasDirectApi()) detail::Api()->bindTextureType(model, type, texture);
+    }
+    /// Shows/hides this instance's skin sections with id in [first, last]; the shared model is never touched.
+    inline void SetGeosetVisible(void* model, uint32_t first, uint32_t last, bool visible)
+    {
+        if (HasDirectApi()) detail::Api()->setGeosetVisible(model, first, last, visible ? 1 : 0);
+    }
+    /// True when WXLHelmOffsets.csv puts an offset/scale on this model, which only the baked copy carries.
+    inline bool ModelNeedsBake(const char* realMdxPath)
+    {
+        return HasDirectApi() && detail::Api()->vpathModelNeedsBake(realMdxPath) != 0;
+    }
     inline void* FindAttachedChild(void* parent, uint32_t attachId, const char* name)
     {
         return detail::Ready() ? detail::Api()->findAttachedChild(parent, attachId, name) : nullptr;

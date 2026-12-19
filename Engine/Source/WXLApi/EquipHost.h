@@ -45,4 +45,8 @@ namespace wxl::api::equiphost
 
     size_t   VPathBuildKey(char* out, size_t outSz, void* cmo, const char* realMdxPath, const uint16_t* geoIds,
                            uint32_t geoCount, const char* texPath, uint32_t variantKey, const char* materialPatchSpec);
+
+    void     BindTextureType(void* instance, uint32_t type, void* texture);
+    void     SetGeosetVisible(void* instance, uint32_t first, uint32_t last, int visible);
+    int      VPathModelNeedsBake(const char* realMdxPath);
 }
