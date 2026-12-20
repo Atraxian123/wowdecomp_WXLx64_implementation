@@ -201,9 +201,9 @@ namespace wxl::equip::physics
 
         constexpr const char* kOverrideName = "PhysicsOverride.csv";
 
-        // The places it is looked for, in order: beside the client, then DBFilesClient\ beside the client; the
-        // same two names are then tried through the client's reader (loose files under Data\ and the archives)
-        // so a patch archive can ship one.
+        // The places it is looked for, in order: the WXL\ folder beside the client (where the other WXL csv files live),
+        // the client's own folder, then DBFilesClient\ beside the client; the same names are then tried through the
+        // client's reader (loose files under Data\ and the archives) so a patch archive can ship one.
         std::vector<std::string> OverrideDiskCandidates()
         {
             std::vector<std::string> v;
@@ -214,6 +214,7 @@ namespace wxl::equip::physics
                 base = api->workingDirectory();
                 if (!base.empty() && base.back() != '\\' && base.back() != '/') base += '/';
             }
+            v.push_back(base + "WXL/" + kOverrideName);
             v.push_back(base + kOverrideName);
             v.push_back(base + "DBFilesClient/" + kOverrideName);
             return v;
@@ -252,7 +253,7 @@ namespace wxl::equip::physics
                     return true;
                 }
             }
-            const char* names[] = { "DBFilesClient\\PhysicsOverride.csv", "PhysicsOverride.csv" };
+            const char* names[] = { "WXL\\PhysicsOverride.csv", "DBFilesClient\\PhysicsOverride.csv", "PhysicsOverride.csv" };
             for (const char* name : names)
             {
                 std::vector<uint8_t> raw;

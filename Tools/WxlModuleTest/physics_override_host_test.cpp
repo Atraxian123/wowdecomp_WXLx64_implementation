@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -479,6 +480,27 @@ int main(int argc, char** argv)
     std::this_thread::sleep_for(std::chrono::milliseconds(1300));
     Play(*b, 6.0);
     Check(LogHas("no PhysicsOverride.csv") && Play(*b, 6.0) < -0.2, "deleting the file switches the overrides off");
+
+    std::printf("7. the WXL folder beside the client\n");
+    std::filesystem::create_directories("WXL");
+    {
+        std::ofstream f("WXL/PhysicsOverride.csv", std::ios::binary | std::ios::trunc);
+        f << kHeader << "\n" << Row("Item", 1002, "-1", "from the WXL folder");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    Play(*b, 6.0);
+    Check(LogHas("WXL/PhysicsOverride.csv"), "the file in the WXL folder is found and read");
+    Check(Play(*b, 6.0) > tipB4 + 0.25, "...and its row applies (1002 now lifts)");
+    WriteCsv(std::string(kHeader) + "\n" + Row("Item", 1002, "1", "beside the client: must lose to the WXL folder"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    Play(*b, 6.0);
+    Check(Play(*b, 6.0) > tipB4 + 0.25, "a file beside the client does not override the one in the WXL folder");
+    std::remove("WXL/PhysicsOverride.csv");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    Play(*b, 6.0);
+    Check(Play(*b, 6.0) < -0.2, "with the WXL file gone, the one beside the client is used (1002 hangs again)");
+    std::remove("PhysicsOverride.csv");
+    std::filesystem::remove("WXL");
 
     for (FakeInstance* f : g_all) delete f;
     g_all.clear();

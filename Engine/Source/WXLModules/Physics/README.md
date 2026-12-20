@@ -265,7 +265,7 @@ The `[Physics]` keys of the ini tune every model. `PhysicsOverride.csv` gives th
 item display** (`ItemDisplayInfo` id) **or one creature display** (`CreatureDisplayInfo` id), and they **replace**
 the ini's values for it. Two displays that share a model file can then move differently: one with dangling bits as
 the `.phy2` has them, the other with gravity turned around. The file is optional: without it nothing changes.
-`PhysicsOverride.example.csv` in this folder is a ready template; copy it next to the client as `PhysicsOverride.csv`.
+`PhysicsOverride.example.csv` in this folder is a ready template; copy it to `WXL\PhysicsOverride.csv` in the client folder (the folder of the other WXL csv files). The file is looked for, in this order, in `WXL\`, next to the client, in `DBFilesClient\` next to the client, and then in the client data (loose files under `Data\` and the archives, as `WXL\PhysicsOverride.csv`, `DBFilesClient\PhysicsOverride.csv` and `PhysicsOverride.csv`); the first one found is used.
 
 ```csv
 Kind,DisplayId,GravityScale,LinearDampingScale,AngularDampingScale,InertiaScale,MassScale,FrictionScale,RestitutionScale,SwingLimitScale,TwistLimitScale,JointStiffnessScale,JointDampingScale,MotorTorqueScale,FollowScale,Buoyancy,Note
