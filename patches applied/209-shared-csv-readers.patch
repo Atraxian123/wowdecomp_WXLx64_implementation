@@ -1,0 +1,997 @@
+--- a/Engine/Source/WXL/ParticleCsv.cpp
++++ b/Engine/Source/WXL/ParticleCsv.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "Engine/Source/WXL/Ini.h"
+ #include "Engine/Source/WXL/Log.h"
++#include "Engine/Source/WXL/Sdk/wxl_csv.hpp"
+ #include "Engine/Source/WXL/Storage.h"
+ 
+ #include <algorithm>
+@@ -36,32 +37,6 @@
+             return s.substr(b, e - b);
+         }
+ 
+-        // One CSV line into fields: commas separate, a double-quoted field may hold commas and "" for a quote.
+-        std::vector<std::string> SplitLine(const std::string& line)
+-        {
+-            std::vector<std::string> out;
+-            std::string cur;
+-            bool quoted = false;
+-            for (size_t i = 0; i < line.size(); ++i)
+-            {
+-                const char c = line[i];
+-                if (quoted)
+-                {
+-                    if (c == '"')
+-                    {
+-                        if (i + 1 < line.size() && line[i + 1] == '"') { cur += '"'; ++i; }
+-                        else quoted = false;
+-                    }
+-                    else cur += c;
+-                }
+-                else if (c == '"') quoted = true;
+-                else if (c == ',') { out.push_back(Trim(cur)); cur.clear(); }
+-                else cur += c;
+-            }
+-            out.push_back(Trim(cur));
+-            return out;
+-        }
+-
+         bool ParseUInt(const std::string& s, uint32_t& out)
+         {
+             if (s.empty()) return false;
+@@ -180,27 +155,20 @@
+         auto fail = [&](const char* reason) -> std::shared_ptr<Table> { if (why) *why = reason; return nullptr; };
+         if (!text || size == 0) return fail("empty file");
+ 
+-        // a UTF-8 byte order mark from a spreadsheet export
+-        if (size >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF)
+-        {
+-            text += 3;
+-            size -= 3;
+-        }
+-
+         int column[5] = {0, 1, 2, 3, 4};   // role -> column index; the documented order unless a header says otherwise
+         auto table = std::make_shared<Table>();
+         bool first = true;
+-        size_t pos = 0;
+         uint32_t rows = 0;
+-        while (pos < size)
+-        {
+-            size_t end = pos;
+-            while (end < size && text[end] != '\n') ++end;
+-            const std::string line = Trim(std::string(text + pos, end - pos));
+-            pos = end + 1;
+-            if (line.empty()) continue;
+ 
+-            const std::vector<std::string> f = SplitLine(line);
++        // The shared reader (wxl_csv.hpp): byte order mark, quotes, '#' comment lines, and the separator (',' or ';') taken from the
++        // first row. The first row is the header when its first cell is not a number.
++        wxl::csv::Table file;
++        wxl::csv::Options opt;
++        opt.hasHeader = false;
++        file.Parse(std::string_view(text, size), opt);
++
++        for (const std::vector<std::string>& f : file.rows)
++        {
+             uint32_t probe = 0;
+             if (first)
+             {
+--- a/Engine/Source/WXL/Sdk/wxl_csv.hpp
++++ b/Engine/Source/WXL/Sdk/wxl_csv.hpp
+@@ -127,7 +127,7 @@
+     {
+         if (!text || !out) return false;
+         while (*text == ' ' || *text == '\t') ++text;
+-        if (!*text || *text == '-') return false;
++        if (!*text || *text == '-' || *text == '+') return false;
+         char* end = nullptr;
+         const unsigned long long value = std::strtoull(text, &end, (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) ? 16 : 10);
+         if (end == text) return false;
+@@ -150,10 +150,24 @@
+         return true;
+     }
+ 
++    /// Removes any of the wrapper characters from both ends of a cell: the backticks, apostrophes and quotes a SQL export leaves
++    /// around names and values ("`ID`", "'12'").
++    inline std::string Unwrap(std::string cell, const char* wrappers = "`")
++    {
++        auto is = [wrappers](char c) { for (const char* w = wrappers; *w; ++w) if (*w == c) return true; return false; };
++        while (!cell.empty() && is(cell.front())) cell.erase(cell.begin());
++        while (!cell.empty() && is(cell.back())) cell.pop_back();
++        return cell;
++    }
++
+     struct Options
+     {
+-        char delim = 0;        ///< 0 = take it from the header line (';', tab, ','); with hasHeader = false, 0 means ','
+-        bool hasHeader = true; ///< false: every non-comment line is a row (SpellCone.csv style, columns by position)
++        char delim = 0;           ///< 0 = take it from the header line (';', tab, ','); headerless: from the first row (';', tab, ',')
++        bool hasHeader = true;    ///< false: every non-comment line is a row (SpellCone.csv style, columns by position)
++        bool sqlComments = false; ///< lines starting with "--" are comments too (an export pasted from a SQL console)
++        bool slashComments = false; ///< lines starting with "//" are comments too
++        bool hashHeader = true;   ///< a '#' line made of bare column names is the header ("#ID,ConeDegrees"); false: '#' lines are only comments
++        bool perRowDelim = false; ///< headerless only: every row picks its own separator (tab, else ';', else ','), as the spell area files always did
+     };
+ 
+     /// A whole file: comments, header, rows. Loaders that need the rows only (and their own log lines) use ParseLine on the lines.
+@@ -162,7 +176,10 @@
+         char delim = ',';
+         bool headerWasComment = false; ///< the header was written as "#Name,Name"
+         std::vector<std::string> header;
++        int headerLineNo = 0;              ///< 1-based line of the header
++        std::string headerText;            ///< the header line as written (trimmed, without a leading '#'), for messages
+         std::vector<std::vector<std::string>> rows;
++        std::vector<int> lineNos;          ///< 1-based line of the file each row came from (comments and blank lines count), for messages
+         std::vector<std::string> comments; ///< every '#' line that is not the header, without the line break
+ 
+         int col(const char* name) const { return FindColumn(header, name); }
+@@ -176,7 +193,9 @@
+                 text.remove_prefix(3);
+ 
+             bool haveHeader = !opt.hasHeader;
++            bool delimKnown = opt.delim != 0 || opt.hasHeader; // headerless: taken from the first row
+             delim = opt.delim ? opt.delim : ',';
++            int lineNo = 0;
+             size_t pos = 0;
+             while (pos < text.size())
+             {
+@@ -187,15 +206,18 @@
+                 if (pos < text.size() && text[pos] == '\r' && pos + 1 < text.size() && text[pos + 1] == '\n') ++pos;
+                 if (pos < text.size()) ++pos;
+ 
++                ++lineNo;
+                 const std::string t = Trim(line);
+                 if (t.empty()) continue;
++                if (opt.sqlComments && t.compare(0, 2, "--") == 0) { comments.push_back(line); continue; }
++                if (opt.slashComments && t.compare(0, 2, "//") == 0) { comments.push_back(line); continue; }
+ 
+                 if (!haveHeader)
+                 {
+                     const bool commented = t[0] == '#';
+                     const std::string body = commented ? t.substr(1) : t;
+                     const char d = opt.delim ? opt.delim : DetectDelimiter(body);
+-                    if (commented && !LooksLikeHeader(body, d))
++                    if (commented && (!opt.hashHeader || !LooksLikeHeader(body, d)))
+                     {
+                         comments.push_back(line);
+                         continue;
+@@ -203,11 +225,16 @@
+                     delim = d;
+                     header = ParseLine(body.c_str(), d);
+                     headerWasComment = commented;
++                    headerLineNo = lineNo;
++                    headerText = Trim(body);
+                     haveHeader = true;
+                     continue;
+                 }
+                 if (t[0] == '#') { comments.push_back(line); continue; }
++                if (opt.perRowDelim && !opt.hasHeader && !opt.delim) delim = t.find('\t') != std::string::npos ? '\t' : t.find(';') != std::string::npos ? ';' : ',';
++                else if (!delimKnown) { delim = DetectDelimiter(t); delimKnown = true; }
+                 rows.push_back(ParseLine(line.c_str(), delim));
++                lineNos.push_back(lineNo);
+             }
+             return haveHeader && (!opt.hasHeader || !header.empty());
+         }
+@@ -222,8 +249,12 @@
+                 if (c == '"') quoted = !quoted;
+                 else if (!quoted) { if (c == ';') ++semi; else if (c == '\t') ++tab; else if (c == ',') ++comma; }
+             }
+-            return semi ? ';' : tab ? '\t' : ',';
+-            (void)comma;
++            // ';' wins when it is at least as common as ',' (a ';' file may hold decimal commas); then ',' over a tab, because a file
++            // whose columns are lined up with tabs has more of those than separators
++            if (semi > 0 && semi >= comma) return ';';
++            if (comma >= tab && comma > 0) return ',';
++            if (tab > 0) return '\t';
++            return ',';
+         }
+ 
+         // A '#' line is the header when it has at least two fields and every field is a bare identifier (letters, digits, '_');
+--- a/Engine/Source/WXLEquip/VirtualPath.cpp
++++ b/Engine/Source/WXLEquip/VirtualPath.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include "Engine/Source/WXL/Ini.h"
+ #include "Engine/Source/WXL/Log.h"
++#include "Engine/Source/WXL/Sdk/wxl_csv.hpp"
+ #include "Engine/Source/WXL/Storage.h"
+ #include "Engine/Source/WXLEquip/M2Format.hpp"
+ 
+@@ -957,36 +958,11 @@
+ 
+     static void LoadModelOffsetsText(const char* source, const std::string& text)
+     {
+-        std::vector<std::string> header;
+-        size_t pos = 0;
+-        char delim = ',';
+-        {
+-            const size_t nl = text.find_first_of("\r\n");
+-            const std::string headerLine = text.substr(0, nl == std::string::npos ? text.size() : nl);
+-            // ',' or ';' by the header line (no column name contains either); the rows below use the same one.
+-            delim = headerLine.find(';') != std::string::npos ? ';' : ',';
+-            std::string field; bool quoted = false;
+-            for (char c : headerLine)
+-            {
+-                if (quoted) { if (c == '"') quoted = false; else field.push_back(c); }
+-                else if (c == '"') quoted = true;
+-                else if (c == delim) { header.push_back(field); field.clear(); }
+-                else field.push_back(c);
+-            }
+-            header.push_back(field);
+-            pos = (nl == std::string::npos) ? text.size() : nl + 1;
+-        }
+-        auto findCol = [&](const char* name) -> int {
+-            for (size_t i = 0; i < header.size(); ++i)
+-            {
+-                std::string h = header[i];
+-                for (auto& c : h) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+-                std::string want = name;
+-                for (auto& c : want) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+-                if (h == want) return static_cast<int>(i);
+-            }
+-            return -1;
+-        };
++        // Shared reader (wxl_csv.hpp): ',' or ';' from the header line, quotes, trimmed cells, '#' comment lines, a BOM. Column names match
++        // without regard to case, spaces or '_'.
++        wxl::csv::Table file;
++        file.Parse(text);
++        auto findCol = [&](const char* name) -> int { return file.col(name); };
+         const int cModel = findCol("Model");
+         const int cRaceSex = findCol("RaceSex");
+         const int cMode = findCol("Mode");
+@@ -1002,23 +978,8 @@
+         }
+ 
+         uint32_t loaded = 0;
+-        while (pos < text.size())
++        for (const std::vector<std::string>& row : file.rows)
+         {
+-            const size_t nl = text.find_first_of("\r\n", pos);
+-            std::string line = text.substr(pos, (nl == std::string::npos ? text.size() : nl) - pos);
+-            pos = (nl == std::string::npos) ? text.size() : nl + 1;
+-            if (line.empty()) continue;
+-
+-            std::vector<std::string> row;
+-            std::string field; bool quoted = false;
+-            for (char c : line)
+-            {
+-                if (quoted) { if (c == '"') quoted = false; else field.push_back(c); }
+-                else if (c == '"') quoted = true;
+-                else if (c == delim) { row.push_back(field); field.clear(); }
+-                else field.push_back(c);
+-            }
+-            row.push_back(field);
+             auto get = [&](int col) -> std::string {
+                 return (col >= 0 && static_cast<size_t>(col) < row.size()) ? row[col] : std::string();
+             };
+--- a/Engine/Source/WXLModules/Equip/EquipExtension.cpp
++++ b/Engine/Source/WXLModules/Equip/EquipExtension.cpp
+@@ -319,29 +319,19 @@
+ 
+     static void LoadEquipAnimationsText(const std::string& text)
+     {
+-        size_t pos = 0;
+         uint32_t loaded = 0;
+-        while (pos < text.size())
++        // Shared reader: '#' lines are comments, ',' ';' or a tab separates (chosen line by line), cells are trimmed, a BOM is skipped. Columns by
++        // position: the id, then the 0 / 1.
++        csv::Table file;
++        csv::Options opt;
++        opt.hasHeader = false;
++        opt.perRowDelim = true;
++        file.Parse(text, opt);
++        for (const std::vector<std::string>& cells : file.rows)
+         {
+-            const size_t nl = text.find_first_of("\r\n", pos);
+-            std::string line = text.substr(pos, (nl == std::string::npos ? text.size() : nl) - pos);
+-            pos = (nl == std::string::npos) ? text.size() : nl + 1;
+-            if (line.empty()) continue;
+-
+-            const size_t comma = line.find_first_of(",;"); // either separator
+-            if (comma == std::string::npos) continue;
+-
+-            std::string idField  = line.substr(0, comma);
+-            std::string valField = line.substr(comma + 1);
+-            // tolerate a trailing comment/extra column and surrounding whitespace
+-            if (const size_t c2 = valField.find_first_of(",;"); c2 != std::string::npos) valField = valField.substr(0, c2);
+-            auto trim = [](std::string& s) {
+-                size_t a = s.find_first_not_of(" \t");
+-                size_t b = s.find_last_not_of(" \t");
+-                s = (a == std::string::npos) ? std::string() : s.substr(a, b - a + 1);
+-            };
+-            trim(idField);
+-            trim(valField);
++            if (cells.size() < 2) continue;
++            const std::string& idField  = cells[0];
++            const std::string& valField = cells[1];
+             if (idField.empty() || valField.empty()) continue;
+             // skip an optional header row ("displayId,enabled" or similar, non-numeric first field)
+             if (!std::isdigit(static_cast<unsigned char>(idField[0]))) continue;
+--- a/Engine/Source/WXLModules/Physics/PhysicsOverrides.cpp
++++ b/Engine/Source/WXLModules/Physics/PhysicsOverrides.cpp
+@@ -2,6 +2,7 @@
+ // Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
+ 
+ #include "PhysicsOverrides.hpp"
++#include "wxl_csv.hpp"
+ 
+ #include <cctype>
+ #include <cstdio>
+@@ -9,16 +10,10 @@
+ 
+ namespace wxl::equip::physics::overrides
+ {
++    namespace csv = ::wxl::csv; // shared CSV reading: Engine/Source/WXL/Sdk/wxl_csv.hpp
++
+     namespace
+     {
+-        std::string Trim(const std::string& s)
+-        {
+-            size_t b = 0, e = s.size();
+-            while (b < e && (s[b] == ' ' || s[b] == '\t')) ++b;
+-            while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r')) --e;
+-            return s.substr(b, e - b);
+-        }
+-
+         bool EqualsNoCase(const std::string& a, const char* b)
+         {
+             size_t i = 0;
+@@ -27,37 +22,6 @@
+             return i == a.size() && !b[i];
+         }
+ 
+-        // One line into cells. A cell may be wrapped in double quotes ("" inside is a quote); the separator
+-        // inside quotes is part of the cell.
+-        std::vector<std::string> Split(const std::string& line, char sep)
+-        {
+-            std::vector<std::string> cells;
+-            std::string cur;
+-            bool quoted = false;
+-            for (size_t i = 0; i < line.size(); ++i)
+-            {
+-                const char c = line[i];
+-                if (quoted)
+-                {
+-                    if (c == '"')
+-                    {
+-                        if (i + 1 < line.size() && line[i + 1] == '"') { cur += '"'; ++i; }
+-                        else quoted = false;
+-                    }
+-                    else cur += c;
+-                }
+-                else if (c == '"') quoted = true;
+-                else if (c == sep)
+-                {
+-                    cells.push_back(Trim(cur));
+-                    cur.clear();
+-                }
+-                else cur += c;
+-            }
+-            cells.push_back(Trim(cur));
+-            return cells;
+-        }
+-
+         bool ParseId(const std::string& text, uint32_t* out)
+         {
+             if (text.empty() || text.size() > 10) return false;
+@@ -115,80 +79,64 @@
+         Table table;
+         Problems problems{ problemsOut };
+ 
+-        std::string text = textIn;
+-        if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+-            static_cast<unsigned char>(text[2]) == 0xBF)
+-            text.erase(0, 3);   // a UTF-8 byte order mark, which a spreadsheet likes to write
+-
+-        // header state
+-        bool haveHeader = false;
+-        char sep = ',';
++        // '#' and '//' lines are comments (a commented-out header stays one); the first other line is the header, its separator
++        // (',' or ';', tab too) decides the whole file.
++        csv::Table file;
++        csv::Options opt;
++        opt.hashHeader = false;
++        opt.slashComments = true;
++        if (!file.Parse(textIn, opt))
++        {
++            if (problems.out) *problems.out += "PhysicsOverride.csv: no header line; nothing was read\n";
++            return table;
++        }
++
+         int kindCol = -1, idCol = -1;
+         std::vector<int> keyOfColumn;   // column -> multiplier key index, -1 for none
+-
+-        size_t lineNo = 0, pos = 0;
+-        while (pos <= text.size())
+         {
+-            size_t end = text.find('\n', pos);
+-            if (end == std::string::npos) end = text.size();
+-            const std::string line = text.substr(pos, end - pos);
+-            pos = end + 1;
+-            ++lineNo;
+-
+-            const std::string trimmed = Trim(line);
+-            if (trimmed.empty() || trimmed[0] == '#' || trimmed.compare(0, 2, "//") == 0) continue;
+-
+-            if (!haveHeader)
+-            {
+-                haveHeader = true;
+-                size_t commas = 0, semis = 0;
+-                for (char c : trimmed)
+-                {
+-                    if (c == ',') ++commas;
+-                    else if (c == ';') ++semis;
+-                }
+-                if (semis > 0 && commas == 0) sep = ';';
+-
+-                const std::vector<std::string> cols = Split(trimmed, sep);
+-                keyOfColumn.assign(cols.size(), -1);
+-                uint32_t seen = 0;
+-                for (size_t c = 0; c < cols.size(); ++c)
++            const size_t lineNo = static_cast<size_t>(file.headerLineNo);
++            const std::vector<std::string>& cols = file.header;
++            keyOfColumn.assign(cols.size(), -1);
++            uint32_t seen = 0;
++            for (size_t c = 0; c < cols.size(); ++c)
++            {
++                if (EqualsNoCase(cols[c], "kind")) kindCol = int(c);
++                else if (EqualsNoCase(cols[c], "displayid") || EqualsNoCase(cols[c], "display_id")) idCol = int(c);
++                else if (cols[c].empty() || IsSilentColumn(cols[c])) continue;
++                else
+                 {
+-                    if (EqualsNoCase(cols[c], "kind")) kindCol = int(c);
+-                    else if (EqualsNoCase(cols[c], "displayid") || EqualsNoCase(cols[c], "display_id")) idCol = int(c);
+-                    else if (cols[c].empty() || IsSilentColumn(cols[c])) continue;
+-                    else
++                    const int key = tuning::FindKey(cols[c].c_str());
++                    if (key >= 0)
+                     {
+-                        const int key = tuning::FindKey(cols[c].c_str());
+-                        if (key >= 0)
+-                        {
+-                            if (seen & (1u << key))
+-                                problems.Add(lineNo, "column '%s' is listed twice; the later one is used%s", cols[c]);
+-                            seen |= 1u << key;
+-                            keyOfColumn[c] = key;
+-                        }
+-                        else problems.Add(lineNo, "unknown column '%s' ignored (the parameters are named like the ini keys, e.g. GravityScale)", cols[c]);
++                        if (seen & (1u << key))
++                            problems.Add(lineNo, "column '%s' is listed twice; the later one is used%s", cols[c]);
++                        seen |= 1u << key;
++                        keyOfColumn[c] = key;
+                     }
++                    else problems.Add(lineNo, "unknown column '%s' ignored (the parameters are named like the ini keys, e.g. GravityScale)", cols[c]);
+                 }
+-                if (kindCol < 0 || idCol < 0)
+-                {
+-                    problems.Add(lineNo, "the header needs the columns Kind and DisplayId (found: '%s'); nothing was read", trimmed);
+-                    return Table{};
+-                }
+-                // the whole set is required: a row then states every parameter, or says to use the ini's value
+-                const uint32_t all = (1u << tuning::kKeyCount) - 1;
+-                if ((seen & all) != all)
+-                {
+-                    std::string missing;
+-                    for (int k = 0; k < tuning::kKeyCount; ++k)
+-                        if (!(seen & (1u << k))) missing += (missing.empty() ? "" : ", ") + std::string(tuning::KeyName(k));
+-                    problems.Add(lineNo, "the header must list the whole set of parameters; missing: %s (see PhysicsOverride.example.csv); nothing was read", missing);
+-                    return Table{};
+-                }
+-                continue;
+             }
++            if (kindCol < 0 || idCol < 0)
++            {
++                problems.Add(lineNo, "the header needs the columns Kind and DisplayId (found: '%s'); nothing was read", file.headerText);
++                return Table{};
++            }
++            // the whole set is required: a row then states every parameter, or says to use the ini's value
++            const uint32_t all = (1u << tuning::kKeyCount) - 1;
++            if ((seen & all) != all)
++            {
++                std::string missing;
++                for (int k = 0; k < tuning::kKeyCount; ++k)
++                    if (!(seen & (1u << k))) missing += (missing.empty() ? "" : ", ") + std::string(tuning::KeyName(k));
++                problems.Add(lineNo, "the header must list the whole set of parameters; missing: %s (see PhysicsOverride.example.csv); nothing was read", missing);
++                return Table{};
++            }
++        }
+ 
+-            const std::vector<std::string> cells = Split(trimmed, sep);
++        for (size_t rowIndex = 0; rowIndex < file.rows.size(); ++rowIndex)
++        {
++            const size_t lineNo = static_cast<size_t>(file.lineNos[rowIndex]);
++            const std::vector<std::string>& cells = file.rows[rowIndex];
+             if (size_t(kindCol) >= cells.size() || size_t(idCol) >= cells.size())
+             {
+                 problems.Add(lineNo, "row too short (needs Kind and DisplayId); skipped%s", std::string());
+@@ -242,7 +190,6 @@
+                 problems.Add(lineNo, "this display is listed twice; the later row wins%s", std::string());
+             map[id] = row;
+         }
+-        if (!haveHeader && problems.out) *problems.out += "PhysicsOverride.csv: no header line; nothing was read\n";
+         return table;
+     }
+ }
+--- a/Engine/Source/WXLModules/SpellArea/SpellAreaShapes.cpp
++++ b/Engine/Source/WXLModules/SpellArea/SpellAreaShapes.cpp
+@@ -2,6 +2,7 @@
+ // Copyright (C) 2026 WarcraftXL (GPLv3, see Event.h)
+ 
+ #include "SpellAreaShapes.h"
++#include "wxl_csv.hpp"
+ 
+ #include <algorithm>
+ #include <cctype>
+@@ -12,6 +13,8 @@
+ 
+ namespace wxl::spellarea
+ {
++    namespace csv = ::wxl::csv; // shared CSV reading: Engine/Source/WXL/Sdk/wxl_csv.hpp
++
+     namespace
+     {
+         bool InSet(int32_t v, const int32_t* set, size_t n)
+@@ -22,14 +25,6 @@
+         }
+         template <size_t N> bool In(int32_t v, const int32_t (&set)[N]) { return InSet(v, set, N); }
+ 
+-        std::string Trim(const std::string& s)
+-        {
+-            size_t a = 0, b = s.size();
+-            while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+-            while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+-            return s.substr(a, b - a);
+-        }
+-
+         std::string Lower(std::string s)
+         {
+             for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+@@ -159,30 +154,15 @@
+     void OverrideTable::Parse(const std::string& text, std::string& problems)
+     {
+         m_rows.clear();
+-        size_t pos = 0;
+-        int lineNo = 0;
+-        while (pos <= text.size())
+-        {
+-            size_t eol = text.find('\n', pos);
+-            if (eol == std::string::npos) eol = text.size();
+-            std::string line = text.substr(pos, eol - pos);
+-            pos = eol + 1;
+-            ++lineNo;
+-
+-            if (!line.empty() && line.back() == '\r') line.pop_back();
+-            line = Trim(line);
+-            if (line.empty() || line[0] == '#') continue;
+-
+-            const char sep = line.find(';') != std::string::npos ? ';' : ',';
+-            std::vector<std::string> cells;
+-            size_t a = 0;
+-            for (;;)
+-            {
+-                const size_t b = line.find(sep, a);
+-                cells.push_back(Trim(line.substr(a, b == std::string::npos ? std::string::npos : b - a)));
+-                if (b == std::string::npos) break;
+-                a = b + 1;
+-            }
++        csv::Table table;
++        csv::Options opt;
++        opt.hasHeader = false;          // columns by position; the loader finds a header line itself
++        opt.perRowDelim = true;         // the files have always taken the separator (tab, ;, ,) line by line
++        table.Parse(text, opt);
++        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
++        {
++            const int lineNo = table.lineNos[rowIndex];
++            std::vector<std::string>& cells = table.rows[rowIndex];
+ 
+             char* end = nullptr;
+             const unsigned long id = std::strtoul(cells[0].c_str(), &end, 10);
+@@ -247,33 +227,17 @@
+     void CustomAttributeTable::Parse(const std::string& text, std::string& problems)
+     {
+         m_rows.clear();
+-        size_t pos = 0;
+-        int lineNo = 0;
+         bool first = true;
+-        while (pos <= text.size())
+-        {
+-            size_t eol = text.find('\n', pos);
+-            if (eol == std::string::npos) eol = text.size();
+-            std::string line = text.substr(pos, eol - pos);
+-            pos = eol + 1;
+-            ++lineNo;
+-            if (!line.empty() && line.back() == '\r') line.pop_back();
+-            line = Trim(line);
+-            if (line.empty() || line[0] == '#') continue;
+-
+-            const char sep = line.find('\t') != std::string::npos ? '\t' : line.find(';') != std::string::npos ? ';' : ',';
+-            std::vector<std::string> cells;
+-            size_t a = 0;
+-            for (;;)
+-            {
+-                const size_t b = line.find(sep, a);
+-                std::string cell = Trim(line.substr(a, b == std::string::npos ? std::string::npos : b - a));
+-                while (!cell.empty() && (cell.front() == '"' || cell.front() == '`')) cell.erase(cell.begin());
+-                while (!cell.empty() && (cell.back() == '"' || cell.back() == '`')) cell.pop_back();
+-                cells.push_back(cell);
+-                if (b == std::string::npos) break;
+-                a = b + 1;
+-            }
++        csv::Table table;
++        csv::Options opt;
++        opt.hasHeader = false;          // columns by position; the loader finds a header line itself
++        opt.perRowDelim = true;         // the files have always taken the separator (tab, ;, ,) line by line
++        table.Parse(text, opt);
++        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
++        {
++            const int lineNo = table.lineNos[rowIndex];
++            std::vector<std::string>& cells = table.rows[rowIndex];
++            for (std::string& c : cells) c = csv::Unwrap(c, "`");
+ 
+             char* end = nullptr;
+             const unsigned long spell = std::strtoul(cells[0].c_str(), &end, 10);
+@@ -323,33 +287,17 @@
+     void ConeAngleTable::Parse(const std::string& text, std::string& problems)
+     {
+         m_rows.clear();
+-        size_t pos = 0;
+-        int lineNo = 0;
+         bool first = true;
+-        while (pos <= text.size())
+-        {
+-            size_t eol = text.find('\n', pos);
+-            if (eol == std::string::npos) eol = text.size();
+-            std::string line = text.substr(pos, eol - pos);
+-            pos = eol + 1;
+-            ++lineNo;
+-            if (!line.empty() && line.back() == '\r') line.pop_back();
+-            line = Trim(line);
+-            if (line.empty() || line[0] == '#') continue;
+-
+-            const char sep = line.find('\t') != std::string::npos ? '\t' : line.find(';') != std::string::npos ? ';' : ',';
+-            std::vector<std::string> cells;
+-            size_t a = 0;
+-            for (;;)
+-            {
+-                const size_t b = line.find(sep, a);
+-                std::string cell = Trim(line.substr(a, b == std::string::npos ? std::string::npos : b - a));
+-                while (!cell.empty() && (cell.front() == '"' || cell.front() == '`')) cell.erase(cell.begin());
+-                while (!cell.empty() && (cell.back() == '"' || cell.back() == '`')) cell.pop_back();
+-                cells.push_back(cell);
+-                if (b == std::string::npos) break;
+-                a = b + 1;
+-            }
++        csv::Table table;
++        csv::Options opt;
++        opt.hasHeader = false;          // columns by position; the loader finds a header line itself
++        opt.perRowDelim = true;         // the files have always taken the separator (tab, ;, ,) line by line
++        table.Parse(text, opt);
++        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
++        {
++            const int lineNo = table.lineNos[rowIndex];
++            std::vector<std::string>& cells = table.rows[rowIndex];
++            for (std::string& c : cells) c = csv::Unwrap(c, "`");
+ 
+             char* end = nullptr;
+             const unsigned long spell = std::strtoul(cells[0].c_str(), &end, 10);
+@@ -391,32 +339,17 @@
+ 
+         int idCol = -1, distCol = -1;
+         bool sawHeader = false;
+-        size_t pos = 0;
+-        int lineNo = 0;
+-        while (pos <= text.size())
+-        {
+-            size_t eol = text.find('\n', pos);
+-            if (eol == std::string::npos) eol = text.size();
+-            std::string line = text.substr(pos, eol - pos);
+-            pos = eol + 1;
+-            ++lineNo;
+-            if (!line.empty() && line.back() == '\r') line.pop_back();
+-            line = Trim(line);
+-            if (line.empty() || line[0] == '#' || line.rfind("--", 0) == 0) continue;
+-
+-            const char sep = line.find('\t') != std::string::npos ? '\t' : line.find(';') != std::string::npos ? ';' : ',';
+-            std::vector<std::string> cells;
+-            size_t a = 0;
+-            for (;;)
+-            {
+-                const size_t b = line.find(sep, a);
+-                std::string cell = Trim(line.substr(a, b == std::string::npos ? std::string::npos : b - a));
+-                while (!cell.empty() && (cell.front() == '"' || cell.front() == '`' || cell.front() == '\'')) cell.erase(cell.begin());
+-                while (!cell.empty() && (cell.back() == '"' || cell.back() == '`' || cell.back() == '\'')) cell.pop_back();
+-                cells.push_back(cell);
+-                if (b == std::string::npos) break;
+-                a = b + 1;
+-            }
++        csv::Table table;
++        csv::Options opt;
++        opt.hasHeader = false;          // columns by position; the loader finds a header line itself
++        opt.perRowDelim = true;         // the files have always taken the separator (tab, ;, ,) line by line
++        opt.sqlComments = true;         // "-- ..." lines of a SQL console paste
++        table.Parse(text, opt);
++        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
++        {
++            const int lineNo = table.lineNos[rowIndex];
++            std::vector<std::string>& cells = table.rows[rowIndex];
++            for (std::string& c : cells) c = csv::Unwrap(c, "`'");
+ 
+             char* end = nullptr;
+             const unsigned long id = std::strtoul(cells[0].c_str(), &end, 10);
+--- a/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h
++++ b/Engine/Source/WXLModules/SpellVisualExtra/SpellVisualExtraCsv.h
+@@ -3,6 +3,7 @@
+ // Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
+ #pragma once
+ 
++#include "wxl_csv.hpp"
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -39,69 +40,22 @@
+ 
+     using RowTable = std::unordered_map<uint32_t, Row>;      // keyed by SpellVisual.dbc id (the ID column) or by spell id (the SpellID column)
+ 
++    // CSV reading is shared (Engine/Source/WXL/Sdk/wxl_csv.hpp); this namespace keeps the names the two parsers use.
+     namespace csv
+     {
+-        inline std::string Trim(const std::string& s)
+-        {
+-            size_t a = 0, b = s.size();
+-            while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+-            while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+-            return s.substr(a, b - a);
+-        }
+-
+-        /// A header name with case, spaces, '_' and '-' taken out: "Target_Precast Kit" == "targetprecastkit".
+-        inline std::string Key(const std::string& name)
+-        {
+-            std::string k;
+-            for (char c : Trim(name))
+-            {
+-                if (c == ' ' || c == '_' || c == '-' || c == '"') continue;
+-                k += (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+-            }
+-            return k;
+-        }
++        using Table   = ::wxl::csv::Table;
++        using Options = ::wxl::csv::Options;
+ 
+-        /// The separator the file uses, from its first line: ';' if the line has one (and no more commas than that), else ',' or a tab, whichever appears most.
+-        /// A ';' ahead of the count of tabs: a file whose columns are lined up with tabs has more of those than separators.
+-        inline char DetectDelimiter(const std::string& line)
+-        {
+-            size_t semi = 0, comma = 0, tab = 0;
+-            bool quoted = false;
+-            for (char c : line)
+-            {
+-                if (c == '"') quoted = !quoted;
+-                else if (!quoted) { if (c == ';') ++semi; else if (c == ',') ++comma; else if (c == '\t') ++tab; }
+-            }
+-            if (semi > 0 && semi >= comma) return ';';
+-            if (comma >= tab && comma > 0) return ',';
+-            if (tab > 0) return '\t';
+-            return ',';
+-        }
++        inline std::string Trim(const std::string& s) { return ::wxl::csv::Trim(s); }
+ 
+-        inline std::vector<std::string> Split(const std::string& line, char delim)
+-        {
+-            std::vector<std::string> cells;
+-            std::string cur;
+-            bool quoted = false;
+-            for (char c : line)
+-            {
+-                if (c == '"') { quoted = !quoted; continue; }
+-                if (c == delim && !quoted) { cells.push_back(Trim(cur)); cur.clear(); continue; }
+-                cur += c;
+-            }
+-            cells.push_back(Trim(cur));
+-            return cells;
+-        }
++        /// A header name with case, spaces, '_' and every other non-alphanumeric taken out: "Target_Precast Kit" == "targetprecastkit".
++        inline std::string Key(const std::string& name) { return ::wxl::csv::NormalizeName(name); }
+ 
+-        /// A whole-number cell: decimal or 0x hex, no sign, no trailing text. false for anything else (empty included).
++        /// A whole-number cell: decimal or 0x hex, no sign, no trailing text, up to 4294967295. false for anything else (empty included).
+         inline bool ParseUInt(const std::string& text, uint32_t& out)
+         {
+-            const std::string t = Trim(text);
+-            if (t.empty() || t[0] == '-' || t[0] == '+') return false;
+-            char* end = nullptr;
+-            const bool hex = t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X');
+-            const unsigned long long v = std::strtoull(t.c_str() + (hex ? 2 : 0), &end, hex ? 16 : 10);
+-            if (!end || *end != '\0' || v > 0xFFFFFFFFull) return false;
++            uint64_t v = 0;
++            if (!::wxl::csv::ParseU64(text.c_str(), &v) || v > 0xFFFFFFFFull) return false;
+             out = static_cast<uint32_t>(v);
+             return true;
+         }
+@@ -130,31 +84,25 @@
+         out.clear();
+         spellOut.clear();
+         problems.clear();
+-        size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+-                      static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
+ 
+         // id, precast, cast, channel, area, second projectile, second impact, second precast, second cast, second motion, flags, then the eight effect cells: the cell each is in, -1 = no column
+         int col[20] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };      // [19]: SpellID
+         static const char* const kNames[19] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit", "SecondProjectile", "SecondImpactKit", "SecondPrecastKit", "SecondCastKit", "SecondProjectileMotion", "ProjectileFlags",
+                                                 "CasterPrecastEffect", "CasterCastEffect", "CasterChannelEffect", "CasterStateEffect", "TargetPrecastEffect", "TargetCastEffect", "TargetChannelEffect", "TargetStateEffect" };
+-        char delim = 0;
+         bool first = true;
+-        int lineNo = 0;
+ 
+         auto problem = [&](int line, const std::string& what) { problems += "line " + std::to_string(line) + ": " + what + "\n"; };
+ 
+-        while (pos <= text.size())
+-        {
+-            const size_t eol = text.find('\n', pos);
+-            const std::string raw = text.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+-            pos = eol == std::string::npos ? text.size() + 1 : eol + 1;
+-            ++lineNo;
+-
+-            const std::string line = csv::Trim(raw);
+-            if (line.empty() || line[0] == '#' || line.compare(0, 2, "//") == 0) continue;
++        csv::Table table;
++        csv::Options opt;
++        opt.hasHeader = false;      // the first row is the header when its first cell is not a number
++        opt.slashComments = true;   // '#' and '//' lines are comments
++        table.Parse(text, opt);
+ 
+-            if (!delim) delim = csv::DetectDelimiter(line);
+-            const std::vector<std::string> cells = csv::Split(line, delim);
++        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
++        {
++            const int lineNo = table.lineNos[rowIndex];
++            const std::vector<std::string>& cells = table.rows[rowIndex];
+ 
+             uint32_t probe = 0;
+             if (first)
+--- a/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
++++ b/Engine/Source/WXLModules/SpellVisualExtra/VisualEffectsExtraCsv.h
+@@ -90,8 +90,6 @@
+     {
+         out.clear();
+         problems.clear();
+-        size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+-                      static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
+ 
+         // the cells in the order of a file with no header; the two ...ShiftTime columns come right after the ...ColorSlot ones
+         enum Cell { kId, kTransparency, kRampUp, kColor, kColorLevel, kColorSlot, kColorShift, kType, kFresnelPower, kFresnelIntensity, kFade, kDuration, kKeep,
+@@ -102,24 +100,20 @@
+                                                         "OverlayTexture", "OverlayIntensity", "OverlayScrollX", "OverlayScrollY", "TextureMode" };
+         int col[kCellCount];                                                     // the cell each is in, -1 = no column
+         for (int i = 0; i < kCellCount; ++i) col[i] = i;
+-        char delim = 0;
+         bool first = true;
+-        int lineNo = 0;
+ 
+         auto problem = [&](int line, const std::string& what) { problems += "line " + std::to_string(line) + ": " + what + "\n"; };
+ 
+-        while (pos <= text.size())
+-        {
+-            const size_t eol = text.find('\n', pos);
+-            const std::string raw = text.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+-            pos = eol == std::string::npos ? text.size() + 1 : eol + 1;
+-            ++lineNo;
+-
+-            const std::string line = csv::Trim(raw);
+-            if (line.empty() || line[0] == '#' || line.compare(0, 2, "//") == 0) continue;
++        csv::Table table;
++        csv::Options opt;
++        opt.hasHeader = false;      // the first row is the header when its first cell is not a number
++        opt.slashComments = true;   // '#' and '//' lines are comments
++        table.Parse(text, opt);
+ 
+-            if (!delim) delim = csv::DetectDelimiter(line);
+-            const std::vector<std::string> cells = csv::Split(line, delim);
++        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
++        {
++            const int lineNo = table.lineNos[rowIndex];
++            const std::vector<std::string>& cells = table.rows[rowIndex];
+ 
+             uint32_t probe = 0;
+             if (first)
+--- a/Tools/WxlModuleTest/csv_readers_test.cpp
++++ b/Tools/WxlModuleTest/csv_readers_test.cpp
+@@ -0,0 +1,47 @@
++// The SpellVisualExtra.csv and VisualEffectsExtra.csv parsers, which read through the shared wxl_csv.hpp.
++// Built and run by run_csv_tests.sh.
++#include "SpellVisualExtraCsv.h"
++#include "VisualEffectsExtraCsv.h"
++#include <cstdio>
++
++using namespace wxl::spellvisualextra;
++static int g_fail = 0;
++#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++g_fail; } } while (0)
++
++int main()
++{
++    // SpellVisualExtra: ';' header, a comment block before it, an ID row and a SpellID row, 0x hex, a bad cell, a row without id
++    {
++        RowTable byId, bySpell; std::string problems;
++        const char* text = "\xEF\xBB\xBF" "# documentation, with commas, and ; separators\n// c\n\tID;\tTargetCastKit;\tCasterCastEffect;\tSpellID\n"
++                           "\t5;\t0x10;\t7;\t\n;\t200;\t;\t77\n9;abc;;\nx;1;;\n";
++        const size_t n = ParseSidecar(text, byId, bySpell, problems);
++        CHECK(n == 1); CHECK(byId.size() == 1); CHECK(bySpell.size() == 1);   // n counts ID rows; the 9 row has only a bad cell
++        CHECK(byId.count(5) && byId[5].cast == 16 && byId[5].fx[kFxCasterCast] == 7);
++        CHECK(bySpell.count(77));
++        CHECK(problems.find("line 7") != std::string::npos);   // 'x' is not an id; line numbers count comments and the header too
++    }
++    // SpellVisualExtra: no header (columns by position), comma separated, and a file whose header has no ID column
++    {
++        RowTable byId, bySpell; std::string problems;
++        CHECK(ParseSidecar("3,10,20\n4,11\n", byId, bySpell, problems) == 2); CHECK(byId.count(3) && byId.count(4));
++        CHECK(ParseSidecar("Foo;Bar\n1;2\n", byId, bySpell, problems) == 0); CHECK(problems.find("line 1") != std::string::npos);
++    }
++    // VisualEffectsExtra: names in any case, "-1" levels, hex ApplicationPoint, a tab-aligned ';' file, an unknown first cell
++    {
++        EffectTable fx; std::string problems;
++        const char* text = "# a comment\n\tID;\tstate_transparency;\tColor;\tColorLevel;\tColorShiftTime;\tApplicationPoint;\tOverlayTexture\n"
++                           "\t1;\t50;\t454;\t-1;\t1000;\t0x14;\tSpells\\\\Shine.blp\n\t2;\t75;\t;\t2;\t;\t;\t\n\t0;\t5\n";
++        CHECK(ParseEffects(text, fx, problems) == 2);
++        CHECK(fx.count(1) && fx[1].transparency == 50 && fx[1].colorLevel == -1 && fx[1].applicationPoint == 20);
++        CHECK(fx.count(2) && fx[2].colorLevel == 2 && fx[2].overlayTexture.empty());
++        CHECK(problems.find("line 5") != std::string::npos);   // the row with id 0
++    }
++    {
++        EffectTable fx; std::string problems;
++        CHECK(ParseEffects("1,60\n2,70\n", fx, problems) == 2);                      // no header: the documented column order
++        CHECK(ParseEffects("Foo;Bar\n1;2\n", fx, problems) == 0);                      // a header without an ID column
++    }
++    std::printf(g_fail ? "%d FAILED\n" : "all csv reader tests passed\n", g_fail);
++    return g_fail ? 1 : 0;
++}
+--- a/Tools/WxlModuleTest/csv_test.cpp
++++ b/Tools/WxlModuleTest/csv_test.cpp
+@@ -35,6 +35,18 @@
+       CHECK(!t.headerWasComment); CHECK(t.col("SpellID") == 2); CHECK(t.rows.size() == 1); CHECK(t.rows[0][1] == "100"); CHECK(t.comments.size() == 3); }
+     // table: headerless file, columns by position
+     { Table t; Options o; o.hasHeader = false; CHECK(t.Parse("# spell id, degrees\n2643,60\n12345;90\n", o)); CHECK(t.rows.size() == 2); CHECK(t.rows[0][1] == "60"); CHECK(t.comments.size() == 1); }
++    // table: headerless, the separator comes from the first row; source line numbers; SQL comments; Unwrap
++    { Table t; Options o; o.hasHeader = false; o.sqlComments = true; CHECK(t.Parse("-- export\n\n`ID`;`JumpDistance`\n2643;5,5\n# c\n12345;8\n", o)); CHECK(t.delim == ';');
++      CHECK(t.rows.size() == 3); CHECK(t.lineNos[0] == 3); CHECK(t.lineNos[1] == 4); CHECK(t.lineNos[2] == 6); CHECK(t.rows[1][1] == "5,5"); CHECK(Unwrap(t.rows[0][0]) == "ID"); CHECK(Unwrap("'12'", "`'") == "12"); }
++    { Table t; Options o; o.hasHeader = false; CHECK(t.Parse("1\t60\n2\t90", o)); CHECK(t.delim == '\t'); CHECK(t.rows[1][1] == "90"); }
++    { Table t; Options o; o.hasHeader = false; o.perRowDelim = true; CHECK(t.Parse("1,60\n2;90\n3\t120\n", o)); CHECK(t.rows.size() == 3); CHECK(t.rows[0][1] == "60"); CHECK(t.rows[1][1] == "90"); CHECK(t.rows[2][1] == "120"); }
++    // table: "//" comments, a commented-out header stays a comment when hashHeader is off, header line number and text
++    { Table t; Options o; o.slashComments = true; o.hashHeader = false; CHECK(t.Parse("// note\n#Kind,DisplayId,Old\n# more\nKind;DisplayId;Gravity\nItem;5;1\n", o)); CHECK(t.delim == ';'); CHECK(!t.headerWasComment);
++      CHECK(t.headerLineNo == 4); CHECK(t.headerText == "Kind;DisplayId;Gravity"); CHECK(t.rows.size() == 1); CHECK(t.lineNos[0] == 5); CHECK(t.comments.size() == 3); }
++    // table: separator by count: tab-aligned comma file, decimal commas in a ';' file
++    { Table t; Options o; o.hasHeader = false; CHECK(t.Parse("1,\tIDs,\tx\n2,3,4\n", o)); CHECK(t.delim == ','); CHECK(t.rows[1][2] == "4"); }
++    { Table t; Options o; o.hasHeader = false; CHECK(t.Parse("5;1,5;2,5\n", o)); CHECK(t.delim == ';'); CHECK(t.rows[0][1] == "1,5"); }
++    { uint64_t m = 0; CHECK(!ParseU64("+5", &m)); }
+     // table: no header at all in a file that needs one
+     { Table t; CHECK(!t.Parse("# only a comment\n")); }
+     for (int i = 1; i < argc; ++i)
+--- a/Tools/WxlModuleTest/run_csv_tests.sh
++++ b/Tools/WxlModuleTest/run_csv_tests.sh
+@@ -8,3 +8,6 @@
+ mkdir -p "$OUT"
+ g++ -std=c++17 -O2 -Wall -Wextra -I "$R/Engine/Source/WXL/Sdk" "$HERE/csv_test.cpp" -o "$OUT/csv_test"
+ "$OUT/csv_test" "$@"
++# the visual-effects parsers on the shared reader (header, separators, BOM, comments, line numbers in the messages)
++g++ -std=c++17 -O2 -Wall -Wextra -I "$R/Engine/Source/WXL/Sdk" -I "$R/Engine/Source/WXLModules/SpellVisualExtra" "$HERE/csv_readers_test.cpp" -o "$OUT/csv_readers_test"
++"$OUT/csv_readers_test"
+--- a/Tools/WxlModuleTest/run_ghost_tests.sh
++++ b/Tools/WxlModuleTest/run_ghost_tests.sh
+@@ -7,5 +7,5 @@
+ mkdir -p "$OUT"
+ g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -I "$R" "$HERE/ghost_table_test.cpp" -o "$OUT/ghost_table_test"
+ "$OUT/ghost_table_test"
+-g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -I "$R" "$HERE/visual_effects_csv_test.cpp" -o "$OUT/visual_effects_csv_test"
++g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -I "$R" -I "$R/Engine/Source/WXL/Sdk" "$HERE/visual_effects_csv_test.cpp" -o "$OUT/visual_effects_csv_test"
+ "$OUT/visual_effects_csv_test"
+--- a/Tools/WxlModuleTest/run_spell_area_tests.sh
++++ b/Tools/WxlModuleTest/run_spell_area_tests.sh
+@@ -4,7 +4,7 @@
+ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ OUT="${TMPDIR:-/tmp}/spell_area_test"
+ mkdir -p "$OUT"
+-g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -I "$ROOT" \
++g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -I "$ROOT" -I "$ROOT/Engine/Source/WXL/Sdk" \
+     "$ROOT/Tools/WxlModuleTest/spell_area_test.cpp" "$ROOT/Engine/Source/WXLModules/SpellArea/SpellAreaShapes.cpp" -o "$OUT/spell_area_test"
+ "$OUT/spell_area_test"
+ 

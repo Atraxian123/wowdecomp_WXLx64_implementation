@@ -2,6 +2,7 @@
 // Copyright (C) 2026 WarcraftXL (GPLv3, see Event.h)
 
 #include "SpellAreaShapes.h"
+#include "wxl_csv.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -12,6 +13,8 @@
 
 namespace wxl::spellarea
 {
+    namespace csv = ::wxl::csv; // shared CSV reading: Engine/Source/WXL/Sdk/wxl_csv.hpp
+
     namespace
     {
         bool InSet(int32_t v, const int32_t* set, size_t n)
@@ -21,14 +24,6 @@ namespace wxl::spellarea
             return false;
         }
         template <size_t N> bool In(int32_t v, const int32_t (&set)[N]) { return InSet(v, set, N); }
-
-        std::string Trim(const std::string& s)
-        {
-            size_t a = 0, b = s.size();
-            while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-            while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
-            return s.substr(a, b - a);
-        }
 
         std::string Lower(std::string s)
         {
@@ -159,30 +154,15 @@ namespace wxl::spellarea
     void OverrideTable::Parse(const std::string& text, std::string& problems)
     {
         m_rows.clear();
-        size_t pos = 0;
-        int lineNo = 0;
-        while (pos <= text.size())
+        csv::Table table;
+        csv::Options opt;
+        opt.hasHeader = false;          // columns by position; the loader finds a header line itself
+        opt.perRowDelim = true;         // the files have always taken the separator (tab, ;, ,) line by line
+        table.Parse(text, opt);
+        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
         {
-            size_t eol = text.find('\n', pos);
-            if (eol == std::string::npos) eol = text.size();
-            std::string line = text.substr(pos, eol - pos);
-            pos = eol + 1;
-            ++lineNo;
-
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            line = Trim(line);
-            if (line.empty() || line[0] == '#') continue;
-
-            const char sep = line.find(';') != std::string::npos ? ';' : ',';
-            std::vector<std::string> cells;
-            size_t a = 0;
-            for (;;)
-            {
-                const size_t b = line.find(sep, a);
-                cells.push_back(Trim(line.substr(a, b == std::string::npos ? std::string::npos : b - a)));
-                if (b == std::string::npos) break;
-                a = b + 1;
-            }
+            const int lineNo = table.lineNos[rowIndex];
+            std::vector<std::string>& cells = table.rows[rowIndex];
 
             char* end = nullptr;
             const unsigned long id = std::strtoul(cells[0].c_str(), &end, 10);
@@ -247,33 +227,17 @@ namespace wxl::spellarea
     void CustomAttributeTable::Parse(const std::string& text, std::string& problems)
     {
         m_rows.clear();
-        size_t pos = 0;
-        int lineNo = 0;
         bool first = true;
-        while (pos <= text.size())
+        csv::Table table;
+        csv::Options opt;
+        opt.hasHeader = false;          // columns by position; the loader finds a header line itself
+        opt.perRowDelim = true;         // the files have always taken the separator (tab, ;, ,) line by line
+        table.Parse(text, opt);
+        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
         {
-            size_t eol = text.find('\n', pos);
-            if (eol == std::string::npos) eol = text.size();
-            std::string line = text.substr(pos, eol - pos);
-            pos = eol + 1;
-            ++lineNo;
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            line = Trim(line);
-            if (line.empty() || line[0] == '#') continue;
-
-            const char sep = line.find('\t') != std::string::npos ? '\t' : line.find(';') != std::string::npos ? ';' : ',';
-            std::vector<std::string> cells;
-            size_t a = 0;
-            for (;;)
-            {
-                const size_t b = line.find(sep, a);
-                std::string cell = Trim(line.substr(a, b == std::string::npos ? std::string::npos : b - a));
-                while (!cell.empty() && (cell.front() == '"' || cell.front() == '`')) cell.erase(cell.begin());
-                while (!cell.empty() && (cell.back() == '"' || cell.back() == '`')) cell.pop_back();
-                cells.push_back(cell);
-                if (b == std::string::npos) break;
-                a = b + 1;
-            }
+            const int lineNo = table.lineNos[rowIndex];
+            std::vector<std::string>& cells = table.rows[rowIndex];
+            for (std::string& c : cells) c = csv::Unwrap(c, "`");
 
             char* end = nullptr;
             const unsigned long spell = std::strtoul(cells[0].c_str(), &end, 10);
@@ -323,33 +287,17 @@ namespace wxl::spellarea
     void ConeAngleTable::Parse(const std::string& text, std::string& problems)
     {
         m_rows.clear();
-        size_t pos = 0;
-        int lineNo = 0;
         bool first = true;
-        while (pos <= text.size())
+        csv::Table table;
+        csv::Options opt;
+        opt.hasHeader = false;          // columns by position; the loader finds a header line itself
+        opt.perRowDelim = true;         // the files have always taken the separator (tab, ;, ,) line by line
+        table.Parse(text, opt);
+        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
         {
-            size_t eol = text.find('\n', pos);
-            if (eol == std::string::npos) eol = text.size();
-            std::string line = text.substr(pos, eol - pos);
-            pos = eol + 1;
-            ++lineNo;
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            line = Trim(line);
-            if (line.empty() || line[0] == '#') continue;
-
-            const char sep = line.find('\t') != std::string::npos ? '\t' : line.find(';') != std::string::npos ? ';' : ',';
-            std::vector<std::string> cells;
-            size_t a = 0;
-            for (;;)
-            {
-                const size_t b = line.find(sep, a);
-                std::string cell = Trim(line.substr(a, b == std::string::npos ? std::string::npos : b - a));
-                while (!cell.empty() && (cell.front() == '"' || cell.front() == '`')) cell.erase(cell.begin());
-                while (!cell.empty() && (cell.back() == '"' || cell.back() == '`')) cell.pop_back();
-                cells.push_back(cell);
-                if (b == std::string::npos) break;
-                a = b + 1;
-            }
+            const int lineNo = table.lineNos[rowIndex];
+            std::vector<std::string>& cells = table.rows[rowIndex];
+            for (std::string& c : cells) c = csv::Unwrap(c, "`");
 
             char* end = nullptr;
             const unsigned long spell = std::strtoul(cells[0].c_str(), &end, 10);
@@ -391,32 +339,17 @@ namespace wxl::spellarea
 
         int idCol = -1, distCol = -1;
         bool sawHeader = false;
-        size_t pos = 0;
-        int lineNo = 0;
-        while (pos <= text.size())
+        csv::Table table;
+        csv::Options opt;
+        opt.hasHeader = false;          // columns by position; the loader finds a header line itself
+        opt.perRowDelim = true;         // the files have always taken the separator (tab, ;, ,) line by line
+        opt.sqlComments = true;         // "-- ..." lines of a SQL console paste
+        table.Parse(text, opt);
+        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
         {
-            size_t eol = text.find('\n', pos);
-            if (eol == std::string::npos) eol = text.size();
-            std::string line = text.substr(pos, eol - pos);
-            pos = eol + 1;
-            ++lineNo;
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            line = Trim(line);
-            if (line.empty() || line[0] == '#' || line.rfind("--", 0) == 0) continue;
-
-            const char sep = line.find('\t') != std::string::npos ? '\t' : line.find(';') != std::string::npos ? ';' : ',';
-            std::vector<std::string> cells;
-            size_t a = 0;
-            for (;;)
-            {
-                const size_t b = line.find(sep, a);
-                std::string cell = Trim(line.substr(a, b == std::string::npos ? std::string::npos : b - a));
-                while (!cell.empty() && (cell.front() == '"' || cell.front() == '`' || cell.front() == '\'')) cell.erase(cell.begin());
-                while (!cell.empty() && (cell.back() == '"' || cell.back() == '`' || cell.back() == '\'')) cell.pop_back();
-                cells.push_back(cell);
-                if (b == std::string::npos) break;
-                a = b + 1;
-            }
+            const int lineNo = table.lineNos[rowIndex];
+            std::vector<std::string>& cells = table.rows[rowIndex];
+            for (std::string& c : cells) c = csv::Unwrap(c, "`'");
 
             char* end = nullptr;
             const unsigned long id = std::strtoul(cells[0].c_str(), &end, 10);

@@ -319,29 +319,19 @@ static EquipExtension* g_equipInstance = nullptr; // set in the constructor, use
 
     static void LoadEquipAnimationsText(const std::string& text)
     {
-        size_t pos = 0;
         uint32_t loaded = 0;
-        while (pos < text.size())
+        // Shared reader: '#' lines are comments, ',' ';' or a tab separates (chosen line by line), cells are trimmed, a BOM is skipped. Columns by
+        // position: the id, then the 0 / 1.
+        csv::Table file;
+        csv::Options opt;
+        opt.hasHeader = false;
+        opt.perRowDelim = true;
+        file.Parse(text, opt);
+        for (const std::vector<std::string>& cells : file.rows)
         {
-            const size_t nl = text.find_first_of("\r\n", pos);
-            std::string line = text.substr(pos, (nl == std::string::npos ? text.size() : nl) - pos);
-            pos = (nl == std::string::npos) ? text.size() : nl + 1;
-            if (line.empty()) continue;
-
-            const size_t comma = line.find_first_of(",;"); // either separator
-            if (comma == std::string::npos) continue;
-
-            std::string idField  = line.substr(0, comma);
-            std::string valField = line.substr(comma + 1);
-            // tolerate a trailing comment/extra column and surrounding whitespace
-            if (const size_t c2 = valField.find_first_of(",;"); c2 != std::string::npos) valField = valField.substr(0, c2);
-            auto trim = [](std::string& s) {
-                size_t a = s.find_first_not_of(" \t");
-                size_t b = s.find_last_not_of(" \t");
-                s = (a == std::string::npos) ? std::string() : s.substr(a, b - a + 1);
-            };
-            trim(idField);
-            trim(valField);
+            if (cells.size() < 2) continue;
+            const std::string& idField  = cells[0];
+            const std::string& valField = cells[1];
             if (idField.empty() || valField.empty()) continue;
             // skip an optional header row ("displayId,enabled" or similar, non-numeric first field)
             if (!std::isdigit(static_cast<unsigned char>(idField[0]))) continue;

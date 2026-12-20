@@ -4,7 +4,7 @@ set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="${TMPDIR:-/tmp}/spell_area_test"
 mkdir -p "$OUT"
-g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -I "$ROOT" \
+g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -I "$ROOT" -I "$ROOT/Engine/Source/WXL/Sdk" \
     "$ROOT/Tools/WxlModuleTest/spell_area_test.cpp" "$ROOT/Engine/Source/WXLModules/SpellArea/SpellAreaShapes.cpp" -o "$OUT/spell_area_test"
 "$OUT/spell_area_test"
 

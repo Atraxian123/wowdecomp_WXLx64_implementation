@@ -127,7 +127,7 @@ namespace wxl::csv
     {
         if (!text || !out) return false;
         while (*text == ' ' || *text == '\t') ++text;
-        if (!*text || *text == '-') return false;
+        if (!*text || *text == '-' || *text == '+') return false;
         char* end = nullptr;
         const unsigned long long value = std::strtoull(text, &end, (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) ? 16 : 10);
         if (end == text) return false;
@@ -150,10 +150,24 @@ namespace wxl::csv
         return true;
     }
 
+    /// Removes any of the wrapper characters from both ends of a cell: the backticks, apostrophes and quotes a SQL export leaves
+    /// around names and values ("`ID`", "'12'").
+    inline std::string Unwrap(std::string cell, const char* wrappers = "`")
+    {
+        auto is = [wrappers](char c) { for (const char* w = wrappers; *w; ++w) if (*w == c) return true; return false; };
+        while (!cell.empty() && is(cell.front())) cell.erase(cell.begin());
+        while (!cell.empty() && is(cell.back())) cell.pop_back();
+        return cell;
+    }
+
     struct Options
     {
-        char delim = 0;        ///< 0 = take it from the header line (';', tab, ','); with hasHeader = false, 0 means ','
-        bool hasHeader = true; ///< false: every non-comment line is a row (SpellCone.csv style, columns by position)
+        char delim = 0;           ///< 0 = take it from the header line (';', tab, ','); headerless: from the first row (';', tab, ',')
+        bool hasHeader = true;    ///< false: every non-comment line is a row (SpellCone.csv style, columns by position)
+        bool sqlComments = false; ///< lines starting with "--" are comments too (an export pasted from a SQL console)
+        bool slashComments = false; ///< lines starting with "//" are comments too
+        bool hashHeader = true;   ///< a '#' line made of bare column names is the header ("#ID,ConeDegrees"); false: '#' lines are only comments
+        bool perRowDelim = false; ///< headerless only: every row picks its own separator (tab, else ';', else ','), as the spell area files always did
     };
 
     /// A whole file: comments, header, rows. Loaders that need the rows only (and their own log lines) use ParseLine on the lines.
@@ -162,7 +176,10 @@ namespace wxl::csv
         char delim = ',';
         bool headerWasComment = false; ///< the header was written as "#Name,Name"
         std::vector<std::string> header;
+        int headerLineNo = 0;              ///< 1-based line of the header
+        std::string headerText;            ///< the header line as written (trimmed, without a leading '#'), for messages
         std::vector<std::vector<std::string>> rows;
+        std::vector<int> lineNos;          ///< 1-based line of the file each row came from (comments and blank lines count), for messages
         std::vector<std::string> comments; ///< every '#' line that is not the header, without the line break
 
         int col(const char* name) const { return FindColumn(header, name); }
@@ -176,7 +193,9 @@ namespace wxl::csv
                 text.remove_prefix(3);
 
             bool haveHeader = !opt.hasHeader;
+            bool delimKnown = opt.delim != 0 || opt.hasHeader; // headerless: taken from the first row
             delim = opt.delim ? opt.delim : ',';
+            int lineNo = 0;
             size_t pos = 0;
             while (pos < text.size())
             {
@@ -187,15 +206,18 @@ namespace wxl::csv
                 if (pos < text.size() && text[pos] == '\r' && pos + 1 < text.size() && text[pos + 1] == '\n') ++pos;
                 if (pos < text.size()) ++pos;
 
+                ++lineNo;
                 const std::string t = Trim(line);
                 if (t.empty()) continue;
+                if (opt.sqlComments && t.compare(0, 2, "--") == 0) { comments.push_back(line); continue; }
+                if (opt.slashComments && t.compare(0, 2, "//") == 0) { comments.push_back(line); continue; }
 
                 if (!haveHeader)
                 {
                     const bool commented = t[0] == '#';
                     const std::string body = commented ? t.substr(1) : t;
                     const char d = opt.delim ? opt.delim : DetectDelimiter(body);
-                    if (commented && !LooksLikeHeader(body, d))
+                    if (commented && (!opt.hashHeader || !LooksLikeHeader(body, d)))
                     {
                         comments.push_back(line);
                         continue;
@@ -203,11 +225,16 @@ namespace wxl::csv
                     delim = d;
                     header = ParseLine(body.c_str(), d);
                     headerWasComment = commented;
+                    headerLineNo = lineNo;
+                    headerText = Trim(body);
                     haveHeader = true;
                     continue;
                 }
                 if (t[0] == '#') { comments.push_back(line); continue; }
+                if (opt.perRowDelim && !opt.hasHeader && !opt.delim) delim = t.find('\t') != std::string::npos ? '\t' : t.find(';') != std::string::npos ? ';' : ',';
+                else if (!delimKnown) { delim = DetectDelimiter(t); delimKnown = true; }
                 rows.push_back(ParseLine(line.c_str(), delim));
+                lineNos.push_back(lineNo);
             }
             return haveHeader && (!opt.hasHeader || !header.empty());
         }
@@ -222,8 +249,12 @@ namespace wxl::csv
                 if (c == '"') quoted = !quoted;
                 else if (!quoted) { if (c == ';') ++semi; else if (c == '\t') ++tab; else if (c == ',') ++comma; }
             }
-            return semi ? ';' : tab ? '\t' : ',';
-            (void)comma;
+            // ';' wins when it is at least as common as ',' (a ';' file may hold decimal commas); then ',' over a tab, because a file
+            // whose columns are lined up with tabs has more of those than separators
+            if (semi > 0 && semi >= comma) return ';';
+            if (comma >= tab && comma > 0) return ',';
+            if (tab > 0) return '\t';
+            return ',';
         }
 
         // A '#' line is the header when it has at least two fields and every field is a bare identifier (letters, digits, '_');

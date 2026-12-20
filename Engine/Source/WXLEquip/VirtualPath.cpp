@@ -24,6 +24,7 @@
 
 #include "Engine/Source/WXL/Ini.h"
 #include "Engine/Source/WXL/Log.h"
+#include "Engine/Source/WXL/Sdk/wxl_csv.hpp"
 #include "Engine/Source/WXL/Storage.h"
 #include "Engine/Source/WXLEquip/M2Format.hpp"
 
@@ -957,36 +958,11 @@ namespace wxl::scripts::equipextension
 
     static void LoadModelOffsetsText(const char* source, const std::string& text)
     {
-        std::vector<std::string> header;
-        size_t pos = 0;
-        char delim = ',';
-        {
-            const size_t nl = text.find_first_of("\r\n");
-            const std::string headerLine = text.substr(0, nl == std::string::npos ? text.size() : nl);
-            // ',' or ';' by the header line (no column name contains either); the rows below use the same one.
-            delim = headerLine.find(';') != std::string::npos ? ';' : ',';
-            std::string field; bool quoted = false;
-            for (char c : headerLine)
-            {
-                if (quoted) { if (c == '"') quoted = false; else field.push_back(c); }
-                else if (c == '"') quoted = true;
-                else if (c == delim) { header.push_back(field); field.clear(); }
-                else field.push_back(c);
-            }
-            header.push_back(field);
-            pos = (nl == std::string::npos) ? text.size() : nl + 1;
-        }
-        auto findCol = [&](const char* name) -> int {
-            for (size_t i = 0; i < header.size(); ++i)
-            {
-                std::string h = header[i];
-                for (auto& c : h) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                std::string want = name;
-                for (auto& c : want) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                if (h == want) return static_cast<int>(i);
-            }
-            return -1;
-        };
+        // Shared reader (wxl_csv.hpp): ',' or ';' from the header line, quotes, trimmed cells, '#' comment lines, a BOM. Column names match
+        // without regard to case, spaces or '_'.
+        wxl::csv::Table file;
+        file.Parse(text);
+        auto findCol = [&](const char* name) -> int { return file.col(name); };
         const int cModel = findCol("Model");
         const int cRaceSex = findCol("RaceSex");
         const int cMode = findCol("Mode");
@@ -1002,23 +978,8 @@ namespace wxl::scripts::equipextension
         }
 
         uint32_t loaded = 0;
-        while (pos < text.size())
+        for (const std::vector<std::string>& row : file.rows)
         {
-            const size_t nl = text.find_first_of("\r\n", pos);
-            std::string line = text.substr(pos, (nl == std::string::npos ? text.size() : nl) - pos);
-            pos = (nl == std::string::npos) ? text.size() : nl + 1;
-            if (line.empty()) continue;
-
-            std::vector<std::string> row;
-            std::string field; bool quoted = false;
-            for (char c : line)
-            {
-                if (quoted) { if (c == '"') quoted = false; else field.push_back(c); }
-                else if (c == '"') quoted = true;
-                else if (c == delim) { row.push_back(field); field.clear(); }
-                else field.push_back(c);
-            }
-            row.push_back(field);
             auto get = [&](int col) -> std::string {
                 return (col >= 0 && static_cast<size_t>(col) < row.size()) ? row[col] : std::string();
             };

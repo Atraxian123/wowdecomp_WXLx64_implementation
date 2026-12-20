@@ -35,6 +35,18 @@ int main(int argc, char** argv)
       CHECK(!t.headerWasComment); CHECK(t.col("SpellID") == 2); CHECK(t.rows.size() == 1); CHECK(t.rows[0][1] == "100"); CHECK(t.comments.size() == 3); }
     // table: headerless file, columns by position
     { Table t; Options o; o.hasHeader = false; CHECK(t.Parse("# spell id, degrees\n2643,60\n12345;90\n", o)); CHECK(t.rows.size() == 2); CHECK(t.rows[0][1] == "60"); CHECK(t.comments.size() == 1); }
+    // table: headerless, the separator comes from the first row; source line numbers; SQL comments; Unwrap
+    { Table t; Options o; o.hasHeader = false; o.sqlComments = true; CHECK(t.Parse("-- export\n\n`ID`;`JumpDistance`\n2643;5,5\n# c\n12345;8\n", o)); CHECK(t.delim == ';');
+      CHECK(t.rows.size() == 3); CHECK(t.lineNos[0] == 3); CHECK(t.lineNos[1] == 4); CHECK(t.lineNos[2] == 6); CHECK(t.rows[1][1] == "5,5"); CHECK(Unwrap(t.rows[0][0]) == "ID"); CHECK(Unwrap("'12'", "`'") == "12"); }
+    { Table t; Options o; o.hasHeader = false; CHECK(t.Parse("1\t60\n2\t90", o)); CHECK(t.delim == '\t'); CHECK(t.rows[1][1] == "90"); }
+    { Table t; Options o; o.hasHeader = false; o.perRowDelim = true; CHECK(t.Parse("1,60\n2;90\n3\t120\n", o)); CHECK(t.rows.size() == 3); CHECK(t.rows[0][1] == "60"); CHECK(t.rows[1][1] == "90"); CHECK(t.rows[2][1] == "120"); }
+    // table: "//" comments, a commented-out header stays a comment when hashHeader is off, header line number and text
+    { Table t; Options o; o.slashComments = true; o.hashHeader = false; CHECK(t.Parse("// note\n#Kind,DisplayId,Old\n# more\nKind;DisplayId;Gravity\nItem;5;1\n", o)); CHECK(t.delim == ';'); CHECK(!t.headerWasComment);
+      CHECK(t.headerLineNo == 4); CHECK(t.headerText == "Kind;DisplayId;Gravity"); CHECK(t.rows.size() == 1); CHECK(t.lineNos[0] == 5); CHECK(t.comments.size() == 3); }
+    // table: separator by count: tab-aligned comma file, decimal commas in a ';' file
+    { Table t; Options o; o.hasHeader = false; CHECK(t.Parse("1,\tIDs,\tx\n2,3,4\n", o)); CHECK(t.delim == ','); CHECK(t.rows[1][2] == "4"); }
+    { Table t; Options o; o.hasHeader = false; CHECK(t.Parse("5;1,5;2,5\n", o)); CHECK(t.delim == ';'); CHECK(t.rows[0][1] == "1,5"); }
+    { uint64_t m = 0; CHECK(!ParseU64("+5", &m)); }
     // table: no header at all in a file that needs one
     { Table t; CHECK(!t.Parse("# only a comment\n")); }
     for (int i = 1; i < argc; ++i)

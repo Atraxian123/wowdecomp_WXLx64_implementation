@@ -90,8 +90,6 @@ namespace wxl::spellvisualextra
     {
         out.clear();
         problems.clear();
-        size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
-                      static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
 
         // the cells in the order of a file with no header; the two ...ShiftTime columns come right after the ...ColorSlot ones
         enum Cell { kId, kTransparency, kRampUp, kColor, kColorLevel, kColorSlot, kColorShift, kType, kFresnelPower, kFresnelIntensity, kFade, kDuration, kKeep,
@@ -102,24 +100,20 @@ namespace wxl::spellvisualextra
                                                         "OverlayTexture", "OverlayIntensity", "OverlayScrollX", "OverlayScrollY", "TextureMode" };
         int col[kCellCount];                                                     // the cell each is in, -1 = no column
         for (int i = 0; i < kCellCount; ++i) col[i] = i;
-        char delim = 0;
         bool first = true;
-        int lineNo = 0;
 
         auto problem = [&](int line, const std::string& what) { problems += "line " + std::to_string(line) + ": " + what + "\n"; };
 
-        while (pos <= text.size())
+        csv::Table table;
+        csv::Options opt;
+        opt.hasHeader = false;      // the first row is the header when its first cell is not a number
+        opt.slashComments = true;   // '#' and '//' lines are comments
+        table.Parse(text, opt);
+
+        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
         {
-            const size_t eol = text.find('\n', pos);
-            const std::string raw = text.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
-            pos = eol == std::string::npos ? text.size() + 1 : eol + 1;
-            ++lineNo;
-
-            const std::string line = csv::Trim(raw);
-            if (line.empty() || line[0] == '#' || line.compare(0, 2, "//") == 0) continue;
-
-            if (!delim) delim = csv::DetectDelimiter(line);
-            const std::vector<std::string> cells = csv::Split(line, delim);
+            const int lineNo = table.lineNos[rowIndex];
+            const std::vector<std::string>& cells = table.rows[rowIndex];
 
             uint32_t probe = 0;
             if (first)

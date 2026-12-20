@@ -5,6 +5,7 @@
 
 #include "Engine/Source/WXL/Ini.h"
 #include "Engine/Source/WXL/Log.h"
+#include "Engine/Source/WXL/Sdk/wxl_csv.hpp"
 #include "Engine/Source/WXL/Storage.h"
 
 #include <algorithm>
@@ -34,32 +35,6 @@ namespace wxl::particlecsv
             while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
             while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
             return s.substr(b, e - b);
-        }
-
-        // One CSV line into fields: commas separate, a double-quoted field may hold commas and "" for a quote.
-        std::vector<std::string> SplitLine(const std::string& line)
-        {
-            std::vector<std::string> out;
-            std::string cur;
-            bool quoted = false;
-            for (size_t i = 0; i < line.size(); ++i)
-            {
-                const char c = line[i];
-                if (quoted)
-                {
-                    if (c == '"')
-                    {
-                        if (i + 1 < line.size() && line[i + 1] == '"') { cur += '"'; ++i; }
-                        else quoted = false;
-                    }
-                    else cur += c;
-                }
-                else if (c == '"') quoted = true;
-                else if (c == ',') { out.push_back(Trim(cur)); cur.clear(); }
-                else cur += c;
-            }
-            out.push_back(Trim(cur));
-            return out;
         }
 
         bool ParseUInt(const std::string& s, uint32_t& out)
@@ -180,27 +155,20 @@ namespace wxl::particlecsv
         auto fail = [&](const char* reason) -> std::shared_ptr<Table> { if (why) *why = reason; return nullptr; };
         if (!text || size == 0) return fail("empty file");
 
-        // a UTF-8 byte order mark from a spreadsheet export
-        if (size >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF)
-        {
-            text += 3;
-            size -= 3;
-        }
-
         int column[5] = {0, 1, 2, 3, 4};   // role -> column index; the documented order unless a header says otherwise
         auto table = std::make_shared<Table>();
         bool first = true;
-        size_t pos = 0;
         uint32_t rows = 0;
-        while (pos < size)
-        {
-            size_t end = pos;
-            while (end < size && text[end] != '\n') ++end;
-            const std::string line = Trim(std::string(text + pos, end - pos));
-            pos = end + 1;
-            if (line.empty()) continue;
 
-            const std::vector<std::string> f = SplitLine(line);
+        // The shared reader (wxl_csv.hpp): byte order mark, quotes, '#' comment lines, and the separator (',' or ';') taken from the
+        // first row. The first row is the header when its first cell is not a number.
+        wxl::csv::Table file;
+        wxl::csv::Options opt;
+        opt.hasHeader = false;
+        file.Parse(std::string_view(text, size), opt);
+
+        for (const std::vector<std::string>& f : file.rows)
+        {
             uint32_t probe = 0;
             if (first)
             {

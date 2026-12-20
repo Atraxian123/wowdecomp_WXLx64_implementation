@@ -3,6 +3,7 @@
 // Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
 #pragma once
 
+#include "wxl_csv.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -39,69 +40,22 @@ namespace wxl::spellvisualextra
 
     using RowTable = std::unordered_map<uint32_t, Row>;      // keyed by SpellVisual.dbc id (the ID column) or by spell id (the SpellID column)
 
+    // CSV reading is shared (Engine/Source/WXL/Sdk/wxl_csv.hpp); this namespace keeps the names the two parsers use.
     namespace csv
     {
-        inline std::string Trim(const std::string& s)
-        {
-            size_t a = 0, b = s.size();
-            while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
-            while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
-            return s.substr(a, b - a);
-        }
+        using Table   = ::wxl::csv::Table;
+        using Options = ::wxl::csv::Options;
 
-        /// A header name with case, spaces, '_' and '-' taken out: "Target_Precast Kit" == "targetprecastkit".
-        inline std::string Key(const std::string& name)
-        {
-            std::string k;
-            for (char c : Trim(name))
-            {
-                if (c == ' ' || c == '_' || c == '-' || c == '"') continue;
-                k += (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-            }
-            return k;
-        }
+        inline std::string Trim(const std::string& s) { return ::wxl::csv::Trim(s); }
 
-        /// The separator the file uses, from its first line: ';' if the line has one (and no more commas than that), else ',' or a tab, whichever appears most.
-        /// A ';' ahead of the count of tabs: a file whose columns are lined up with tabs has more of those than separators.
-        inline char DetectDelimiter(const std::string& line)
-        {
-            size_t semi = 0, comma = 0, tab = 0;
-            bool quoted = false;
-            for (char c : line)
-            {
-                if (c == '"') quoted = !quoted;
-                else if (!quoted) { if (c == ';') ++semi; else if (c == ',') ++comma; else if (c == '\t') ++tab; }
-            }
-            if (semi > 0 && semi >= comma) return ';';
-            if (comma >= tab && comma > 0) return ',';
-            if (tab > 0) return '\t';
-            return ',';
-        }
+        /// A header name with case, spaces, '_' and every other non-alphanumeric taken out: "Target_Precast Kit" == "targetprecastkit".
+        inline std::string Key(const std::string& name) { return ::wxl::csv::NormalizeName(name); }
 
-        inline std::vector<std::string> Split(const std::string& line, char delim)
-        {
-            std::vector<std::string> cells;
-            std::string cur;
-            bool quoted = false;
-            for (char c : line)
-            {
-                if (c == '"') { quoted = !quoted; continue; }
-                if (c == delim && !quoted) { cells.push_back(Trim(cur)); cur.clear(); continue; }
-                cur += c;
-            }
-            cells.push_back(Trim(cur));
-            return cells;
-        }
-
-        /// A whole-number cell: decimal or 0x hex, no sign, no trailing text. false for anything else (empty included).
+        /// A whole-number cell: decimal or 0x hex, no sign, no trailing text, up to 4294967295. false for anything else (empty included).
         inline bool ParseUInt(const std::string& text, uint32_t& out)
         {
-            const std::string t = Trim(text);
-            if (t.empty() || t[0] == '-' || t[0] == '+') return false;
-            char* end = nullptr;
-            const bool hex = t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X');
-            const unsigned long long v = std::strtoull(t.c_str() + (hex ? 2 : 0), &end, hex ? 16 : 10);
-            if (!end || *end != '\0' || v > 0xFFFFFFFFull) return false;
+            uint64_t v = 0;
+            if (!::wxl::csv::ParseU64(text.c_str(), &v) || v > 0xFFFFFFFFull) return false;
             out = static_cast<uint32_t>(v);
             return true;
         }
@@ -130,31 +84,25 @@ namespace wxl::spellvisualextra
         out.clear();
         spellOut.clear();
         problems.clear();
-        size_t pos = (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
-                      static_cast<unsigned char>(text[2]) == 0xBF) ? 3 : 0;
 
         // id, precast, cast, channel, area, second projectile, second impact, second precast, second cast, second motion, flags, then the eight effect cells: the cell each is in, -1 = no column
         int col[20] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };      // [19]: SpellID
         static const char* const kNames[19] = { "ID", "TargetPrecastKit", "TargetCastKit", "TargetChannelKit", "TargetPrecastAreaKit", "SecondProjectile", "SecondImpactKit", "SecondPrecastKit", "SecondCastKit", "SecondProjectileMotion", "ProjectileFlags",
                                                 "CasterPrecastEffect", "CasterCastEffect", "CasterChannelEffect", "CasterStateEffect", "TargetPrecastEffect", "TargetCastEffect", "TargetChannelEffect", "TargetStateEffect" };
-        char delim = 0;
         bool first = true;
-        int lineNo = 0;
 
         auto problem = [&](int line, const std::string& what) { problems += "line " + std::to_string(line) + ": " + what + "\n"; };
 
-        while (pos <= text.size())
+        csv::Table table;
+        csv::Options opt;
+        opt.hasHeader = false;      // the first row is the header when its first cell is not a number
+        opt.slashComments = true;   // '#' and '//' lines are comments
+        table.Parse(text, opt);
+
+        for (size_t rowIndex = 0; rowIndex < table.rows.size(); ++rowIndex)
         {
-            const size_t eol = text.find('\n', pos);
-            const std::string raw = text.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
-            pos = eol == std::string::npos ? text.size() + 1 : eol + 1;
-            ++lineNo;
-
-            const std::string line = csv::Trim(raw);
-            if (line.empty() || line[0] == '#' || line.compare(0, 2, "//") == 0) continue;
-
-            if (!delim) delim = csv::DetectDelimiter(line);
-            const std::vector<std::string> cells = csv::Split(line, delim);
+            const int lineNo = table.lineNos[rowIndex];
+            const std::vector<std::string>& cells = table.rows[rowIndex];
 
             uint32_t probe = 0;
             if (first)

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
 
 #include "PhysicsOverrides.hpp"
+#include "wxl_csv.hpp"
 
 #include <cctype>
 #include <cstdio>
@@ -9,53 +10,16 @@
 
 namespace wxl::equip::physics::overrides
 {
+    namespace csv = ::wxl::csv; // shared CSV reading: Engine/Source/WXL/Sdk/wxl_csv.hpp
+
     namespace
     {
-        std::string Trim(const std::string& s)
-        {
-            size_t b = 0, e = s.size();
-            while (b < e && (s[b] == ' ' || s[b] == '\t')) ++b;
-            while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r')) --e;
-            return s.substr(b, e - b);
-        }
-
         bool EqualsNoCase(const std::string& a, const char* b)
         {
             size_t i = 0;
             for (; i < a.size() && b[i]; ++i)
                 if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
             return i == a.size() && !b[i];
-        }
-
-        // One line into cells. A cell may be wrapped in double quotes ("" inside is a quote); the separator
-        // inside quotes is part of the cell.
-        std::vector<std::string> Split(const std::string& line, char sep)
-        {
-            std::vector<std::string> cells;
-            std::string cur;
-            bool quoted = false;
-            for (size_t i = 0; i < line.size(); ++i)
-            {
-                const char c = line[i];
-                if (quoted)
-                {
-                    if (c == '"')
-                    {
-                        if (i + 1 < line.size() && line[i + 1] == '"') { cur += '"'; ++i; }
-                        else quoted = false;
-                    }
-                    else cur += c;
-                }
-                else if (c == '"') quoted = true;
-                else if (c == sep)
-                {
-                    cells.push_back(Trim(cur));
-                    cur.clear();
-                }
-                else cur += c;
-            }
-            cells.push_back(Trim(cur));
-            return cells;
         }
 
         bool ParseId(const std::string& text, uint32_t* out)
@@ -115,80 +79,64 @@ namespace wxl::equip::physics::overrides
         Table table;
         Problems problems{ problemsOut };
 
-        std::string text = textIn;
-        if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
-            static_cast<unsigned char>(text[2]) == 0xBF)
-            text.erase(0, 3);   // a UTF-8 byte order mark, which a spreadsheet likes to write
+        // '#' and '//' lines are comments (a commented-out header stays one); the first other line is the header, its separator
+        // (',' or ';', tab too) decides the whole file.
+        csv::Table file;
+        csv::Options opt;
+        opt.hashHeader = false;
+        opt.slashComments = true;
+        if (!file.Parse(textIn, opt))
+        {
+            if (problems.out) *problems.out += "PhysicsOverride.csv: no header line; nothing was read\n";
+            return table;
+        }
 
-        // header state
-        bool haveHeader = false;
-        char sep = ',';
         int kindCol = -1, idCol = -1;
         std::vector<int> keyOfColumn;   // column -> multiplier key index, -1 for none
-
-        size_t lineNo = 0, pos = 0;
-        while (pos <= text.size())
         {
-            size_t end = text.find('\n', pos);
-            if (end == std::string::npos) end = text.size();
-            const std::string line = text.substr(pos, end - pos);
-            pos = end + 1;
-            ++lineNo;
-
-            const std::string trimmed = Trim(line);
-            if (trimmed.empty() || trimmed[0] == '#' || trimmed.compare(0, 2, "//") == 0) continue;
-
-            if (!haveHeader)
+            const size_t lineNo = static_cast<size_t>(file.headerLineNo);
+            const std::vector<std::string>& cols = file.header;
+            keyOfColumn.assign(cols.size(), -1);
+            uint32_t seen = 0;
+            for (size_t c = 0; c < cols.size(); ++c)
             {
-                haveHeader = true;
-                size_t commas = 0, semis = 0;
-                for (char c : trimmed)
+                if (EqualsNoCase(cols[c], "kind")) kindCol = int(c);
+                else if (EqualsNoCase(cols[c], "displayid") || EqualsNoCase(cols[c], "display_id")) idCol = int(c);
+                else if (cols[c].empty() || IsSilentColumn(cols[c])) continue;
+                else
                 {
-                    if (c == ',') ++commas;
-                    else if (c == ';') ++semis;
-                }
-                if (semis > 0 && commas == 0) sep = ';';
-
-                const std::vector<std::string> cols = Split(trimmed, sep);
-                keyOfColumn.assign(cols.size(), -1);
-                uint32_t seen = 0;
-                for (size_t c = 0; c < cols.size(); ++c)
-                {
-                    if (EqualsNoCase(cols[c], "kind")) kindCol = int(c);
-                    else if (EqualsNoCase(cols[c], "displayid") || EqualsNoCase(cols[c], "display_id")) idCol = int(c);
-                    else if (cols[c].empty() || IsSilentColumn(cols[c])) continue;
-                    else
+                    const int key = tuning::FindKey(cols[c].c_str());
+                    if (key >= 0)
                     {
-                        const int key = tuning::FindKey(cols[c].c_str());
-                        if (key >= 0)
-                        {
-                            if (seen & (1u << key))
-                                problems.Add(lineNo, "column '%s' is listed twice; the later one is used%s", cols[c]);
-                            seen |= 1u << key;
-                            keyOfColumn[c] = key;
-                        }
-                        else problems.Add(lineNo, "unknown column '%s' ignored (the parameters are named like the ini keys, e.g. GravityScale)", cols[c]);
+                        if (seen & (1u << key))
+                            problems.Add(lineNo, "column '%s' is listed twice; the later one is used%s", cols[c]);
+                        seen |= 1u << key;
+                        keyOfColumn[c] = key;
                     }
+                    else problems.Add(lineNo, "unknown column '%s' ignored (the parameters are named like the ini keys, e.g. GravityScale)", cols[c]);
                 }
-                if (kindCol < 0 || idCol < 0)
-                {
-                    problems.Add(lineNo, "the header needs the columns Kind and DisplayId (found: '%s'); nothing was read", trimmed);
-                    return Table{};
-                }
-                // the whole set is required: a row then states every parameter, or says to use the ini's value
-                const uint32_t all = (1u << tuning::kKeyCount) - 1;
-                if ((seen & all) != all)
-                {
-                    std::string missing;
-                    for (int k = 0; k < tuning::kKeyCount; ++k)
-                        if (!(seen & (1u << k))) missing += (missing.empty() ? "" : ", ") + std::string(tuning::KeyName(k));
-                    problems.Add(lineNo, "the header must list the whole set of parameters; missing: %s (see PhysicsOverride.example.csv); nothing was read", missing);
-                    return Table{};
-                }
-                continue;
             }
+            if (kindCol < 0 || idCol < 0)
+            {
+                problems.Add(lineNo, "the header needs the columns Kind and DisplayId (found: '%s'); nothing was read", file.headerText);
+                return Table{};
+            }
+            // the whole set is required: a row then states every parameter, or says to use the ini's value
+            const uint32_t all = (1u << tuning::kKeyCount) - 1;
+            if ((seen & all) != all)
+            {
+                std::string missing;
+                for (int k = 0; k < tuning::kKeyCount; ++k)
+                    if (!(seen & (1u << k))) missing += (missing.empty() ? "" : ", ") + std::string(tuning::KeyName(k));
+                problems.Add(lineNo, "the header must list the whole set of parameters; missing: %s (see PhysicsOverride.example.csv); nothing was read", missing);
+                return Table{};
+            }
+        }
 
-            const std::vector<std::string> cells = Split(trimmed, sep);
+        for (size_t rowIndex = 0; rowIndex < file.rows.size(); ++rowIndex)
+        {
+            const size_t lineNo = static_cast<size_t>(file.lineNos[rowIndex]);
+            const std::vector<std::string>& cells = file.rows[rowIndex];
             if (size_t(kindCol) >= cells.size() || size_t(idCol) >= cells.size())
             {
                 problems.Add(lineNo, "row too short (needs Kind and DisplayId); skipped%s", std::string());
@@ -242,7 +190,6 @@ namespace wxl::equip::physics::overrides
                 problems.Add(lineNo, "this display is listed twice; the later row wins%s", std::string());
             map[id] = row;
         }
-        if (!haveHeader && problems.out) *problems.out += "PhysicsOverride.csv: no header line; nothing was read\n";
         return table;
     }
 }
