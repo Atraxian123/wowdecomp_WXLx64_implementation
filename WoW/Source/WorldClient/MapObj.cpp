@@ -68,6 +68,7 @@
 #include "WoW/Source/Ui/GameUI.h"
 #include <new>
 #include "Engine/Source/ConsoleBase/ConsoleVar.h"
+#include "Engine/Source/WXL/Ini.h"
 #include "Engine/Source/Gx/CGxMatrixStack.h"
 
 // STATIC: 0x00AEE008
@@ -922,6 +923,35 @@ void CMapObj::AddInteriorPortalView(SMOPortal* portal, SMOPortalRef* ref, SPorta
     ext->m_flags |= 0x8;
 }
 
+// WXL: WXLSetup.ini [WMO] AlphaKeyRef: texels of an AlphaKey WMO material with alpha below this (0-255) are cut out.
+// -1 or no key keeps the stock value. 0 turns the cut off.
+static float WmoAlphaKeyRef() {
+    static uint32_t seen = ~0u;
+    static int32_t value = -1;
+
+    if (wxl::ini::Generation() != seen) {
+        seen = wxl::ini::Generation();
+        value = wxl::ini::GetInt("WMO", "AlphaKeyRef", -1);
+    }
+
+    int32_t ref = value;
+
+    if (ref < 0 || ref > 255) {
+        ref = static_cast<int32_t>(CGxDevice::s_alphaRef[GxBlend_AlphaKey]);
+    }
+
+    return ref * (1.0f / 255.0f);
+}
+
+// WXL: the alpha ref for a WMO batch, once its blend mode is set
+static void SetWmoAlphaRef(const SMOMaterial& material) {
+    if (material.m_blendMode == GxBlend_AlphaKey) {
+        CShaderEffect::SetAlphaRef(WmoAlphaKeyRef());
+    } else {
+        CShaderEffect::SetAlphaRefDefault();
+    }
+}
+
 // WXL: [Culling] TraceWmo: one line for each batch of a traced building and each state it is seen in, so a surface that
 // does not show can be told apart: never reached, off screen, without a texture, or submitted to the device.
 static void WxlTraceBatch(CMapObj* mapObj, CMapObjGroup* group, const char* path, uint32_t index, SMOBatch& batch) {
@@ -1105,7 +1135,7 @@ void CMapObj::UnifiedRender(CMapObjGroup* group, uint32_t index) {
 
             GxRsSet(GxRs_DepthWrite, static_cast<int32_t>(material.m_blendMode < 2)); // WXL: blended batches do not write depth
             GxRsSet(GxRs_BlendingMode, static_cast<int32_t>(material.m_blendMode));
-            CShaderEffect::SetAlphaRefDefault();
+            SetWmoAlphaRef(material);
             CMapObj::SelectWorldShaders();
             CGxBatch draw;
             draw.m_primType = GxPrim_Triangles;
@@ -1550,7 +1580,7 @@ void CMapObj::ExteriorRender(CMapObjGroup* group, uint32_t index) {
         CMapObj::SetEmissiveColor(emissive);
 
         GxRsSet(GxRs_BlendingMode, static_cast<int32_t>(material.m_blendMode));
-        CShaderEffect::SetAlphaRefDefault();
+        SetWmoAlphaRef(material);
         GxTexSetWrap(gxTex0, static_cast<EGxTexWrapMode>((material.m_flags & 0x40) == 0), static_cast<EGxTexWrapMode>((material.m_flags & 0x80) == 0));
         CShaderEffect* effect = CMapObj::s_classicShaders[shader];
         g_theGxDevicePtr->RsSet(GxRs_Texture0, gxTex0);
@@ -1677,7 +1707,7 @@ void CMapObj::InteriorRender(CMapObjGroup* group, uint32_t index) {
             }
 
             GxRsSet(GxRs_BlendingMode, static_cast<int32_t>(material.m_blendMode));
-            CShaderEffect::SetAlphaRefDefault();
+            SetWmoAlphaRef(material);
             CMapObj::SelectWorldShaders();
             CGxBatch draw;
             draw.m_primType = GxPrim_Triangles;
@@ -3362,7 +3392,7 @@ void CMapObj::RenderMapObjGroupsShadowMap(void* groups, uint32_t count, void* gr
             continue;
         }
 
-        CShaderEffect::SetAlphaRef(0.87843138f);
+        CShaderEffect::SetAlphaRef(WmoAlphaKeyRef());
         CShaderEffect::SetDefaultShaders(0);
 
         for (int32_t j = 0; j < group->m_batchListCount; j++) {
@@ -3375,7 +3405,7 @@ void CMapObj::RenderMapObjGroupsShadowMap(void* groups, uint32_t count, void* gr
             }
 
             g_theGxDevicePtr->RsSet(GxRs_Texture0, gxTex);
-            constants[3] = material.m_blendMode == 1 ? 0.87843138f : 0.0f;
+            constants[3] = material.m_blendMode == GxBlend_AlphaKey ? WmoAlphaKeyRef() : 0.0f;
             g_theGxDevicePtr->ShaderConstantsSet(GxSh_Pixel, 2, constants, 1);
             CGxBatch batch;
             batch.m_primType = GxPrim_Triangles;
