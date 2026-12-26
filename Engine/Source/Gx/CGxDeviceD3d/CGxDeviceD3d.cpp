@@ -2,6 +2,7 @@
 #include "Engine/Source/WXL/Hooks.h"
 #include "Engine/Source/WXL/Log.h"
 #include "Engine/Source/Gx/GxDiag.h"
+#include "Engine/Source/Gx/ShadowTonePatch.h"
 #include "Engine/Source/WXL/WaterHooks.h"
 #include <cmath>
 #include <cstdint>
@@ -823,7 +824,20 @@ void CGxDeviceD3d::IShaderCreatePixel(CGxShader* shader) {
 
     LPDIRECT3DPIXELSHADER9 pixelShader;
 
-    if (shader->m_code.Count() && this->m_d3dDevice->CreatePixelShader(reinterpret_cast<const DWORD*>(shader->m_code.m_data), &pixelShader) == D3D_OK) {
+    // Shadowed shaders get the [Shadows] controls. If the device refuses the rewrite, the stock shader is used.
+    std::vector<uint32_t> toned;
+    bool created = wxl::shadowtone::Patch(shader->m_code.m_data, shader->m_code.Count(), toned) &&
+        this->m_d3dDevice->CreatePixelShader(reinterpret_cast<const DWORD*>(toned.data()), &pixelShader) == D3D_OK;
+
+    if (!created) {
+        if (!toned.empty()) {
+            wxl::LogCat("SHADOWS", "the device refused a rewritten shader: using the stock one");
+        }
+
+        created = shader->m_code.Count() && this->m_d3dDevice->CreatePixelShader(reinterpret_cast<const DWORD*>(shader->m_code.m_data), &pixelShader) == D3D_OK;
+    }
+
+    if (created) {
         shader->m_apiSpecific = pixelShader;
         shader->m_valid = 1;
     }

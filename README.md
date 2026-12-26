@@ -83,7 +83,7 @@ missing file, section or key simply gives the default shown in the tables.
 ### Modules and logging
 
 Most features are modules: DLLs in `WXL\Modules\` (`wxl_equip`, `wxl_creature`, `wxl_weapon`, `wxl_physics`, `wxl_outline`,
-`wxl_modernm2`, `wxl_listfile`, `wxl_spellarea`, `wxl_spellvisualextra`, `wxl_ghost`, `wxl_water`) that talk to the client only through the C API in
+`wxl_modernm2`, `wxl_listfile`, `wxl_spellarea`, `wxl_spellvisualextra`, `wxl_ghost`, `wxl_water`, `wxl_vibrance`) that talk to the client only through the C API in
 `Engine/Source/WXL/Sdk/wxl_api.h` (see the README there). They load in file-name order and only in the 64-bit client.
 
 ```ini
@@ -227,6 +227,50 @@ colors can be tried live. Details: `Engine/Source/WXLModules/Outline/README.md`.
 | `ExcludeEffects` | 1 | never outline spell / aura visuals attached to a unit; `ExcludePaths` (default `Spells\`) lists the model path prefixes, `,` or `|` separated |
 | `Spread`, `Intensity` | 1.5, 2.0 | halo width and strength |
 | `Debug` | 0 | 1 = also draw the raw silhouette mask in the top-left corner |
+
+### Bloom (`wxl_bloom`)
+
+Bright parts of the 3D world (spell effects, lamps, lava, the sky) glow into their surroundings. The interface, chat bubbles and floating
+names are not affected. Direct3D 9 / 9Ex only. Off unless `[Bloom] Enabled=1`; every key is re-read when the ini is saved, or set from the
+console (`wxl toggle Bloom Enabled`). The client's own "Full-Screen Glow" video option (`ffxGlow`) is a separate effect applied afterwards;
+turn it off to tune bloom on its own. Details and troubleshooting: `Engine/Source/WXLModules/Bloom/README.md`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `Enabled` | 0 | on / off |
+| `Intensity` | 1.5 | strength, 0..10 |
+| `Threshold` | 0.75 | brightness from which a pixel glows, 0..1 |
+| `UpperThreshold` | 0.85 | white and pale pixels brighter than this glow only as much as this, 0..1; 1 = no limit |
+| `SoftKnee` | 0.5 | how gradually the glow sets in around the threshold, 0..1 |
+| `Radius` | 0.7 | how far the light spreads, 0..0.95 |
+| `Levels` | 6 | blur sizes, 1..8 |
+| `Saturation` | 1.0 | colour strength of the glow, 0..3 |
+| `Tint` | `FFFFFF` | colour multiplier |
+| `BlendMode` | `Screen` | `Screen` or `Add` |
+| `Debug` | 0 | 1 = show the glow alone |
+
+### Colour vibrancy and contrast (`wxl_vibrance`)
+
+Adjusts the colours of the 3D world, not the interface. Direct3D 9 / 9Ex only. Off unless `[Vibrance] Enabled=1`; every key is re-read
+when the ini is saved, or set from the console (`wxl set Vibrance Vibrance 0.4`).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `Enabled` | 0 | on / off |
+| `Vibrance` | 0.25 | -1..1: strengthens dull colours more than vivid ones, below 0 mutes them |
+| `Saturation` | 1.0 | 0..2: scales all colours alike, 0 = black and white |
+| `Contrast` | 0.0 | -1..1: deeper shadows and brighter highlights, below 0 flatter; black and white stay put |
+
+### Shadow darkness and saturation
+
+Built into the client (not a module). Changes only surfaces in shadow: the live shadows (as far as Shadow Quality draws them) and the
+baked terrain shadows. Direct3D 9 / 9Ex with `ps_3_0` only. Re-read when the ini is saved, or set from the console.
+
+| `[Shadows]` key | Default | Meaning |
+|---|---|---|
+| `Enabled` | 0 | on / off |
+| `Darkness` | 1.0 | 0..3: above 1 darker, below 1 lighter, 0 = no darkening |
+| `Saturation` | 1.0 | 0..2: colour strength in shadow, 0 = black and white |
 
 ### Spell area indicators (`wxl_spellarea`)
 

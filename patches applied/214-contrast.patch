@@ -1,0 +1,117 @@
+diff --git a/Engine/Source/WXLModules/Vibrance/README.md b/Engine/Source/WXLModules/Vibrance/README.md
+index cb0e8f8..2e34b0a 100644
+--- a/Engine/Source/WXLModules/Vibrance/README.md
++++ b/Engine/Source/WXLModules/Vibrance/README.md
+@@ -1,8 +1,9 @@
+ # wxl_vibrance
+-Colour vibrancy for the 3D world, tuned live from `[Vibrance]` in `WXL\WXLSetup.ini` (keys in the root README and the
++Colour vibrancy and contrast for the 3D world, tuned live from `[Vibrance]` in `WXL\WXLSetup.ini` (keys in the root README and the
+ example ini). The interface, chat bubbles and floating names keep their colours.
+ 
+ - `Vibrance` strengthens (or, below 0, mutes) dull colours more than vivid ones. Greys and pure white do not change.
+ - `Saturation` scales every colour alike; 0 is black and white.
++- `Contrast` deepens shadows and lifts highlights (below 0, flattens them). Black and white stay as they are.
+ 
+ It runs after `wxl_bloom`, so the glow is adjusted too. Log lines are tagged `VIBRANCE`. Direct3D 9 / 9Ex only.
+diff --git a/Engine/Source/WXLModules/Vibrance/Vibrance.cpp b/Engine/Source/WXLModules/Vibrance/Vibrance.cpp
+index 05627b5..465306b 100644
+--- a/Engine/Source/WXLModules/Vibrance/Vibrance.cpp
++++ b/Engine/Source/WXLModules/Vibrance/Vibrance.cpp
+@@ -1,4 +1,4 @@
+-// Colour vibrancy control for the 3D world.
++// Colour vibrancy and contrast control for the 3D world.
+ // Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
+ //
+ // Runs on OnWorldRenderEnd (after wxl_bloom, as modules load in file-name order): the frame is copied, which also resolves
+@@ -20,7 +20,7 @@ namespace wxl::vibrance
+ {
+     namespace
+     {
+-        // c0 = (vibrance, saturation)
++        // c0 = (vibrance, saturation, contrast)
+         const char* kHLSL = R"(
+ sampler2D s0 : register(s0);
+ float4 p : register(c0);
+@@ -30,7 +30,10 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+   float chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+   // vibrance acts most on muted colours and least on already vivid ones; saturation acts on all alike
+   float amount = (1.0 + p.x * (1.0 - chroma)) * p.y;
+-  return float4(saturate(lerp(luma.xxx, c, amount)), 1.0);
++  c = saturate(lerp(luma.xxx, c, amount));
++  // contrast: towards (or, below 0, away from) an S-curve; black and white stay put, so nothing clips
++  float3 curve = c * c * (3.0 - 2.0 * c);
++  return float4(c + (curve - c) * p.z, 1.0);
+ }
+ )";
+ 
+@@ -38,6 +41,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+         bool                    g_enabled = false;
+         float                   g_vibrance = 0.25f;
+         float                   g_saturation = 1.0f;
++        float                   g_contrast = 0.0f;
+         uint64_t                g_stamp = 0;
+         IDirect3DDevice9*       g_device = nullptr;      // owner of everything below (identity only)
+         IDirect3DPixelShader9*  g_shader = nullptr;
+@@ -65,7 +69,9 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+             g_enabled    = g_api->iniGetBool("Vibrance", "Enabled", 0) != 0;
+             g_vibrance   = IniFloat("Vibrance", 0.25f, -1.0f, 1.0f);
+             g_saturation = IniFloat("Saturation", 1.0f, 0.0f, 2.0f);
+-            wxl::LogCat("VIBRANCE", "%s: vibrance %.2f, saturation %.2f", g_enabled ? "on" : "off", g_vibrance, g_saturation);
++            g_contrast   = IniFloat("Contrast", 0.0f, -1.0f, 1.0f);
++            wxl::LogCat("VIBRANCE", "%s: vibrance %.2f, saturation %.2f, contrast %.2f", g_enabled ? "on" : "off",
++                        g_vibrance, g_saturation, g_contrast);
+         }
+ 
+         // D3DPOOL_DEFAULT: must be gone before the client resets the device.
+@@ -178,7 +184,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+                     dev->SetDepthStencilSurface(nullptr);
+                     dev->SetTexture(0, g_copy);
+                     dev->SetPixelShader(g_shader);
+-                    const float params[4] = { g_vibrance, g_saturation, 0.0f, 0.0f };
++                    const float params[4] = { g_vibrance, g_saturation, g_contrast, 0.0f };
+                     dev->SetPixelShaderConstantF(0, params, 1);
+ 
+                     // Setting the target resets the viewport to the whole surface.
+@@ -219,7 +225,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+                 if (!g_enabled) ReleaseAll();          // switched off: give the memory back
+             }
+             // Neutral values would redraw the same picture: skip the work.
+-            if (!g_enabled || (g_vibrance == 0.0f && g_saturation == 1.0f)) return;
++            if (!g_enabled || (g_vibrance == 0.0f && g_saturation == 1.0f && g_contrast == 0.0f)) return;
+ 
+             auto* dev = static_cast<IDirect3DDevice9*>(a.device);
+             if (!dev) return;
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+index 693ba3f..b400841 100644
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -234,6 +234,8 @@ Enabled=1
+ Vibrance=0.25
+ ; 0 .. 2: scales all colours alike, 0 = black and white, 1 = no change
+ Saturation=1.0
++; -1 .. 1: deeper shadows and brighter highlights, below 0 flatter, 0 = no change
++Contrast=0.0
+ 
+ [Outline]
+ Enabled=1
+diff --git a/README.md b/README.md
+index fdf8f03..1ab5a4d 100644
+--- a/README.md
++++ b/README.md
+@@ -249,7 +249,7 @@ turn it off to tune bloom on its own. Details and troubleshooting: `Engine/Sourc
+ | `BlendMode` | `Screen` | `Screen` or `Add` |
+ | `Debug` | 0 | 1 = show the glow alone |
+ 
+-### Colour vibrancy (`wxl_vibrance`)
++### Colour vibrancy and contrast (`wxl_vibrance`)
+ 
+ Adjusts the colours of the 3D world, not the interface. Direct3D 9 / 9Ex only. Off unless `[Vibrance] Enabled=1`; every key is re-read
+ when the ini is saved, or set from the console (`wxl set Vibrance Vibrance 0.4`).
+@@ -259,6 +259,7 @@ when the ini is saved, or set from the console (`wxl set Vibrance Vibrance 0.4`)
+ | `Enabled` | 0 | on / off |
+ | `Vibrance` | 0.25 | -1..1: strengthens dull colours more than vivid ones, below 0 mutes them |
+ | `Saturation` | 1.0 | 0..2: scales all colours alike, 0 = black and white |
++| `Contrast` | 0.0 | -1..1: deeper shadows and brighter highlights, below 0 flatter; black and white stay put |
+ 
+ ### Spell area indicators (`wxl_spellarea`)
+ 

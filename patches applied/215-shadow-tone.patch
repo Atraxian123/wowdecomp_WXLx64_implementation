@@ -1,0 +1,353 @@
+diff --git a/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp b/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp
+index 90062c0..3e9c6aa 100644
+--- a/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp
++++ b/Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.cpp
+@@ -2,6 +2,7 @@
+ #include "Engine/Source/WXL/Hooks.h"
+ #include "Engine/Source/WXL/Log.h"
+ #include "Engine/Source/Gx/GxDiag.h"
++#include "Engine/Source/Gx/ShadowTonePatch.h"
+ #include "Engine/Source/WXL/WaterHooks.h"
+ #include <cmath>
+ #include <cstdint>
+@@ -823,7 +824,20 @@ void CGxDeviceD3d::IShaderCreatePixel(CGxShader* shader) {
+ 
+     LPDIRECT3DPIXELSHADER9 pixelShader;
+ 
+-    if (shader->m_code.Count() && this->m_d3dDevice->CreatePixelShader(reinterpret_cast<const DWORD*>(shader->m_code.m_data), &pixelShader) == D3D_OK) {
++    // Shadowed shaders get the [Shadows] controls. If the device refuses the rewrite, the stock shader is used.
++    std::vector<uint32_t> toned;
++    bool created = wxl::shadowtone::Patch(shader->m_code.m_data, shader->m_code.Count(), toned) &&
++        this->m_d3dDevice->CreatePixelShader(reinterpret_cast<const DWORD*>(toned.data()), &pixelShader) == D3D_OK;
++
++    if (!created) {
++        if (!toned.empty()) {
++            wxl::LogCat("SHADOWS", "the device refused a rewritten shader: using the stock one");
++        }
++
++        created = shader->m_code.Count() && this->m_d3dDevice->CreatePixelShader(reinterpret_cast<const DWORD*>(shader->m_code.m_data), &pixelShader) == D3D_OK;
++    }
++
++    if (created) {
+         shader->m_apiSpecific = pixelShader;
+         shader->m_valid = 1;
+     }
+diff --git a/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp b/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp
+index 38f4037..1aa7dc9 100644
+--- a/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp
++++ b/Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.cpp
+@@ -2,6 +2,7 @@
+ #include "Engine/Source/WXL/Hooks.h"
+ #include "Engine/Source/WXL/Log.h"
+ #include "Engine/Source/Gx/GxDiag.h"
++#include "Engine/Source/Gx/ShadowTonePatch.h"
+ #include "Engine/Source/WXL/WaterHooks.h"
+ #include <cmath>
+ #include <cstdint>
+@@ -816,7 +817,20 @@ void CGxDeviceD3d9Ex::IShaderCreatePixel(CGxShader* shader) {
+ 
+     LPDIRECT3DPIXELSHADER9 pixelShader;
+ 
+-    if (shader->m_code.Count() && this->m_d3dDevice->CreatePixelShader(reinterpret_cast<const DWORD*>(shader->m_code.m_data), &pixelShader) == D3D_OK) {
++    // Shadowed shaders get the [Shadows] controls. If the device refuses the rewrite, the stock shader is used.
++    std::vector<uint32_t> toned;
++    bool created = wxl::shadowtone::Patch(shader->m_code.m_data, shader->m_code.Count(), toned) &&
++        this->m_d3dDevice->CreatePixelShader(reinterpret_cast<const DWORD*>(toned.data()), &pixelShader) == D3D_OK;
++
++    if (!created) {
++        if (!toned.empty()) {
++            wxl::LogCat("SHADOWS", "the device refused a rewritten shader: using the stock one");
++        }
++
++        created = shader->m_code.Count() && this->m_d3dDevice->CreatePixelShader(reinterpret_cast<const DWORD*>(shader->m_code.m_data), &pixelShader) == D3D_OK;
++    }
++
++    if (created) {
+         shader->m_apiSpecific = pixelShader;
+         shader->m_valid = 1;
+     }
+diff --git a/Engine/Source/Gx/ShadowTone.cpp b/Engine/Source/Gx/ShadowTone.cpp
+new file mode 100644
+index 0000000..046f49b
+--- /dev/null
++++ b/Engine/Source/Gx/ShadowTone.cpp
+@@ -0,0 +1,29 @@
++#include "Engine/Source/Gx/ShadowTone.h"
++#include "Engine/Source/Gx/ShadowTonePatch.h"
++
++#include "Engine/Source/Gx/Gx.h"
++#include "Engine/Source/WXL/Ini.h"
++
++#include <algorithm>
++
++namespace wxl::shadowtone
++{
++    void Apply()
++    {
++        static uint32_t seen = ~0u;
++        static float values[4] = {};
++
++        if (wxl::ini::Generation() != seen)
++        {
++            seen = wxl::ini::Generation();
++            const bool enabled = wxl::ini::GetBool("Shadows", "Enabled", false);
++            const float darkness = std::min(std::max(wxl::ini::GetFloat("Shadows", "Darkness", 1.0f), 0.0f), 3.0f);
++            const float saturation = std::min(std::max(wxl::ini::GetFloat("Shadows", "Saturation", 1.0f), 0.0f), 2.0f);
++            values[0] = enabled ? 0.3f * (darkness - 1.0f) : 0.0f;
++            values[1] = enabled ? saturation - 1.0f : 0.0f;
++        }
++
++        // Every frame: a device reset forgets it. The device layer only uploads what changed.
++        GxShaderConstantsSet(GxSh_Pixel, kConstant, values, 1);
++    }
++}
+diff --git a/Engine/Source/Gx/ShadowTone.h b/Engine/Source/Gx/ShadowTone.h
+new file mode 100644
+index 0000000..dd51345
+--- /dev/null
++++ b/Engine/Source/Gx/ShadowTone.h
+@@ -0,0 +1,8 @@
++// [Shadows] in WXLSetup.ini: darkness and colour saturation of shadowed surfaces.
++#pragma once
++
++namespace wxl::shadowtone
++{
++    /// Sends the settings to the pixel shaders. Call once per world frame.
++    void Apply();
++}
+diff --git a/Engine/Source/Gx/ShadowTonePatch.cpp b/Engine/Source/Gx/ShadowTonePatch.cpp
+new file mode 100644
+index 0000000..9e151bd
+--- /dev/null
++++ b/Engine/Source/Gx/ShadowTonePatch.cpp
+@@ -0,0 +1,145 @@
++// The stock ps_3_0 terrain, WMO and M2 shaders all turn "how lit is this pixel" (s: 1 lit, 0 in shadow) into brightness
++// with one instruction:   mad d, s, 0.3, 0.7      and end with the fog blend:   mad oC0.xyz, fog, colorMinusFog, fogColor
++// The patch adds, around the first:     d -= (1 - s) * c220.x
++// and before the second:                colour += (colour - luma) * (1 - s) * c220.y
++// Lit pixels (s = 1) are unchanged. s holds the live shadow map and, on terrain, the baked shadow too.
++
++#include "Engine/Source/Gx/ShadowTonePatch.h"
++
++#include <cmath>
++#include <cstring>
++#include <initializer_list>
++
++namespace wxl::shadowtone
++{
++    namespace
++    {
++        constexpr uint32_t kVersionPs30 = 0xFFFF0300;
++        constexpr uint32_t kEnd = 0x0000FFFF;
++        constexpr uint32_t kComment = 0xFFFE;
++        constexpr uint32_t kAdd = 2, kMad = 4, kMul = 5, kDp3 = 8, kDef = 81;
++
++        enum RegType : uint32_t { Temp = 0, Const = 2, ColorOut = 8 };
++
++        // Free in every stock shader: they use r0..r7 and c0..c26.
++        constexpr uint32_t kShadowTemp = 30, kColorTemp = 31, kWeights = 221;
++
++        constexpr uint32_t kXYZW = 0xE4, kXXXX = 0x00, kYYYY = 0x55, kWWWW = 0xFF;
++        constexpr uint32_t kNegate = 1u << 24;
++        constexpr uint32_t kModifierMask = 0xFu << 24;
++
++        uint32_t TypeOf(uint32_t t)    { return ((t >> 28) & 7) | ((t >> 8) & 0x18); }
++        uint32_t NumberOf(uint32_t t)  { return t & 0x7FF; }
++        uint32_t MaskOf(uint32_t t)    { return (t >> 16) & 0xF; }
++        uint32_t SwizzleOf(uint32_t t) { return (t >> 16) & 0xFF; }
++
++        uint32_t Register(RegType type, uint32_t number)
++        {
++            return 0x80000000u | ((type & 7u) << 28) | ((type & 0x18u) << 8) | number;
++        }
++        uint32_t Dst(RegType type, uint32_t number, uint32_t mask) { return Register(type, number) | (mask << 16); }
++        uint32_t Src(RegType type, uint32_t number, uint32_t swizzle, uint32_t modifier = 0)
++        {
++            return Register(type, number) | (swizzle << 16) | modifier;
++        }
++
++        void Emit(std::vector<uint32_t>& out, uint32_t opcode, std::initializer_list<uint32_t> tokens)
++        {
++            out.push_back(opcode | (static_cast<uint32_t>(tokens.size()) << 24));
++            out.insert(out.end(), tokens);
++        }
++
++        // The value a source token reads, if it is one component of a constant the shader defines itself.
++        bool Defined(const uint32_t* const* defs, uint32_t token, float& value)
++        {
++            if (TypeOf(token) != Const || NumberOf(token) >= 32 || (token & kModifierMask) || !defs[NumberOf(token)])
++                return false;
++            const uint32_t swizzle = SwizzleOf(token);
++            if (swizzle != (swizzle & 3) * 0x55) return false;
++            std::memcpy(&value, defs[NumberOf(token)] + (swizzle & 3), sizeof(value));
++            return true;
++        }
++    }
++
++    bool Patch(const void* code, size_t bytes, std::vector<uint32_t>& out)
++    {
++        const size_t count = bytes / 4;
++        if (!code || count < 2) return false;
++        std::vector<uint32_t> in(count);
++        std::memcpy(in.data(), code, count * 4);
++        if (in[0] != kVersionPs30) return false;
++
++        const uint32_t* defs[32] = {};
++        size_t shade = 0, fog = 0;
++        int shades = 0;
++
++        for (size_t i = 1; i < count && in[i] != kEnd;)
++        {
++            const uint32_t opcode = in[i] & 0xFFFF;
++            const size_t length = opcode == kComment ? (in[i] >> 16) & 0x7FFF : (in[i] >> 24) & 0xF;
++            if (i + 1 + length > count) return false;
++
++            if (opcode == kDef && length == 5 && NumberOf(in[i + 1]) < 32)
++                defs[NumberOf(in[i + 1])] = &in[i + 2];
++            else if (opcode == kMad && length == 4)
++            {
++                float a = 0.0f, b = 0.0f;
++                if (Defined(defs, in[i + 3], a) && Defined(defs, in[i + 4], b) &&
++                    std::fabs(a - 0.3f) < 0.001f && std::fabs(b - 0.7f) < 0.001f)
++                {
++                    shade = i;
++                    ++shades;
++                }
++                const uint32_t dst = in[i + 1];
++                if (TypeOf(dst) == ColorOut && NumberOf(dst) == 0 && MaskOf(dst) == 0x7) fog = i;
++            }
++            i += 1 + length;
++        }
++
++        if (shades != 1 || fog <= shade) return false;
++
++        const uint32_t dst = in[shade + 1];
++        const uint32_t lit = in[shade + 2];
++        const uint32_t mask = MaskOf(dst);
++        const uint32_t component = mask == 1 ? 0 : mask == 2 ? 1 : mask == 4 ? 2 : mask == 8 ? 3 : 4;
++        const uint32_t color = in[fog + 3];
++        const uint32_t fogColor = in[fog + 4];
++        if (component > 3 || TypeOf(dst) != Temp || (lit & kModifierMask) || TypeOf(color) != Temp ||
++            SwizzleOf(color) != kXYZW || (color & kModifierMask) || TypeOf(fogColor) != Const)
++            return false;
++
++        out.clear();
++        out.reserve(count + 40);
++        out.push_back(in[0]);
++
++        const float weights[4] = { 0.2126f, 0.7152f, 0.0722f, 1.0f };   // luma, and a 1
++        uint32_t w[4];
++        std::memcpy(w, weights, sizeof(w));
++        Emit(out, kDef, { Dst(Const, kWeights, 0xF), w[0], w[1], w[2], w[3] });
++
++        for (size_t i = 1; i < count; ++i)
++        {
++            if (i == shade)   // r30.x = 1 - s, read before the mad may overwrite s
++                Emit(out, kAdd, { Dst(Temp, kShadowTemp, 0x1), Src(Const, kWeights, kWWWW), lit | kNegate });
++
++            if (i == shade + 5)   // the instruction after the mad
++            {
++                Emit(out, kMad, { dst, Src(Temp, kShadowTemp, kXXXX), Src(Const, kConstant, kXXXX, kNegate),
++                                  Src(Temp, NumberOf(dst), component * 0x55) });
++                Emit(out, kMul, { Dst(Temp, kShadowTemp, 0x2), Src(Temp, kShadowTemp, kXXXX), Src(Const, kConstant, kYYYY) });
++            }
++
++            if (i == fog)
++            {
++                const uint32_t rgb = Src(Temp, kColorTemp, kXYZW);
++                Emit(out, kAdd, { Dst(Temp, kColorTemp, 0x7), color, fogColor });
++                Emit(out, kDp3, { Dst(Temp, kColorTemp, 0x8), rgb, Src(Const, kWeights, kXYZW) });
++                Emit(out, kAdd, { Dst(Temp, kColorTemp, 0x7), rgb, Src(Temp, kColorTemp, kWWWW, kNegate) });
++                Emit(out, kMad, { Dst(Temp, NumberOf(color), 0x7), rgb, Src(Temp, kShadowTemp, kYYYY), color });
++            }
++
++            out.push_back(in[i]);
++        }
++        return true;
++    }
++}
+diff --git a/Engine/Source/Gx/ShadowTonePatch.h b/Engine/Source/Gx/ShadowTonePatch.h
+new file mode 100644
+index 0000000..35485cb
+--- /dev/null
++++ b/Engine/Source/Gx/ShadowTonePatch.h
+@@ -0,0 +1,16 @@
++// Rewrites the client's shadowed ps_3_0 shaders so that darkness and saturation inside shadows can be tuned.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace wxl::shadowtone
++{
++    /// The one pixel constant the patched shaders read: x = 0.3 * (darkness - 1), y = saturation - 1.
++    /// All zero (the device's initial state) draws exactly like the unpatched shader.
++    constexpr uint32_t kConstant = 220;
++
++    /// True, with the new bytecode in out, when code is a shader that lights a surface with a shadow term.
++    bool Patch(const void* code, size_t bytes, std::vector<uint32_t>& out);
++}
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+index b400841..cddc882 100644
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -237,6 +237,16 @@ Saturation=1.0
+ ; -1 .. 1: deeper shadows and brighter highlights, below 0 flatter, 0 = no change
+ Contrast=0.0
+ 
++[Shadows]
++; surfaces in shadow (terrain, buildings, models); lit surfaces are not changed. Re-read when this file is saved, or:
++; wxl set Shadows Darkness 1.5
++; 0 = off, 1 = on
++Enabled=1
++; 0 .. 3: 1 = stock, above 1 darker, below 1 lighter, 0 = shadows do not darken
++Darkness=1.0
++; 0 .. 2: colour strength inside shadows, 1 = stock, 0 = black and white
++Saturation=1.0
++
+ [Outline]
+ Enabled=1
+ Debug=0
+diff --git a/README.md b/README.md
+index 1ab5a4d..9d1f3c5 100644
+--- a/README.md
++++ b/README.md
+@@ -261,6 +261,17 @@ when the ini is saved, or set from the console (`wxl set Vibrance Vibrance 0.4`)
+ | `Saturation` | 1.0 | 0..2: scales all colours alike, 0 = black and white |
+ | `Contrast` | 0.0 | -1..1: deeper shadows and brighter highlights, below 0 flatter; black and white stay put |
+ 
++### Shadow darkness and saturation
++
++Built into the client (not a module). Changes only surfaces in shadow: the live shadows (as far as Shadow Quality draws them) and the
++baked terrain shadows. Direct3D 9 / 9Ex with `ps_3_0` only. Re-read when the ini is saved, or set from the console.
++
++| `[Shadows]` key | Default | Meaning |
++|---|---|---|
++| `Enabled` | 0 | on / off |
++| `Darkness` | 1.0 | 0..3: above 1 darker, below 1 lighter, 0 = no darkening |
++| `Saturation` | 1.0 | 0..2: colour strength in shadow, 0 = black and white |
++
+ ### Spell area indicators (`wxl_spellarea`)
+ 
+ Colored, terrain-hugging circles, cones and lines for the area of a spell while it is cast, channeled, or lies on the ground (Blizzard,
+diff --git a/WoW/Source/Ui/WorldFrame.cpp b/WoW/Source/Ui/WorldFrame.cpp
+index 9e3ba10..60cac4a 100644
+--- a/WoW/Source/Ui/WorldFrame.cpp
++++ b/WoW/Source/Ui/WorldFrame.cpp
+@@ -91,6 +91,7 @@
+ #include "WoW/Source/Ui/WmoDoodadHover.h"
+ #include "Engine/Source/WXLApi/SpellAreaRender.h"
+ #include "Engine/Source/WXLApi/PostFxHost.h"
++#include "Engine/Source/Gx/ShadowTone.h"
+ #include "WoW/Source/Ui/SpellBookFrame.h"
+ 
+ // STATIC: 0x009F9864
+@@ -1684,6 +1685,7 @@ void CGWorldFrame::OnWorldRender() {
+     GxRsSet(GxRs_Multisample, 1);
+     CGWorldFrame::UpdateScreenEffectParams();
+     FFX::Start();
++    wxl::shadowtone::Apply();
+ 
+     CRect fullViewport = { 0.0f, 0.0f, 1.0f, 1.0f };
+ 

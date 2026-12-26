@@ -84,6 +84,7 @@ typedef void (*WxlEventHandler)(void* user, const void* args);
 #define WXL_EVENT_M2_BATCH_DRAW_PRE  "OnM2BatchDrawPre"
 #define WXL_EVENT_DEVICE_LOST        "OnDeviceLost"
 #define WXL_EVENT_DEVICE_RESET       "OnDeviceReset"
+#define WXL_EVENT_WORLD_RENDER_END   "OnWorldRenderEnd"
 
 /* OnModelLoadPre (a model's raw bytes are read, before parse) and OnModelLoad (parsed): `model` is the
  * engine's model object, an opaque handle. */
@@ -145,6 +146,18 @@ typedef struct WxlM2BatchDrawPreArgs
 /* OnDeviceLost: fired before the client resets the device, while every D3DPOOL_DEFAULT resource must be released.
  * OnDeviceReset: after a successful reset, when a module recreates them. params is the D3DPRESENT_PARAMETERS*. */
 typedef struct WxlDeviceResetArgs { void* device; void* params; } WxlDeviceResetArgs;
+/* OnWorldRenderEnd: the 3D world is drawn, floating names, chat bubbles and the interface are not; the scene is still
+ * open. view* is the world's rectangle as fractions of render target 0, y downward (the device cannot be asked for its
+ * viewport). superSampleSource, depthSource and proj are reserved (null) and ssaaFactor is 1. Direct3D 9 only. */
+typedef struct WxlWorldRenderEndArgs
+{
+    void*        device;
+    void*        superSampleSource;
+    float        ssaaFactor;
+    void*        depthSource;
+    const float* proj;
+    float        viewLeft, viewTop, viewRight, viewBottom;
+} WxlWorldRenderEndArgs;
 
 /* ---- files ------------------------------------------------------------------------------------ */
 

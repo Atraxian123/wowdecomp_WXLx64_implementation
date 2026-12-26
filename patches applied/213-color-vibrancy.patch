@@ -1,0 +1,411 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7ff8733..19b3ad4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -91,6 +91,7 @@ add_subdirectory(Engine/Source/WXLModules/Physics)
+ add_subdirectory(Engine/Source/WXLModules/Equip)
+ add_subdirectory(Engine/Source/WXLModules/Outline)
+ add_subdirectory(Engine/Source/WXLModules/Bloom)
++add_subdirectory(Engine/Source/WXLModules/Vibrance)
+ add_subdirectory(Engine/Source/WXLModules/Ghost)
+ add_subdirectory(Engine/Source/WXLModules/SpellArea)
+ add_subdirectory(Engine/Source/WXLModules/SpellVisualExtra)
+diff --git a/Engine/Source/WXLModules/Vibrance/CMakeLists.txt b/Engine/Source/WXLModules/Vibrance/CMakeLists.txt
+new file mode 100644
+index 0000000..386347f
+--- /dev/null
++++ b/Engine/Source/WXLModules/Vibrance/CMakeLists.txt
+@@ -0,0 +1,25 @@
++# WXL vibrance module: wxl_vibrance.dll, loaded from <client folder>\WXL\Modules\ by the 64-bit client.
++# Built against Engine/Source/WXL/Sdk (wxl_api.h, wxl_module.hpp, wxl_d3d9_guard.hpp) and its own folder only. D3D9 comes
++# from the Windows SDK; the module does not link d3d9.lib or d3dcompiler (it uses the client's device and loads the
++# compiler at run time).
++if (NOT WOWDECOMP_ARCH_64)
++    message(STATUS "WXL modules are 64-bit only: wxl_vibrance is not built")
++    return()
++endif ()
++
++file(GLOB MODULE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
++
++add_library(wxl_vibrance SHARED ${MODULE_SOURCES})
++
++target_include_directories(wxl_vibrance
++    PRIVATE
++        ${CMAKE_CURRENT_SOURCE_DIR}
++        ${CMAKE_SOURCE_DIR}/Engine/Source/WXL/Sdk
++)
++
++set_target_properties(wxl_vibrance PROPERTIES
++    PREFIX ""
++    CXX_VISIBILITY_PRESET hidden
++    VISIBILITY_INLINES_HIDDEN ON
++    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_SOURCE_DIR}/bin/Win/WXL/Modules>"
++)
+diff --git a/Engine/Source/WXLModules/Vibrance/Module.cpp b/Engine/Source/WXLModules/Vibrance/Module.cpp
+new file mode 100644
+index 0000000..1135003
+--- /dev/null
++++ b/Engine/Source/WXLModules/Vibrance/Module.cpp
+@@ -0,0 +1,29 @@
++// The vibrance module's entry points. See Engine/Source/WXL/Sdk/wxl_api.h.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++
++#include "wxl_module.hpp"
++
++#include <cstring>
++
++namespace wxl::vibrance
++{
++    bool Start(const WxlApi* api);   // Vibrance.cpp
++}
++
++WXL_DEFINE_MODULE_ABI()
++
++WXL_MODULE_API int WxlModuleInit(const WxlApi* api, WxlModuleInfo* info)
++{
++    if (!api || api->abiVersion != WXL_ABI_VERSION || !WXL_API_HAS(api, iniStamp)) return 1;
++    wxl::module::Bind(api);
++    if (info)
++    {
++        std::strncpy(info->name, "vibrance", sizeof(info->name) - 1);
++        info->versionMajor = 1;
++        info->versionMinor = 0;
++    }
++    // Stays loaded while [Vibrance] Enabled=0, so that it can be switched on without a restart.
++    return wxl::vibrance::Start(api) ? 0 : 1;
++}
++
++WXL_MODULE_API void WxlModuleShutdown(void) {}
+diff --git a/Engine/Source/WXLModules/Vibrance/README.md b/Engine/Source/WXLModules/Vibrance/README.md
+new file mode 100644
+index 0000000..cb0e8f8
+--- /dev/null
++++ b/Engine/Source/WXLModules/Vibrance/README.md
+@@ -0,0 +1,8 @@
++# wxl_vibrance
++Colour vibrancy for the 3D world, tuned live from `[Vibrance]` in `WXL\WXLSetup.ini` (keys in the root README and the
++example ini). The interface, chat bubbles and floating names keep their colours.
++
++- `Vibrance` strengthens (or, below 0, mutes) dull colours more than vivid ones. Greys and pure white do not change.
++- `Saturation` scales every colour alike; 0 is black and white.
++
++It runs after `wxl_bloom`, so the glow is adjusted too. Log lines are tagged `VIBRANCE`. Direct3D 9 / 9Ex only.
+diff --git a/Engine/Source/WXLModules/Vibrance/Vibrance.cpp b/Engine/Source/WXLModules/Vibrance/Vibrance.cpp
+new file mode 100644
+index 0000000..05627b5
+--- /dev/null
++++ b/Engine/Source/WXLModules/Vibrance/Vibrance.cpp
+@@ -0,0 +1,249 @@
++// Colour vibrancy control for the 3D world.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++//
++// Runs on OnWorldRenderEnd (after wxl_bloom, as modules load in file-name order): the frame is copied, which also resolves
++// MSAA, and the world's rectangle is drawn back through one pixel shader. The interface is not yet drawn.
++//
++// Settings are [Vibrance] in WXLSetup.ini and are re-read whenever the ini is saved or overridden from the console.
++
++#include "wxl_module.hpp"
++#include "wxl_d3d9_guard.hpp"
++
++#include <d3d9.h>
++#include <d3dcompiler.h>
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++
++namespace wxl::vibrance
++{
++    namespace
++    {
++        // c0 = (vibrance, saturation)
++        const char* kHLSL = R"(
++sampler2D s0 : register(s0);
++float4 p : register(c0);
++float4 main(float2 uv : TEXCOORD0) : COLOR0 {
++  float3 c = tex2D(s0, uv).rgb;
++  float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
++  float chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
++  // vibrance acts most on muted colours and least on already vivid ones; saturation acts on all alike
++  float amount = (1.0 + p.x * (1.0 - chroma)) * p.y;
++  return float4(saturate(lerp(luma.xxx, c, amount)), 1.0);
++}
++)";
++
++        const WxlApi*           g_api = nullptr;
++        bool                    g_enabled = false;
++        float                   g_vibrance = 0.25f;
++        float                   g_saturation = 1.0f;
++        uint64_t                g_stamp = 0;
++        IDirect3DDevice9*       g_device = nullptr;      // owner of everything below (identity only)
++        IDirect3DPixelShader9*  g_shader = nullptr;
++        IDirect3DTexture9*      g_copy = nullptr;
++        IDirect3DSurface9*      g_copySurface = nullptr;
++        D3DSURFACE_DESC         g_copyDesc{};
++        bool                    g_failed = false;        // no shader or target: wait for a reset or a new ini
++
++        template <class T> void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
++
++        float IniFloat(const char* key, float def, float lo, float hi)
++        {
++            char text[64] = {};
++            if (!g_api->iniGetString("Vibrance", key, text, sizeof(text)) || !text[0]) return def;
++            for (char* c = text; *c; ++c)
++                if (*c == ',') *c = '.';
++            char* end = nullptr;
++            const float v = static_cast<float>(std::strtod(text, &end));
++            if (end == text || v != v) return def;
++            return std::min(std::max(v, lo), hi);
++        }
++
++        void ReadSettings()
++        {
++            g_enabled    = g_api->iniGetBool("Vibrance", "Enabled", 0) != 0;
++            g_vibrance   = IniFloat("Vibrance", 0.25f, -1.0f, 1.0f);
++            g_saturation = IniFloat("Saturation", 1.0f, 0.0f, 2.0f);
++            wxl::LogCat("VIBRANCE", "%s: vibrance %.2f, saturation %.2f", g_enabled ? "on" : "off", g_vibrance, g_saturation);
++        }
++
++        // D3DPOOL_DEFAULT: must be gone before the client resets the device.
++        void ReleaseCopy()
++        {
++            SafeRelease(g_copySurface);
++            SafeRelease(g_copy);
++            g_copyDesc = {};
++            g_failed = false;
++        }
++
++        void ReleaseAll()
++        {
++            ReleaseCopy();
++            SafeRelease(g_shader);
++        }
++
++        // d3dcompiler is loaded on demand so the client has no import on it.
++        bool EnsureShader(IDirect3DDevice9* dev)
++        {
++            if (g_shader) return true;
++            static pD3DCompile compile = [] {
++                HMODULE m = LoadLibraryA("d3dcompiler_47.dll");
++                if (!m) m = LoadLibraryA("d3dcompiler_43.dll");
++                return m ? reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(m, "D3DCompile"))) : nullptr;
++            }();
++            ID3DBlob* code = nullptr;
++            ID3DBlob* error = nullptr;
++            if (compile && SUCCEEDED(compile(kHLSL, std::strlen(kHLSL), "vibrance", nullptr, nullptr, "main", "ps_2_0", 0, 0,
++                                             &code, &error)) && code)
++                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &g_shader);
++            if (!g_shader)
++                wxl::LogCat("VIBRANCE", "shader unavailable: %s",
++                            error ? static_cast<const char*>(error->GetBufferPointer()) : "no compiler, or ps_2_0 refused");
++            SafeRelease(code);
++            SafeRelease(error);
++            return g_shader != nullptr;
++        }
++
++        bool EnsureCopy(IDirect3DDevice9* dev, const D3DSURFACE_DESC& frame)
++        {
++            if (g_copy && g_copyDesc.Width == frame.Width && g_copyDesc.Height == frame.Height &&
++                g_copyDesc.Format == frame.Format)
++                return true;
++            ReleaseCopy();
++            if (FAILED(dev->CreateTexture(frame.Width, frame.Height, 1, D3DUSAGE_RENDERTARGET, frame.Format, D3DPOOL_DEFAULT,
++                                          &g_copy, nullptr)) ||
++                !g_copy || FAILED(g_copy->GetSurfaceLevel(0, &g_copySurface)) || !g_copySurface)
++            {
++                ReleaseCopy();
++                wxl::LogCat("VIBRANCE", "could not create a %ux%u render target", frame.Width, frame.Height);
++                return false;
++            }
++            g_copyDesc = frame;
++            return true;
++        }
++
++        void SetStates(IDirect3DDevice9* dev)
++        {
++            static const struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] = {
++                { D3DRS_ZENABLE, 0 }, { D3DRS_ZWRITEENABLE, 0 }, { D3DRS_STENCILENABLE, 0 }, { D3DRS_ALPHATESTENABLE, 0 },
++                { D3DRS_ALPHABLENDENABLE, 0 }, { D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_FILLMODE, D3DFILL_SOLID },
++                { D3DRS_SCISSORTESTENABLE, 0 }, { D3DRS_FOGENABLE, 0 }, { D3DRS_SRGBWRITEENABLE, 0 },
++                { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_WRAP0, 0 }, { D3DRS_MULTISAMPLEMASK, 0xFFFFFFFF },
++                { D3DRS_COLORWRITEENABLE, 0x7 },   // the frame's alpha stays as the client left it
++            };
++            for (const auto& s : kStates) dev->SetRenderState(s.state, s.value);
++            dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
++            dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
++            dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
++            dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
++            dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
++            dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, 0);
++            dev->SetVertexShader(nullptr);
++            dev->SetStreamSourceFreq(0, 1);
++            dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
++        }
++
++        void Render(IDirect3DDevice9* dev, const float* view /* left, top, right, bottom: fractions of the frame */)
++        {
++            // No saved state, no changes (wxl_d3d9_guard.hpp).
++            wxl::d3d9guard::ScopedDeviceState state(dev);
++            if (!state.Valid()) return;
++
++            IDirect3DSurface9* frameRT = nullptr;
++            IDirect3DSurface9* frameDS = nullptr;
++            wxl::d3d9guard::QueryRenderTarget(dev, 0, frameRT);
++            const wxl::d3d9guard::Seen ds = wxl::d3d9guard::QueryDepthStencil(dev, frameDS);
++            D3DSURFACE_DESC frame{};
++            if (!frameRT || !wxl::d3d9guard::Answered(ds) || FAILED(frameRT->GetDesc(&frame)))
++            {
++                SafeRelease(frameRT);
++                SafeRelease(frameDS);
++                return;
++            }
++
++            auto pixel = [](float f, UINT size) {
++                return static_cast<float>(static_cast<int>(std::min(std::max(f, 0.0f), 1.0f) * size + 0.5f));
++            };
++            const float left = pixel(view[0], frame.Width), top = pixel(view[1], frame.Height);
++            const float right = pixel(view[2], frame.Width), bottom = pixel(view[3], frame.Height);
++
++            if (right > left && bottom > top)
++            {
++                if (!EnsureCopy(dev, frame))
++                    g_failed = true;
++                else if (SUCCEEDED(dev->StretchRect(frameRT, nullptr, g_copySurface, nullptr, D3DTEXF_NONE)))
++                {
++                    SetStates(dev);
++                    dev->SetDepthStencilSurface(nullptr);
++                    dev->SetTexture(0, g_copy);
++                    dev->SetPixelShader(g_shader);
++                    const float params[4] = { g_vibrance, g_saturation, 0.0f, 0.0f };
++                    dev->SetPixelShaderConstantF(0, params, 1);
++
++                    // Setting the target resets the viewport to the whole surface.
++                    if (SUCCEEDED(dev->SetRenderTarget(0, frameRT)))
++                    {
++                        const float u0 = left / frame.Width, v0 = top / frame.Height;
++                        const float u1 = right / frame.Width, v1 = bottom / frame.Height;
++                        struct V { float x, y, z, rhw, u, v; };
++                        const V q[4] = {   // -0.5 is D3D9's texel centre offset
++                            { left - 0.5f,  top - 0.5f,    0.0f, 1.0f, u0, v0 },
++                            { right - 0.5f, top - 0.5f,    0.0f, 1.0f, u1, v0 },
++                            { left - 0.5f,  bottom - 0.5f, 0.0f, 1.0f, u0, v1 },
++                            { right - 0.5f, bottom - 0.5f, 0.0f, 1.0f, u1, v1 },
++                        };
++                        dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(V));
++                    }
++                }
++            }
++
++            // Render targets are not part of a state block, and setting one resets the viewport: targets first.
++            dev->SetRenderTarget(0, frameRT);
++            dev->SetDepthStencilSurface(frameDS);
++            state.Restore();
++            SafeRelease(frameRT);
++            SafeRelease(frameDS);
++        }
++
++        void OnWorldRenderEnd(void*, const void* args)
++        {
++            const auto& a = *static_cast<const WxlWorldRenderEndArgs*>(args);
++
++            const uint64_t stamp = g_api->iniStamp();
++            if (stamp != g_stamp)
++            {
++                g_stamp = stamp;
++                ReadSettings();
++                g_failed = false;                      // a saved ini retries what could not be made
++                if (!g_enabled) ReleaseAll();          // switched off: give the memory back
++            }
++            // Neutral values would redraw the same picture: skip the work.
++            if (!g_enabled || (g_vibrance == 0.0f && g_saturation == 1.0f)) return;
++
++            auto* dev = static_cast<IDirect3DDevice9*>(a.device);
++            if (!dev) return;
++            if (dev != g_device)
++            {
++                ReleaseAll();                          // a new device: nothing of the old one can be used
++                g_device = dev;
++            }
++            if (g_failed) return;
++            if (!EnsureShader(dev)) { g_failed = true; return; }
++
++            const float view[4] = { a.viewLeft, a.viewTop, a.viewRight, a.viewBottom };
++            Render(dev, view);
++        }
++
++        void OnDeviceLost(void*, const void*) { ReleaseCopy(); }
++    }
++
++    bool Start(const WxlApi* api)
++    {
++        g_api = api;
++        g_stamp = api->iniStamp();
++        ReadSettings();
++        if (api->subscribe(WXL_EVENT_DEVICE_LOST, &OnDeviceLost, nullptr) != 0) return false;
++        return api->subscribe(WXL_EVENT_WORLD_RENDER_END, &OnWorldRenderEnd, nullptr) == 0;
++    }
++}
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+index 2bd3a48..693ba3f 100644
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -226,6 +226,15 @@ BlendMode=Screen
+ ; 1 = show the glow alone, to tune Threshold
+ Debug=0
+ 
++[Vibrance]
++; colour vibrancy of the 3D world (not the interface). Re-read when this file is saved, or: wxl set Vibrance Vibrance 0.4
++; 0 = off, 1 = on
++Enabled=1
++; -1 .. 1: strengthens dull colours more than vivid ones, below 0 mutes them, 0 = no change
++Vibrance=0.25
++; 0 .. 2: scales all colours alike, 0 = black and white, 1 = no change
++Saturation=1.0
++
+ [Outline]
+ Enabled=1
+ Debug=0
+diff --git a/README.md b/README.md
+index 0367868..fdf8f03 100644
+--- a/README.md
++++ b/README.md
+@@ -83,7 +83,7 @@ missing file, section or key simply gives the default shown in the tables.
+ ### Modules and logging
+ 
+ Most features are modules: DLLs in `WXL\Modules\` (`wxl_equip`, `wxl_creature`, `wxl_weapon`, `wxl_physics`, `wxl_outline`,
+-`wxl_modernm2`, `wxl_listfile`, `wxl_spellarea`, `wxl_spellvisualextra`, `wxl_ghost`, `wxl_water`) that talk to the client only through the C API in
++`wxl_modernm2`, `wxl_listfile`, `wxl_spellarea`, `wxl_spellvisualextra`, `wxl_ghost`, `wxl_water`, `wxl_vibrance`) that talk to the client only through the C API in
+ `Engine/Source/WXL/Sdk/wxl_api.h` (see the README there). They load in file-name order and only in the 64-bit client.
+ 
+ ```ini
+@@ -249,6 +249,17 @@ turn it off to tune bloom on its own. Details and troubleshooting: `Engine/Sourc
+ | `BlendMode` | `Screen` | `Screen` or `Add` |
+ | `Debug` | 0 | 1 = show the glow alone |
+ 
++### Colour vibrancy (`wxl_vibrance`)
++
++Adjusts the colours of the 3D world, not the interface. Direct3D 9 / 9Ex only. Off unless `[Vibrance] Enabled=1`; every key is re-read
++when the ini is saved, or set from the console (`wxl set Vibrance Vibrance 0.4`).
++
++| Key | Default | Meaning |
++|---|---|---|
++| `Enabled` | 0 | on / off |
++| `Vibrance` | 0.25 | -1..1: strengthens dull colours more than vivid ones, below 0 mutes them |
++| `Saturation` | 1.0 | 0..2: scales all colours alike, 0 = black and white |
++
+ ### Spell area indicators (`wxl_spellarea`)
+ 
+ Colored, terrain-hugging circles, cones and lines for the area of a spell while it is cast, channeled, or lies on the ground (Blizzard,
+diff --git a/Tools/WowClient/CMakeLists.txt b/Tools/WowClient/CMakeLists.txt
+index 1dbae97..a4dd474 100644
+--- a/Tools/WowClient/CMakeLists.txt
++++ b/Tools/WowClient/CMakeLists.txt
+@@ -43,7 +43,7 @@ target_link_options(WowClient PRIVATE "/INCREMENTAL:NO" "/ENTRY:start")
+ option(WOWCLIENT_BUILD_WXL_MODULES "Also build the WXL module DLLs when building WowClient" ON)
+ 
+ if (WOWCLIENT_BUILD_WXL_MODULES)
+-	foreach (wxl_module wxl_equip wxl_outline wxl_spellarea wxl_spellvisualextra wxl_ghost wxl_module wxl_physics wxl_creature wxl_weapon wxl_listfile wxl_modernm2 wxl_water wxl_bloom)
++	foreach (wxl_module wxl_equip wxl_outline wxl_spellarea wxl_spellvisualextra wxl_ghost wxl_module wxl_physics wxl_creature wxl_weapon wxl_listfile wxl_modernm2 wxl_water wxl_bloom wxl_vibrance)
+ 		if (TARGET ${wxl_module})
+ 			add_dependencies(WowClient ${wxl_module})
+ 		endif ()

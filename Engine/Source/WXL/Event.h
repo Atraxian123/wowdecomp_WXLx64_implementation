@@ -110,7 +110,8 @@ namespace wxl::events
      *        boundary leaves it null (the subscriber reads the live world camera), while the glue boundary
      *        passes the glue scene's projection, whose camera is not in the world camera globals.
      */
-    struct WorldRenderEndArgs { void* device; void* superSampleSource; float ssaaFactor; void* depthSource; const float* proj; };
+    struct WorldRenderEndArgs { void* device; void* superSampleSource; float ssaaFactor; void* depthSource; const float* proj;
+                                float viewLeft, viewTop, viewRight, viewBottom; /* the world's rectangle, 0..1, y down */ };
     /**
      * @brief Args for OnLiquidRender, fired before the native liquid pass draws. passType is 0 for the
      *        main pass, 1 for the secondary; instanceCount is the visible liquid instances in this pass;

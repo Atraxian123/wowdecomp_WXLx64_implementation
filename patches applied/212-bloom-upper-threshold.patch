@@ -1,0 +1,145 @@
+diff --git a/Engine/Source/WXLModules/Bloom/Bloom.cpp b/Engine/Source/WXLModules/Bloom/Bloom.cpp
+index 8054a68..989ab66 100644
+--- a/Engine/Source/WXLModules/Bloom/Bloom.cpp
++++ b/Engine/Source/WXLModules/Bloom/Bloom.cpp
+@@ -4,7 +4,7 @@
+ // Runs on OnWorldRenderEnd: the world is drawn, floating names, chat bubbles and the interface are not yet.
+ //
+ //   frame -> copy (also resolves MSAA)
+-//   copy  -> level 0 (half size): soft threshold
++//   copy  -> level 0 (half size): upper threshold on whites, then soft threshold
+ //   level i-1 -> level i: 13-tap downsample, each level half the previous
+ //   level i+1 -> level i: 9-tap tent, blended over it by Radius
+ //   level 0 -> frame: screen or additive blend, scaled by Intensity and Tint
+@@ -27,7 +27,7 @@ namespace wxl::bloom
+     {
+         constexpr int kMaxLevels = 8;
+ 
+-        // c0 = (texel x, texel y, threshold, knee), c1 = world rectangle in uv, shrunk by half a texel, c2.x = saturation
++        // c0 = (texel x, texel y, threshold, knee), c1 = world rectangle in uv, shrunk by half a texel, c2 = (saturation, upper threshold)
+         const char* kPrefilterHLSL = R"(
+ sampler2D s0 : register(s0);
+ float4 p : register(c0);
+@@ -46,6 +46,12 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+   float3 c = (c0 * w.x + c1 * w.y + c2 * w.z + c3 * w.w) / dot(w, 1.0);
+   // The frame stops at 1.0, so the range threshold .. white is stretched to 0 .. 1: white always glows fully.
+   float br = max(c.r, max(c.g, c.b));
++  // Upper threshold: a white or pale pixel above it glows only as much as one at it (snow, ice, clouds).
++  // Strong colours (fire, spells) are left alone; in between the limit fades out.
++  float sat = (br - min(c.r, min(c.g, c.b))) / max(br, 0.0001);
++  float capped = lerp(br, min(br, q.y), saturate(2.5 - 4.0 * sat));
++  c *= capped / max(br, 0.0001);
++  br = capped;
+   float soft = clamp(br - p.z + p.w, 0.0, 2.0 * p.w);
+   soft = soft * soft / (4.0 * p.w + 0.0001);
+   c *= saturate(max(soft, br - p.z) / max(1.0 - p.z, 0.02));
+@@ -89,6 +95,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+             int   levels = 6;
+             float intensity = 1.5f;
+             float threshold = 0.75f;
++            float upperThreshold = 0.85f;
+             float softKnee = 0.5f;
+             float radius = 0.7f;
+             float saturation = 1.0f;
+@@ -141,6 +148,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+             s.levels     = std::min(std::max(g_api->iniGetInt("Bloom", "Levels", s.levels), 1), kMaxLevels);
+             s.intensity  = IniFloat("Intensity", s.intensity, 0.0f, 10.0f);
+             s.threshold  = IniFloat("Threshold", s.threshold, 0.0f, 1.0f);
++            s.upperThreshold = IniFloat("UpperThreshold", s.upperThreshold, 0.0f, 1.0f);
+             s.softKnee   = IniFloat("SoftKnee", s.softKnee, 0.0f, 1.0f);
+             s.radius     = IniFloat("Radius", s.radius, 0.0f, 0.95f);
+             s.saturation = IniFloat("Saturation", s.saturation, 0.0f, 3.0f);
+@@ -161,8 +169,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+                 else wxl::LogCat("BLOOM", "[Bloom] Tint \"%s\" is not RRGGBB hex, using white", text);
+             }
+             g_set = s;
+-            wxl::LogCat("BLOOM", "%s: intensity %.2f, threshold %.2f, knee %.2f, radius %.2f, levels %d, saturation %.2f, %s%s",
+-                        s.enabled ? "on" : "off", s.intensity, s.threshold, s.softKnee, s.radius, s.levels, s.saturation,
++            wxl::LogCat("BLOOM", "%s: intensity %.2f, threshold %.2f, upper %.2f, knee %.2f, radius %.2f, levels %d, saturation %.2f, %s%s",
++                        s.enabled ? "on" : "off", s.intensity, s.threshold, s.upperThreshold, s.softKnee, s.radius, s.levels, s.saturation,
+                         s.additive ? "add" : "screen", s.debug ? ", debug" : "");
+         }
+ 
+@@ -255,7 +263,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+         }
+ 
+         // d3dcompiler is loaded on demand so the client has no import on it: a machine without it just gets no bloom.
+-        IDirect3DPixelShader9* Compile(IDirect3DDevice9* dev, const char* hlsl, const char* name)
++        IDirect3DPixelShader9* Compile(IDirect3DDevice9* dev, const char* hlsl, const char* name, const char* profile = "ps_2_0")
+         {
+             static pD3DCompile compile = [] {
+                 HMODULE m = LoadLibraryA("d3dcompiler_47.dll");
+@@ -267,7 +275,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+             ID3DBlob* code = nullptr;
+             ID3DBlob* error = nullptr;
+             IDirect3DPixelShader9* shader = nullptr;
+-            const HRESULT hr = compile(hlsl, std::strlen(hlsl), name, nullptr, nullptr, "main", "ps_2_0", 0, 0, &code, &error);
++            const HRESULT hr = compile(hlsl, std::strlen(hlsl), name, nullptr, nullptr, "main", profile, 0, 0, &code, &error);
+             if (SUCCEEDED(hr) && code)
+                 dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &shader);
+             if (!shader)
+@@ -283,12 +291,12 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+             static bool failed = false;
+             static IDirect3DDevice9* failedOn = nullptr;
+             if (failed && failedOn == dev) return false;
+-            if (!g_prefilter) g_prefilter = Compile(dev, kPrefilterHLSL, "bloom_prefilter");
++            if (!g_prefilter) g_prefilter = Compile(dev, kPrefilterHLSL, "bloom_prefilter", "ps_2_b");   // 2.b: 2.0 has only 64 arithmetic slots
+             if (!g_down)      g_down      = Compile(dev, kDownHLSL, "bloom_down");
+             if (!g_tent)      g_tent      = Compile(dev, kTentHLSL, "bloom_tent");
+             failed = !(g_prefilter && g_down && g_tent);
+             failedOn = dev;
+-            if (failed) wxl::LogCat("BLOOM", "shaders unavailable (d3dcompiler_47.dll / _43.dll missing or ps_2_0 refused): no bloom");
++            if (failed) wxl::LogCat("BLOOM", "shaders unavailable (d3dcompiler_47.dll / _43.dll missing or ps_2_0 / ps_2_b refused): no bloom");
+             return !failed;
+         }
+ 
+@@ -381,7 +389,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+                 const float knee = (1.0f - g_set.threshold) * g_set.softKnee;
+                 const float params[4] = { tx, ty, g_set.threshold, knee };
+                 const float bounds[4] = { (left + 0.5f) * tx, (top + 0.5f) * ty, (right - 0.5f) * tx, (bottom - 0.5f) * ty };
+-                const float extra[4] = { g_set.saturation, 0.0f, 0.0f, 0.0f };
++                const float extra[4] = { g_set.saturation, g_set.upperThreshold, 0.0f, 0.0f };
+                 dev->SetTexture(0, g_scene.texture);
+                 ok = SUCCEEDED(dev->SetRenderTarget(0, g_chain[0].surface));
+                 if (ok)
+diff --git a/Engine/Source/WXLModules/Bloom/README.md b/Engine/Source/WXLModules/Bloom/README.md
+index 4479457..f38d1f8 100644
+--- a/Engine/Source/WXLModules/Bloom/README.md
++++ b/Engine/Source/WXLModules/Bloom/README.md
+@@ -12,6 +12,10 @@ Set `Debug=1` to see the glow alone, move `Threshold` until only the things that
+ set `Intensity` and `Radius`. The frame is 8 bit, so "brighter than white" does not exist: snow and a bright sky pass the
+ threshold as readily as a fire does.
+ 
++`UpperThreshold` keeps those whites in check: a white or pale pixel brighter than it glows only as much as a pixel at that
++value. Strongly coloured pixels are not limited. Lower it if snow is still too strong; 1 turns the limit off. At or below
++`Threshold`, whites barely glow or not at all.
++
+ ## Troubleshooting
+ With `[Log] Enabled=1`, `WXL.log` has lines tagged `BLOOM`: the settings read, the render targets made, and why the pass
+ is off (no `d3dcompiler_47.dll` / `_43.dll`, targets refused). Nothing at all usually means the DLL is missing from
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+index 03cb414..2bd3a48 100644
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -208,6 +208,9 @@ Enabled=1
+ Intensity=1.5
+ ; how bright a pixel must be to glow, 0 .. 1 (lower = more of the picture glows)
+ Threshold=0.75
++; upper limit for white and pale pixels, 0 .. 1: brighter ones glow only as much as this (snow, ice, clouds). Strong colours
++; are not limited. Lower = less glare, 1 = no limit
++UpperThreshold=0.85
+ ; how gradually the glow sets in around the threshold, 0 .. 1 (0 = starts exactly at the threshold)
+ SoftKnee=0.5
+ ; how far the light spreads, 0 .. 0.95
+diff --git a/README.md b/README.md
+index dfafb8a..0367868 100644
+--- a/README.md
++++ b/README.md
+@@ -240,6 +240,7 @@ turn it off to tune bloom on its own. Details and troubleshooting: `Engine/Sourc
+ | `Enabled` | 0 | on / off |
+ | `Intensity` | 1.5 | strength, 0..10 |
+ | `Threshold` | 0.75 | brightness from which a pixel glows, 0..1 |
++| `UpperThreshold` | 0.85 | white and pale pixels brighter than this glow only as much as this, 0..1; 1 = no limit |
+ | `SoftKnee` | 0.5 | how gradually the glow sets in around the threshold, 0..1 |
+ | `Radius` | 0.7 | how far the light spreads, 0..0.95 |
+ | `Levels` | 6 | blur sizes, 1..8 |

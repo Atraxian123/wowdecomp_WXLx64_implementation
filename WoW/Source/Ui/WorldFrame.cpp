@@ -90,6 +90,8 @@
 #include "Engine/Source/WXL/WaterHooks.h"
 #include "WoW/Source/Ui/WmoDoodadHover.h"
 #include "Engine/Source/WXLApi/SpellAreaRender.h"
+#include "Engine/Source/WXLApi/PostFxHost.h"
+#include "Engine/Source/Gx/ShadowTone.h"
 #include "WoW/Source/Ui/SpellBookFrame.h"
 
 // STATIC: 0x009F9864
@@ -1683,6 +1685,7 @@ void CGWorldFrame::OnWorldRender() {
     GxRsSet(GxRs_Multisample, 1);
     CGWorldFrame::UpdateScreenEffectParams();
     FFX::Start();
+    wxl::shadowtone::Apply();
 
     CRect fullViewport = { 0.0f, 0.0f, 1.0f, 1.0f };
 
@@ -1795,6 +1798,10 @@ void CGWorldFrame::OnWorldRender() {
     GxuSortDrawList(GxuCat_1, GxuSort_B2F, *World::GetCamPos());
     GxuFlushDrawList(GxuCat_1, *World::GetCamPos());
     DayNight::RenderGlares();
+    // WXL: post-processing of the world (bloom), ahead of the floating names, the chat bubbles and the interface.
+    // The rectangle is the one given to GxXformSetViewport above.
+    wxl::api::postfxhost::WorldSceneDone(width * this->m_viewportNDC.minX + minX, this->m_viewportNDC.maxX * width + minX,
+                                         height * bottom + minY, top * height + minY, renderTarget != nullptr);
     PlayerNameUpdateLate();
 
     if (CWorld::enables & 0x20000000) {

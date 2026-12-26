@@ -1,0 +1,812 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b22adb9..7ff8733 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -90,6 +90,7 @@ add_subdirectory(Engine/Source/WXLApi)
+ add_subdirectory(Engine/Source/WXLModules/Physics)
+ add_subdirectory(Engine/Source/WXLModules/Equip)
+ add_subdirectory(Engine/Source/WXLModules/Outline)
++add_subdirectory(Engine/Source/WXLModules/Bloom)
+ add_subdirectory(Engine/Source/WXLModules/Ghost)
+ add_subdirectory(Engine/Source/WXLModules/SpellArea)
+ add_subdirectory(Engine/Source/WXLModules/SpellVisualExtra)
+diff --git a/Engine/Source/WXL/Event.cpp b/Engine/Source/WXL/Event.cpp
+index 0742a11..34ae8b0 100644
+--- a/Engine/Source/WXL/Event.cpp
++++ b/Engine/Source/WXL/Event.cpp
+@@ -91,6 +91,7 @@ namespace wxl::events
+             case Event::OnDeviceLost:        return "OnDeviceLost";
+             case Event::OnDeviceReset:       return "OnDeviceReset";
+             case Event::OnCreatureModelBuilt:return "OnCreatureModelBuilt";
++            case Event::OnWorldRenderEnd:    return "OnWorldRenderEnd";
+             default:                         return "Event#?";
+         }
+     }
+diff --git a/Engine/Source/WXL/Event.h b/Engine/Source/WXL/Event.h
+index becdee8..47b5cad 100644
+--- a/Engine/Source/WXL/Event.h
++++ b/Engine/Source/WXL/Event.h
+@@ -110,7 +110,8 @@ namespace wxl::events
+      *        boundary leaves it null (the subscriber reads the live world camera), while the glue boundary
+      *        passes the glue scene's projection, whose camera is not in the world camera globals.
+      */
+-    struct WorldRenderEndArgs { void* device; void* superSampleSource; float ssaaFactor; void* depthSource; const float* proj; };
++    struct WorldRenderEndArgs { void* device; void* superSampleSource; float ssaaFactor; void* depthSource; const float* proj;
++                                float viewLeft, viewTop, viewRight, viewBottom; /* the world's rectangle, 0..1, y down */ };
+     /**
+      * @brief Args for OnLiquidRender, fired before the native liquid pass draws. passType is 0 for the
+      *        main pass, 1 for the secondary; instanceCount is the visible liquid instances in this pass;
+diff --git a/Engine/Source/WXL/Sdk/wxl_api.h b/Engine/Source/WXL/Sdk/wxl_api.h
+index 08bc27f..b879aff 100644
+--- a/Engine/Source/WXL/Sdk/wxl_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_api.h
+@@ -84,6 +84,7 @@ typedef void (*WxlEventHandler)(void* user, const void* args);
+ #define WXL_EVENT_M2_BATCH_DRAW_PRE  "OnM2BatchDrawPre"
+ #define WXL_EVENT_DEVICE_LOST        "OnDeviceLost"
+ #define WXL_EVENT_DEVICE_RESET       "OnDeviceReset"
++#define WXL_EVENT_WORLD_RENDER_END   "OnWorldRenderEnd"
+ 
+ /* OnModelLoadPre (a model's raw bytes are read, before parse) and OnModelLoad (parsed): `model` is the
+  * engine's model object, an opaque handle. */
+@@ -145,6 +146,18 @@ typedef struct WxlM2BatchDrawPreArgs
+ /* OnDeviceLost: fired before the client resets the device, while every D3DPOOL_DEFAULT resource must be released.
+  * OnDeviceReset: after a successful reset, when a module recreates them. params is the D3DPRESENT_PARAMETERS*. */
+ typedef struct WxlDeviceResetArgs { void* device; void* params; } WxlDeviceResetArgs;
++/* OnWorldRenderEnd: the 3D world is drawn, floating names, chat bubbles and the interface are not; the scene is still
++ * open. view* is the world's rectangle as fractions of render target 0, y downward (the device cannot be asked for its
++ * viewport). superSampleSource, depthSource and proj are reserved (null) and ssaaFactor is 1. Direct3D 9 only. */
++typedef struct WxlWorldRenderEndArgs
++{
++    void*        device;
++    void*        superSampleSource;
++    float        ssaaFactor;
++    void*        depthSource;
++    const float* proj;
++    float        viewLeft, viewTop, viewRight, viewBottom;
++} WxlWorldRenderEndArgs;
+ 
+ /* ---- files ------------------------------------------------------------------------------------ */
+ 
+diff --git a/Engine/Source/WXLApi/PostFxHost.cpp b/Engine/Source/WXLApi/PostFxHost.cpp
+new file mode 100644
+index 0000000..e2e28e3
+--- /dev/null
++++ b/Engine/Source/WXLApi/PostFxHost.cpp
+@@ -0,0 +1,38 @@
++// See PostFxHost.h.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++
++#include "Engine/Source/WXLApi/PostFxHost.h"
++#include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
++#include "Engine/Source/Gx/CGxDeviceD3d/CGxDeviceD3d.h"
++#include "Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.h"
++#include "Engine/Source/WXL/Event.h"
++#include "Engine/Source/WXL/Hooks.h"
++
++namespace wxl::api::postfxhost
++{
++    void WorldSceneDone(float x0, float x1, float y0, float y1, bool toTexture)
++    {
++        if (!g_theGxDevicePtr)
++            return;
++
++        void* device = nullptr;
++        switch (g_theGxDevicePtr->DeviceApi())
++        {
++        case GxApi_D3d9:
++            device = static_cast<CGxDeviceD3d*>(g_theGxDevicePtr)->m_d3dDevice;
++            break;
++        case GxApi_D3d9Ex:
++            device = static_cast<CGxDeviceD3d9Ex*>(g_theGxDevicePtr)->m_d3dDevice;
++            break;
++        default:
++            return;   // OpenGL and Vulkan: no Direct3D 9 device to hand over
++        }
++
++        // The same mapping as CGxDevice*::IXformSetViewport.
++        const float top = toTexture ? y0 : 1.0f - y1;
++        const float bottom = toTexture ? y1 : 1.0f - y0;
++
++        wxl::events::EmitIfAny(wxl::events::Event::OnWorldRenderEnd,
++                               wxl::events::WorldRenderEndArgs{ device, nullptr, 1.0f, nullptr, nullptr, x0, top, x1, bottom });
++    }
++}
+diff --git a/Engine/Source/WXLApi/PostFxHost.h b/Engine/Source/WXLApi/PostFxHost.h
+new file mode 100644
+index 0000000..2b8856b
+--- /dev/null
++++ b/Engine/Source/WXLApi/PostFxHost.h
+@@ -0,0 +1,10 @@
++// The client's side of the post-processing slot: raises OnWorldRenderEnd for modules such as wxl_bloom.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++#pragma once
++
++namespace wxl::api::postfxhost
++{
++    /// The 3D world is drawn; floating names, chat bubbles and the interface are not. x0..y1 are the values the world
++    /// frame gave GxXformSetViewport (0..1, y upward); toTexture says the frame is being rendered into a texture.
++    void WorldSceneDone(float x0, float x1, float y0, float y1, bool toTexture);
++}
+diff --git a/Engine/Source/WXLModules/Bloom/Bloom.cpp b/Engine/Source/WXLModules/Bloom/Bloom.cpp
+new file mode 100644
+index 0000000..8054a68
+--- /dev/null
++++ b/Engine/Source/WXLModules/Bloom/Bloom.cpp
+@@ -0,0 +1,485 @@
++// Bloom post-processing: the bright parts of the 3D world bleed light into their surroundings.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++//
++// Runs on OnWorldRenderEnd: the world is drawn, floating names, chat bubbles and the interface are not yet.
++//
++//   frame -> copy (also resolves MSAA)
++//   copy  -> level 0 (half size): soft threshold
++//   level i-1 -> level i: 13-tap downsample, each level half the previous
++//   level i+1 -> level i: 9-tap tent, blended over it by Radius
++//   level 0 -> frame: screen or additive blend, scaled by Intensity and Tint
++//
++// Settings are [Bloom] in WXLSetup.ini and are re-read whenever the ini is saved or overridden from the console.
++
++#include "wxl_module.hpp"
++#include "wxl_d3d9_guard.hpp"
++
++#include <d3d9.h>
++#include <d3dcompiler.h>
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++
++namespace wxl::bloom
++{
++    namespace
++    {
++        constexpr int kMaxLevels = 8;
++
++        // c0 = (texel x, texel y, threshold, knee), c1 = world rectangle in uv, shrunk by half a texel, c2.x = saturation
++        const char* kPrefilterHLSL = R"(
++sampler2D s0 : register(s0);
++float4 p : register(c0);
++float4 r : register(c1);
++float4 q : register(c2);
++float4 main(float2 uv : TEXCOORD0) : COLOR0 {
++  float2 a = clamp(uv - p.xy, r.xy, r.zw);
++  float2 b = clamp(uv + p.xy, r.xy, r.zw);
++  float3 c0 = tex2D(s0, a).rgb;
++  float3 c1 = tex2D(s0, float2(b.x, a.y)).rgb;
++  float3 c2 = tex2D(s0, float2(a.x, b.y)).rgb;
++  float3 c3 = tex2D(s0, b).rgb;
++  // weighted by 1 / (1 + luma): a single very bright pixel cannot flicker the whole halo
++  float3 lum = float3(0.2126, 0.7152, 0.0722);
++  float4 w = 1.0 / (1.0 + float4(dot(c0, lum), dot(c1, lum), dot(c2, lum), dot(c3, lum)));
++  float3 c = (c0 * w.x + c1 * w.y + c2 * w.z + c3 * w.w) / dot(w, 1.0);
++  // The frame stops at 1.0, so the range threshold .. white is stretched to 0 .. 1: white always glows fully.
++  float br = max(c.r, max(c.g, c.b));
++  float soft = clamp(br - p.z + p.w, 0.0, 2.0 * p.w);
++  soft = soft * soft / (4.0 * p.w + 0.0001);
++  c *= saturate(max(soft, br - p.z) / max(1.0 - p.z, 0.02));
++  c = max(lerp(dot(c, lum).xxx, c, q.x), 0.0);
++  return float4(c, 1.0);
++}
++)";
++
++        const char* kDownHLSL = R"(
++sampler2D s0 : register(s0);
++float4 p : register(c0);
++float3 at(float2 uv, float x, float y) { return tex2D(s0, uv + p.xy * float2(x, y)).rgb; }
++float4 main(float2 uv : TEXCOORD0) : COLOR0 {
++  float3 c = at(uv, 0, 0) * 0.125;
++  c += (at(uv, -1, -1) + at(uv, 1, -1) + at(uv, -1, 1) + at(uv, 1, 1)) * 0.125;
++  c += (at(uv, -2, -2) + at(uv, 2, -2) + at(uv, -2, 2) + at(uv, 2, 2)) * 0.03125;
++  c += (at(uv, 0, -2) + at(uv, -2, 0) + at(uv, 2, 0) + at(uv, 0, 2)) * 0.0625;
++  return float4(c, 1.0);
++}
++)";
++
++        // c0 = (texel x, texel y), c1 = colour multiplier and alpha
++        const char* kTentHLSL = R"(
++sampler2D s0 : register(s0);
++float4 p : register(c0);
++float4 m : register(c1);
++float3 at(float2 uv, float x, float y) { return tex2D(s0, uv + p.xy * float2(x, y)).rgb; }
++float4 main(float2 uv : TEXCOORD0) : COLOR0 {
++  float3 c = at(uv, 0, 0) * 0.25;
++  c += (at(uv, -1, 0) + at(uv, 1, 0) + at(uv, 0, -1) + at(uv, 0, 1)) * 0.125;
++  c += (at(uv, -1, -1) + at(uv, 1, -1) + at(uv, -1, 1) + at(uv, 1, 1)) * 0.0625;
++  return float4(c * m.rgb, m.a);
++}
++)";
++
++        struct Settings
++        {
++            bool  enabled = false;
++            bool  debug = false;
++            bool  additive = false;
++            int   levels = 6;
++            float intensity = 1.5f;
++            float threshold = 0.75f;
++            float softKnee = 0.5f;
++            float radius = 0.7f;
++            float saturation = 1.0f;
++            float tint[3] = { 1.0f, 1.0f, 1.0f };
++        };
++
++        struct Target
++        {
++            IDirect3DTexture9* texture = nullptr;
++            IDirect3DSurface9* surface = nullptr;
++            UINT width = 0, height = 0;
++        };
++
++        const WxlApi*           g_api = nullptr;
++        Settings                g_set;
++        uint64_t                g_stamp = 0;
++        IDirect3DDevice9*       g_device = nullptr;      // owner of everything below (identity only)
++        IDirect3DPixelShader9*  g_prefilter = nullptr;
++        IDirect3DPixelShader9*  g_down = nullptr;
++        IDirect3DPixelShader9*  g_tent = nullptr;
++        Target                  g_scene;
++        Target                  g_chain[kMaxLevels];
++        int                     g_levels = 0;            // levels that exist
++        D3DFORMAT               g_sceneFormat = D3DFMT_UNKNOWN;
++        UINT                    g_worldW = 0, g_worldH = 0;
++        int                     g_wantedLevels = 0;
++        bool                    g_failed = false;        // a resource could not be made: wait for a reset or a new ini
++
++        template <class T> void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
++
++        // ---- settings ----
++
++        float IniFloat(const char* key, float def, float lo, float hi)
++        {
++            char text[64] = {};
++            if (!g_api->iniGetString("Bloom", key, text, sizeof(text)) || !text[0]) return def;
++            for (char* c = text; *c; ++c)
++                if (*c == ',') *c = '.';
++            char* end = nullptr;
++            const float v = static_cast<float>(std::strtod(text, &end));
++            if (end == text || v != v) return def;
++            return std::min(std::max(v, lo), hi);
++        }
++
++        void ReadSettings()
++        {
++            Settings s;
++            s.enabled    = g_api->iniGetBool("Bloom", "Enabled", 0) != 0;
++            s.debug      = g_api->iniGetBool("Bloom", "Debug", 0) != 0;
++            s.levels     = std::min(std::max(g_api->iniGetInt("Bloom", "Levels", s.levels), 1), kMaxLevels);
++            s.intensity  = IniFloat("Intensity", s.intensity, 0.0f, 10.0f);
++            s.threshold  = IniFloat("Threshold", s.threshold, 0.0f, 1.0f);
++            s.softKnee   = IniFloat("SoftKnee", s.softKnee, 0.0f, 1.0f);
++            s.radius     = IniFloat("Radius", s.radius, 0.0f, 0.95f);
++            s.saturation = IniFloat("Saturation", s.saturation, 0.0f, 3.0f);
++
++            char text[32] = {};
++            if (g_api->iniGetString("Bloom", "BlendMode", text, sizeof(text)))
++                s.additive = text[0] == 'a' || text[0] == 'A';
++            if (g_api->iniGetString("Bloom", "Tint", text, sizeof(text)) && text[0])
++            {
++                char* end = nullptr;
++                const unsigned long rgb = std::strtoul(text, &end, 16);
++                if (end == text + 6)
++                {
++                    s.tint[0] = ((rgb >> 16) & 0xFF) / 255.0f;
++                    s.tint[1] = ((rgb >> 8) & 0xFF) / 255.0f;
++                    s.tint[2] = (rgb & 0xFF) / 255.0f;
++                }
++                else wxl::LogCat("BLOOM", "[Bloom] Tint \"%s\" is not RRGGBB hex, using white", text);
++            }
++            g_set = s;
++            wxl::LogCat("BLOOM", "%s: intensity %.2f, threshold %.2f, knee %.2f, radius %.2f, levels %d, saturation %.2f, %s%s",
++                        s.enabled ? "on" : "off", s.intensity, s.threshold, s.softKnee, s.radius, s.levels, s.saturation,
++                        s.additive ? "add" : "screen", s.debug ? ", debug" : "");
++        }
++
++        // ---- resources ----
++
++        void ReleaseTarget(Target& t) { SafeRelease(t.surface); SafeRelease(t.texture); t.width = t.height = 0; }
++
++        // Everything in D3DPOOL_DEFAULT: must be gone before the client resets the device.
++        void ReleaseTargets()
++        {
++            ReleaseTarget(g_scene);
++            for (Target& t : g_chain) ReleaseTarget(t);
++            g_levels = g_wantedLevels = 0;
++            g_worldW = g_worldH = 0;
++            g_failed = false;
++        }
++
++        void ReleaseAll()
++        {
++            ReleaseTargets();
++            SafeRelease(g_prefilter);
++            SafeRelease(g_down);
++            SafeRelease(g_tent);
++        }
++
++        bool CreateTarget(IDirect3DDevice9* dev, Target& t, UINT w, UINT h, D3DFORMAT format)
++        {
++            if (FAILED(dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, format, D3DPOOL_DEFAULT, &t.texture, nullptr)) ||
++                !t.texture || FAILED(t.texture->GetSurfaceLevel(0, &t.surface)) || !t.surface)
++            {
++                ReleaseTarget(t);
++                return false;
++            }
++            t.width = w;
++            t.height = h;
++            return true;
++        }
++
++        // 16 bit float keeps the wide, dim part of the halo free of banding; 8 bit where the card cannot filter and blend it.
++        D3DFORMAT ChainFormat(IDirect3DDevice9* dev)
++        {
++            D3DFORMAT format = D3DFMT_A8R8G8B8;
++            IDirect3D9* d3d = nullptr;
++            D3DDEVICE_CREATION_PARAMETERS cp{};
++            D3DDISPLAYMODE mode{};
++            if (SUCCEEDED(dev->GetDirect3D(&d3d)) && d3d && SUCCEEDED(dev->GetCreationParameters(&cp)) &&
++                SUCCEEDED(dev->GetDisplayMode(0, &mode)) &&
++                SUCCEEDED(d3d->CheckDeviceFormat(cp.AdapterOrdinal, cp.DeviceType, mode.Format,
++                    D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_FILTER | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING,
++                    D3DRTYPE_TEXTURE, D3DFMT_A16B16G16R16F)))
++                format = D3DFMT_A16B16G16R16F;
++            SafeRelease(d3d);
++            return format;
++        }
++
++        bool EnsureTargets(IDirect3DDevice9* dev, const D3DSURFACE_DESC& frame, UINT worldW, UINT worldH)
++        {
++            const bool same = g_scene.width == frame.Width && g_scene.height == frame.Height && g_sceneFormat == frame.Format &&
++                              g_worldW == worldW && g_worldH == worldH && g_wantedLevels == g_set.levels;
++            if (same) return !g_failed;
++
++            ReleaseTargets();
++            g_sceneFormat = frame.Format;
++            g_worldW = worldW;
++            g_worldH = worldH;
++            g_wantedLevels = g_set.levels;
++
++            if (!CreateTarget(dev, g_scene, frame.Width, frame.Height, frame.Format))
++                g_failed = true;
++
++            const D3DFORMAT format = ChainFormat(dev);
++            UINT w = worldW / 2, h = worldH / 2;
++            while (!g_failed && g_levels < g_set.levels && w >= 4 && h >= 4)
++            {
++                if (!CreateTarget(dev, g_chain[g_levels], w, h, format))
++                    break;
++                ++g_levels;
++                w /= 2;
++                h /= 2;
++            }
++            if (g_levels == 0) g_failed = true;
++
++            if (g_failed)
++                wxl::LogCat("BLOOM", "could not create the render targets (%ux%u, format %u): off until the next device reset or ini change",
++                            frame.Width, frame.Height, static_cast<unsigned>(frame.Format));
++            else
++                wxl::LogCat("BLOOM", "targets: frame %ux%u, world %ux%u, %d levels, %s", frame.Width, frame.Height, worldW, worldH,
++                            g_levels, format == D3DFMT_A16B16G16R16F ? "16 bit float" : "8 bit");
++            return !g_failed;
++        }
++
++        // d3dcompiler is loaded on demand so the client has no import on it: a machine without it just gets no bloom.
++        IDirect3DPixelShader9* Compile(IDirect3DDevice9* dev, const char* hlsl, const char* name)
++        {
++            static pD3DCompile compile = [] {
++                HMODULE m = LoadLibraryA("d3dcompiler_47.dll");
++                if (!m) m = LoadLibraryA("d3dcompiler_43.dll");
++                return m ? reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(m, "D3DCompile"))) : nullptr;
++            }();
++            if (!compile) return nullptr;
++
++            ID3DBlob* code = nullptr;
++            ID3DBlob* error = nullptr;
++            IDirect3DPixelShader9* shader = nullptr;
++            const HRESULT hr = compile(hlsl, std::strlen(hlsl), name, nullptr, nullptr, "main", "ps_2_0", 0, 0, &code, &error);
++            if (SUCCEEDED(hr) && code)
++                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &shader);
++            if (!shader)
++                wxl::LogCat("BLOOM", "shader '%s' failed: %s", name,
++                            error ? static_cast<const char*>(error->GetBufferPointer()) : "no message");
++            SafeRelease(code);
++            SafeRelease(error);
++            return shader;
++        }
++
++        bool EnsureShaders(IDirect3DDevice9* dev)
++        {
++            static bool failed = false;
++            static IDirect3DDevice9* failedOn = nullptr;
++            if (failed && failedOn == dev) return false;
++            if (!g_prefilter) g_prefilter = Compile(dev, kPrefilterHLSL, "bloom_prefilter");
++            if (!g_down)      g_down      = Compile(dev, kDownHLSL, "bloom_down");
++            if (!g_tent)      g_tent      = Compile(dev, kTentHLSL, "bloom_tent");
++            failed = !(g_prefilter && g_down && g_tent);
++            failedOn = dev;
++            if (failed) wxl::LogCat("BLOOM", "shaders unavailable (d3dcompiler_47.dll / _43.dll missing or ps_2_0 refused): no bloom");
++            return !failed;
++        }
++
++        // ---- drawing ----
++
++        // Pre-transformed quad; -0.5 is D3D9's texel centre offset.
++        void Quad(IDirect3DDevice9* dev, float x0, float y0, float x1, float y1,
++                  float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f)
++        {
++            struct V { float x, y, z, rhw, u, v; };
++            const V q[4] = {
++                { x0 - 0.5f, y0 - 0.5f, 0.0f, 1.0f, u0, v0 },
++                { x1 - 0.5f, y0 - 0.5f, 0.0f, 1.0f, u1, v0 },
++                { x0 - 0.5f, y1 - 0.5f, 0.0f, 1.0f, u0, v1 },
++                { x1 - 0.5f, y1 - 0.5f, 0.0f, 1.0f, u1, v1 },
++            };
++            dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(V));
++        }
++
++        // Binds the source before the target, so that no surface is ever both. False: nothing may be drawn, or the pass
++        // would land in the frame.
++        bool Pass(IDirect3DDevice9* dev, const Target& source, const Target& target)
++        {
++            dev->SetTexture(0, source.texture);
++            if (FAILED(dev->SetRenderTarget(0, target.surface))) return false;
++            const float texel[4] = { 1.0f / source.width, 1.0f / source.height, 0.0f, 0.0f };
++            dev->SetPixelShaderConstantF(0, texel, 1);
++            return true;
++        }
++
++        void SetStates(IDirect3DDevice9* dev)
++        {
++            static const struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] = {
++                { D3DRS_ZENABLE, 0 }, { D3DRS_ZWRITEENABLE, 0 }, { D3DRS_STENCILENABLE, 0 }, { D3DRS_ALPHATESTENABLE, 0 },
++                { D3DRS_ALPHABLENDENABLE, 0 }, { D3DRS_SEPARATEALPHABLENDENABLE, 0 }, { D3DRS_BLENDOP, D3DBLENDOP_ADD },
++                { D3DRS_CULLMODE, D3DCULL_NONE }, { D3DRS_FILLMODE, D3DFILL_SOLID }, { D3DRS_SCISSORTESTENABLE, 0 },
++                { D3DRS_FOGENABLE, 0 }, { D3DRS_SRGBWRITEENABLE, 0 }, { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_WRAP0, 0 },
++                { D3DRS_COLORWRITEENABLE, 0xF }, { D3DRS_MULTISAMPLEMASK, 0xFFFFFFFF },
++            };
++            for (const auto& s : kStates) dev->SetRenderState(s.state, s.value);
++            dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
++            dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
++            dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
++            dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
++            dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
++            dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, 0);
++            dev->SetVertexShader(nullptr);
++            dev->SetStreamSourceFreq(0, 1);
++            dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
++        }
++
++        void Render(IDirect3DDevice9* dev, const float* view /* left, top, right, bottom: fractions of the frame */)
++        {
++            // No saved state, no changes (wxl_d3d9_guard.hpp).
++            wxl::d3d9guard::ScopedDeviceState state(dev);
++            if (!state.Valid()) return;
++
++            IDirect3DSurface9* frameRT = nullptr;
++            IDirect3DSurface9* frameDS = nullptr;
++            wxl::d3d9guard::QueryRenderTarget(dev, 0, frameRT);
++            const wxl::d3d9guard::Seen ds = wxl::d3d9guard::QueryDepthStencil(dev, frameDS);
++            D3DSURFACE_DESC frame{};
++            if (!frameRT || !wxl::d3d9guard::Answered(ds) || FAILED(frameRT->GetDesc(&frame)))
++            {
++                SafeRelease(frameRT);
++                SafeRelease(frameDS);
++                return;
++            }
++
++            // The world's rectangle in pixels (the interface may give the world frame less than the whole window).
++            auto pixel = [](float f, UINT size) {
++                return static_cast<float>(static_cast<int>(std::min(std::max(f, 0.0f), 1.0f) * size + 0.5f));
++            };
++            const float left = pixel(view[0], frame.Width), top = pixel(view[1], frame.Height);
++            const float right = pixel(view[2], frame.Width), bottom = pixel(view[3], frame.Height);
++            const UINT worldW = right > left ? static_cast<UINT>(right - left) : 0;
++            const UINT worldH = bottom > top ? static_cast<UINT>(bottom - top) : 0;
++
++            // The copy is taken 1:1 over the whole surface, which every driver accepts from a multisampled source.
++            if (worldW >= 8 && worldH >= 8 && EnsureTargets(dev, frame, worldW, worldH) &&
++                SUCCEEDED(dev->StretchRect(frameRT, nullptr, g_scene.surface, nullptr, D3DTEXF_NONE)))
++            {
++                SetStates(dev);
++                dev->SetDepthStencilSurface(nullptr);   // a multisampled depth buffer does not fit the targets
++
++                bool ok = true;
++
++                // threshold
++                const float tx = 1.0f / frame.Width, ty = 1.0f / frame.Height;
++                const float knee = (1.0f - g_set.threshold) * g_set.softKnee;
++                const float params[4] = { tx, ty, g_set.threshold, knee };
++                const float bounds[4] = { (left + 0.5f) * tx, (top + 0.5f) * ty, (right - 0.5f) * tx, (bottom - 0.5f) * ty };
++                const float extra[4] = { g_set.saturation, 0.0f, 0.0f, 0.0f };
++                dev->SetTexture(0, g_scene.texture);
++                ok = SUCCEEDED(dev->SetRenderTarget(0, g_chain[0].surface));
++                if (ok)
++                {
++                    dev->SetPixelShader(g_prefilter);
++                    dev->SetPixelShaderConstantF(0, params, 1);
++                    dev->SetPixelShaderConstantF(1, bounds, 1);
++                    dev->SetPixelShaderConstantF(2, extra, 1);
++                    Quad(dev, 0.0f, 0.0f, float(g_chain[0].width), float(g_chain[0].height),
++                         left * tx, top * ty, right * tx, bottom * ty);
++                }
++
++                // down
++                dev->SetPixelShader(g_down);
++                for (int i = 1; ok && i < g_levels; ++i)
++                {
++                    ok = Pass(dev, g_chain[i - 1], g_chain[i]);
++                    if (ok) Quad(dev, 0.0f, 0.0f, float(g_chain[i].width), float(g_chain[i].height));
++                }
++
++                // up: level i = lerp(level i, blur of level i+1, radius), so nothing grows with the number of levels
++                dev->SetPixelShader(g_tent);
++                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, 1);
++                dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
++                dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
++                const float mix[4] = { 1.0f, 1.0f, 1.0f, g_set.radius };
++                dev->SetPixelShaderConstantF(1, mix, 1);
++                for (int i = g_levels - 2; ok && i >= 0; --i)
++                {
++                    ok = Pass(dev, g_chain[i + 1], g_chain[i]);
++                    if (ok) Quad(dev, 0.0f, 0.0f, float(g_chain[i].width), float(g_chain[i].height));
++                }
++
++                // composite
++                dev->SetTexture(0, g_chain[0].texture);
++                if (ok && SUCCEEDED(dev->SetRenderTarget(0, frameRT)))
++                {
++                    const float texel[4] = { 1.0f / g_chain[0].width, 1.0f / g_chain[0].height, 0.0f, 0.0f };
++                    const float scale[4] = { g_set.tint[0] * g_set.intensity, g_set.tint[1] * g_set.intensity,
++                                             g_set.tint[2] * g_set.intensity, 1.0f };
++                    dev->SetPixelShaderConstantF(0, texel, 1);
++                    dev->SetPixelShaderConstantF(1, scale, 1);
++                    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0x7);   // the frame's alpha stays as the client left it
++                    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, g_set.debug ? 0 : 1);
++                    // screen: frame + bloom * (1 - frame), which cannot clip to flat white
++                    dev->SetRenderState(D3DRS_SRCBLEND, g_set.additive ? D3DBLEND_ONE : D3DBLEND_INVDESTCOLOR);
++                    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
++                    Quad(dev, left, top, right, bottom);
++                }
++            }
++
++            // Render targets are not part of a state block, and setting one resets the viewport: targets first.
++            dev->SetRenderTarget(0, frameRT);
++            dev->SetDepthStencilSurface(frameDS);
++            state.Restore();
++            SafeRelease(frameRT);
++            SafeRelease(frameDS);
++        }
++
++        // ---- events ----
++
++        void OnWorldRenderEnd(void*, const void* args)
++        {
++            const auto& a = *static_cast<const WxlWorldRenderEndArgs*>(args);
++
++            const uint64_t stamp = g_api->iniStamp();
++            if (stamp != g_stamp)
++            {
++                g_stamp = stamp;
++                ReadSettings();
++                if (g_failed) ReleaseTargets();        // a saved ini retries what could not be made
++                if (!g_set.enabled) ReleaseAll();      // switched off: give the memory back
++            }
++            if (!g_set.enabled || (g_set.intensity <= 0.0f && !g_set.debug)) return;
++
++            auto* dev = static_cast<IDirect3DDevice9*>(a.device);
++            if (!dev) return;
++            if (dev != g_device)
++            {
++                ReleaseAll();                          // a new device: nothing of the old one can be used
++                g_device = dev;
++            }
++            if (!EnsureShaders(dev)) return;
++
++            const float view[4] = { a.viewLeft, a.viewTop, a.viewRight, a.viewBottom };
++            Render(dev, view);
++        }
++
++        void OnDeviceLost(void*, const void*) { ReleaseTargets(); }
++    }
++
++    bool Start(const WxlApi* api)
++    {
++        g_api = api;
++        g_stamp = api->iniStamp();
++        ReadSettings();
++        // An older client does not know the event: the subscription fails and the module is unloaded again.
++        if (api->subscribe(WXL_EVENT_DEVICE_LOST, &OnDeviceLost, nullptr) != 0) return false;
++        return api->subscribe(WXL_EVENT_WORLD_RENDER_END, &OnWorldRenderEnd, nullptr) == 0;
++    }
++}
+diff --git a/Engine/Source/WXLModules/Bloom/CMakeLists.txt b/Engine/Source/WXLModules/Bloom/CMakeLists.txt
+new file mode 100644
+index 0000000..a43b33b
+--- /dev/null
++++ b/Engine/Source/WXLModules/Bloom/CMakeLists.txt
+@@ -0,0 +1,25 @@
++# WXL bloom module: wxl_bloom.dll, loaded from <client folder>\WXL\Modules\ by the 64-bit client.
++# Built against Engine/Source/WXL/Sdk (wxl_api.h, wxl_module.hpp, wxl_d3d9_guard.hpp) and its own folder only. D3D9 comes
++# from the Windows SDK; the module does not link d3d9.lib or d3dcompiler (it uses the client's device and loads the
++# compiler at run time).
++if (NOT WOWDECOMP_ARCH_64)
++    message(STATUS "WXL modules are 64-bit only: wxl_bloom is not built")
++    return()
++endif ()
++
++file(GLOB MODULE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
++
++add_library(wxl_bloom SHARED ${MODULE_SOURCES})
++
++target_include_directories(wxl_bloom
++    PRIVATE
++        ${CMAKE_CURRENT_SOURCE_DIR}
++        ${CMAKE_SOURCE_DIR}/Engine/Source/WXL/Sdk
++)
++
++set_target_properties(wxl_bloom PROPERTIES
++    PREFIX ""
++    CXX_VISIBILITY_PRESET hidden
++    VISIBILITY_INLINES_HIDDEN ON
++    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_SOURCE_DIR}/bin/Win/WXL/Modules>"
++)
+diff --git a/Engine/Source/WXLModules/Bloom/Module.cpp b/Engine/Source/WXLModules/Bloom/Module.cpp
+new file mode 100644
+index 0000000..22c86c2
+--- /dev/null
++++ b/Engine/Source/WXLModules/Bloom/Module.cpp
+@@ -0,0 +1,29 @@
++// The bloom module's entry points. See Engine/Source/WXL/Sdk/wxl_api.h.
++// Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
++
++#include "wxl_module.hpp"
++
++#include <cstring>
++
++namespace wxl::bloom
++{
++    bool Start(const WxlApi* api);   // Bloom.cpp
++}
++
++WXL_DEFINE_MODULE_ABI()
++
++WXL_MODULE_API int WxlModuleInit(const WxlApi* api, WxlModuleInfo* info)
++{
++    if (!api || api->abiVersion != WXL_ABI_VERSION || !WXL_API_HAS(api, iniStamp)) return 1;
++    wxl::module::Bind(api);
++    if (info)
++    {
++        std::strncpy(info->name, "bloom", sizeof(info->name) - 1);
++        info->versionMajor = 1;
++        info->versionMinor = 0;
++    }
++    // Stays loaded while [Bloom] Enabled=0, so that it can be switched on without a restart.
++    return wxl::bloom::Start(api) ? 0 : 1;
++}
++
++WXL_MODULE_API void WxlModuleShutdown(void) {}
+diff --git a/Engine/Source/WXLModules/Bloom/README.md b/Engine/Source/WXLModules/Bloom/README.md
+new file mode 100644
+index 0000000..4479457
+--- /dev/null
++++ b/Engine/Source/WXLModules/Bloom/README.md
+@@ -0,0 +1,18 @@
++# wxl_bloom
++
++Bloom for the 3D world, tuned live from `[Bloom]` in `WXL\WXLSetup.ini` (keys in the root README and the example ini).
++
++## Where it runs
++`CGWorldFrame::OnWorldRender` raises `OnWorldRenderEnd` (`WXLApi/PostFxHost.cpp`) after the world, particles and glares are
++drawn and before floating names, chat bubbles and the interface. The client's own full-screen effects (`ffxGlow`, death)
++run later and therefore apply on top of the bloom. The login and character screens have none.
++
++## Tuning
++Set `Debug=1` to see the glow alone, move `Threshold` until only the things that should shine are left, set `Debug=0`, then
++set `Intensity` and `Radius`. The frame is 8 bit, so "brighter than white" does not exist: snow and a bright sky pass the
++threshold as readily as a fire does.
++
++## Troubleshooting
++With `[Log] Enabled=1`, `WXL.log` has lines tagged `BLOOM`: the settings read, the render targets made, and why the pass
++is off (no `d3dcompiler_47.dll` / `_43.dll`, targets refused). Nothing at all usually means the DLL is missing from
++`WXL\Modules\`, `[Modules] Enabled=0`, or the client runs on OpenGL or Vulkan.
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+index 1b2795d..03cb414 100644
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -199,6 +199,30 @@ PrecastMaxSpeed=10.0
+ Debug=0
+ ; 1 = log every precast kit effect sequence (kit, sequence, length, hasted cast time, cast speed modifier, speed chosen and why) to WXL.log, category ANIM
+ 
++[Bloom]
++; bright parts of the 3D world glow into their surroundings (not the interface or the floating names). Direct3D 9 / 9Ex
++; only. Every key is re-read when this file is saved, and can be tried from the console: wxl set Bloom Intensity 1.5
++; 0 = off, 1 = on
++Enabled=1
++; strength of the glow, 0 .. 10
++Intensity=1.5
++; how bright a pixel must be to glow, 0 .. 1 (lower = more of the picture glows)
++Threshold=0.75
++; how gradually the glow sets in around the threshold, 0 .. 1 (0 = starts exactly at the threshold)
++SoftKnee=0.5
++; how far the light spreads, 0 .. 0.95
++Radius=0.7
++; number of blur sizes, 1 .. 8 (more = wider halo)
++Levels=6
++; colour strength of the glow, 0 (white light) .. 3
++Saturation=1.0
++; RRGGBB colour the glow is multiplied by
++Tint=FFFFFF
++; Screen (soft, does not clip to white) or Add (stronger)
++BlendMode=Screen
++; 1 = show the glow alone, to tune Threshold
++Debug=0
++
+ [Outline]
+ Enabled=1
+ Debug=0
+diff --git a/README.md b/README.md
+index 9fe5b5b..dfafb8a 100644
+--- a/README.md
++++ b/README.md
+@@ -228,6 +228,26 @@ colors can be tried live. Details: `Engine/Source/WXLModules/Outline/README.md`.
+ | `Spread`, `Intensity` | 1.5, 2.0 | halo width and strength |
+ | `Debug` | 0 | 1 = also draw the raw silhouette mask in the top-left corner |
+ 
++### Bloom (`wxl_bloom`)
++
++Bright parts of the 3D world (spell effects, lamps, lava, the sky) glow into their surroundings. The interface, chat bubbles and floating
++names are not affected. Direct3D 9 / 9Ex only. Off unless `[Bloom] Enabled=1`; every key is re-read when the ini is saved, or set from the
++console (`wxl toggle Bloom Enabled`). The client's own "Full-Screen Glow" video option (`ffxGlow`) is a separate effect applied afterwards;
++turn it off to tune bloom on its own. Details and troubleshooting: `Engine/Source/WXLModules/Bloom/README.md`.
++
++| Key | Default | Meaning |
++|---|---|---|
++| `Enabled` | 0 | on / off |
++| `Intensity` | 1.5 | strength, 0..10 |
++| `Threshold` | 0.75 | brightness from which a pixel glows, 0..1 |
++| `SoftKnee` | 0.5 | how gradually the glow sets in around the threshold, 0..1 |
++| `Radius` | 0.7 | how far the light spreads, 0..0.95 |
++| `Levels` | 6 | blur sizes, 1..8 |
++| `Saturation` | 1.0 | colour strength of the glow, 0..3 |
++| `Tint` | `FFFFFF` | colour multiplier |
++| `BlendMode` | `Screen` | `Screen` or `Add` |
++| `Debug` | 0 | 1 = show the glow alone |
++
+ ### Spell area indicators (`wxl_spellarea`)
+ 
+ Colored, terrain-hugging circles, cones and lines for the area of a spell while it is cast, channeled, or lies on the ground (Blizzard,
+diff --git a/Tools/WowClient/CMakeLists.txt b/Tools/WowClient/CMakeLists.txt
+index 6c643de..1dbae97 100644
+--- a/Tools/WowClient/CMakeLists.txt
++++ b/Tools/WowClient/CMakeLists.txt
+@@ -43,7 +43,7 @@ target_link_options(WowClient PRIVATE "/INCREMENTAL:NO" "/ENTRY:start")
+ option(WOWCLIENT_BUILD_WXL_MODULES "Also build the WXL module DLLs when building WowClient" ON)
+ 
+ if (WOWCLIENT_BUILD_WXL_MODULES)
+-	foreach (wxl_module wxl_equip wxl_outline wxl_spellarea wxl_spellvisualextra wxl_ghost wxl_module wxl_physics wxl_creature wxl_weapon wxl_listfile wxl_modernm2 wxl_water)
++	foreach (wxl_module wxl_equip wxl_outline wxl_spellarea wxl_spellvisualextra wxl_ghost wxl_module wxl_physics wxl_creature wxl_weapon wxl_listfile wxl_modernm2 wxl_water wxl_bloom)
+ 		if (TARGET ${wxl_module})
+ 			add_dependencies(WowClient ${wxl_module})
+ 		endif ()
+diff --git a/WoW/Source/Ui/WorldFrame.cpp b/WoW/Source/Ui/WorldFrame.cpp
+index 8a6aa9a..9e3ba10 100644
+--- a/WoW/Source/Ui/WorldFrame.cpp
++++ b/WoW/Source/Ui/WorldFrame.cpp
+@@ -90,6 +90,7 @@
+ #include "Engine/Source/WXL/WaterHooks.h"
+ #include "WoW/Source/Ui/WmoDoodadHover.h"
+ #include "Engine/Source/WXLApi/SpellAreaRender.h"
++#include "Engine/Source/WXLApi/PostFxHost.h"
+ #include "WoW/Source/Ui/SpellBookFrame.h"
+ 
+ // STATIC: 0x009F9864
+@@ -1795,6 +1796,10 @@ void CGWorldFrame::OnWorldRender() {
+     GxuSortDrawList(GxuCat_1, GxuSort_B2F, *World::GetCamPos());
+     GxuFlushDrawList(GxuCat_1, *World::GetCamPos());
+     DayNight::RenderGlares();
++    // WXL: post-processing of the world (bloom), ahead of the floating names, the chat bubbles and the interface.
++    // The rectangle is the one given to GxXformSetViewport above.
++    wxl::api::postfxhost::WorldSceneDone(width * this->m_viewportNDC.minX + minX, this->m_viewportNDC.maxX * width + minX,
++                                         height * bottom + minY, top * height + minY, renderTarget != nullptr);
+     PlayerNameUpdateLate();
+ 
+     if (CWorld::enables & 0x20000000) {
