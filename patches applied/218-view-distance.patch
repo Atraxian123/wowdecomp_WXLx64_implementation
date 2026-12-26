@@ -1,0 +1,396 @@
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+index 0b64c6c..f0b91f5 100644
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -431,6 +431,22 @@ Flicker=0.15
+ AdditiveOnly=1
+ Log=0
+ 
++[ViewDistance]
++; how far the world is drawn. Re-read when this file is saved (raising FarClip shows a short loading screen);
++; from the console: wxl set ViewDistance FarClip 1600
++; 0 = off, the game's own video settings apply
++Enabled=1
++; yards, 184 .. 2100 (1583 on a 32 bit client): terrain, buildings (WMO) and large models. 0 = keep the game's
++FarClip=1300
++; multiplies the distance at which trees, rocks and other M2 models fade out, 0.5 .. 8 (1 = unchanged)
++ModelDistance=2.0
++; yards of grass and other ground clutter, up to 300 (the game stops at 140). 0 = keep the game's
++GroundClutterDistance=140
++; how thick the ground clutter is, 16 .. 256. 0 = keep the game's
++GroundClutterDensity=0
++; 1 = push the fog out with FarClip; with 0 the added distance stays hidden in fog
++ScaleFog=1
++
+ [Atmosphere]
+ Enabled=0
+ Log=0
+diff --git a/README.md b/README.md
+index 9d1f3c5..4cf9785 100644
+--- a/README.md
++++ b/README.md
+@@ -272,6 +272,21 @@ baked terrain shadows. Direct3D 9 / 9Ex with `ps_3_0` only. Re-read when the ini
+ | `Darkness` | 1.0 | 0..3: above 1 darker, below 1 lighter, 0 = no darkening |
+ | `Saturation` | 1.0 | 0..2: colour strength in shadow, 0 = black and white |
+ 
++### View distance (`[ViewDistance]`)
++
++Draws terrain, buildings, models and ground clutter farther than the video settings allow. Part of the client itself (no DLL). Off unless
++`Enabled=1`; re-read when the ini is saved or set from the console.
++
++| Key | Default | Meaning |
++|---|---|---|
++| `FarClip` | 0 (game's) | yards, 184..2100 (1583 on 32 bit): terrain, WMOs, large models |
++| `ModelDistance` | 1.0 | multiplier 0.5..8 on the M2 doodad fade-out distances |
++| `GroundClutterDistance` | 0 (game's) | yards, up to 300 |
++| `GroundClutterDensity` | 0 (game's) | 16..256 |
++| `ScaleFog` | 1 | push the fog end out with `FarClip` |
++
++Creatures, players and game objects appear when the server sends them, so their range is a server setting.
++
+ ### Spell area indicators (`wxl_spellarea`)
+ 
+ Colored, terrain-hugging circles, cones and lines for the area of a spell while it is cast, channeled, or lies on the ground (Blizzard,
+diff --git a/WoW/Source/WorldClient/DayNight.cpp b/WoW/Source/WorldClient/DayNight.cpp
+index ea27dc1..73dfef0 100644
+--- a/WoW/Source/WorldClient/DayNight.cpp
++++ b/WoW/Source/WorldClient/DayNight.cpp
+@@ -2141,8 +2141,11 @@ void DayNight::UpdateFog() {
+         info.m_fog.m_start = end * s_overrideFogStart;
+         info.m_fog.m_density = s_overrideFogRate;
+     } else {
+-        if (info.m_bands.m_fogEnd < end) {
+-            end = info.m_bands.m_fogEnd;
++        // WXL: [ViewDistance] a longer far clip takes the fog with it (not under water).
++        const float fogEnd = info.m_bands.m_fogEnd * (World::SceneCamLiquidStatus(nullptr) ? 1.0f : World::FogStretch());
++
++        if (fogEnd < end) {
++            end = fogEnd;
+         }
+ 
+         info.m_fog.m_end = end;
+diff --git a/WoW/Source/WorldClient/DetailDoodad.cpp b/WoW/Source/WorldClient/DetailDoodad.cpp
+index e5b8dcf..d1989b2 100644
+--- a/WoW/Source/WorldClient/DetailDoodad.cpp
++++ b/WoW/Source/WorldClient/DetailDoodad.cpp
+@@ -1,4 +1,5 @@
+ #include "DetailDoodad.h"
++#include "WoW/Source/WorldClient/ViewDistance.h"
+ #include <cmath>
+ #include "Engine/Source/Base/Handle.h"
+ #include "Engine/Source/Base/ObjectAlloc.h"
+@@ -573,18 +574,21 @@ void CDetailDoodad::UpdatePools() {
+     s_vertexBufferSize = sizeof(CGxVertexPNCT) * vertexItems;
+     s_indexBufferSize = sizeof(uint16_t) * indexItems;
+ 
+-    CDetailDoodad::s_gxVertexPool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Dynamic, 128 * sizeof(CGxVertexPNCT) * vertexItems, GxPoolHintBit_Unk3, "CDetailDoodad_vtx");
+-    CDetailDoodad::s_gxIndexPool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Index, GxPoolUsage_Dynamic, 128 * sizeof(uint16_t) * indexItems, GxPoolHintBit_Unk0, "CDetailDoodad_idx");
++    // WXL: the client keeps 128 pairs; a longer clutter distance ([ViewDistance]) needs more.
++    const uint32_t pairs = ViewDistance::ClutterBufferPairs(CWorld::detailDoodadDist);
+ 
+-    CDetailDoodad::s_freeGxBufs.Reserve(256, 0);
++    CDetailDoodad::s_gxVertexPool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Vertex, GxPoolUsage_Dynamic, pairs * sizeof(CGxVertexPNCT) * vertexItems, GxPoolHintBit_Unk3, "CDetailDoodad_vtx");
++    CDetailDoodad::s_gxIndexPool = g_theGxDevicePtr->PoolCreate(GxPoolTarget_Index, GxPoolUsage_Dynamic, pairs * sizeof(uint16_t) * indexItems, GxPoolHintBit_Unk0, "CDetailDoodad_idx");
+ 
+-    for (uint32_t i = 0; i < 256; i += 2) {
++    CDetailDoodad::s_freeGxBufs.Reserve(2 * pairs, 0);
++
++    for (uint32_t i = 0; i < 2 * pairs; i += 2) {
+         *CDetailDoodad::s_freeGxBufs.New() = g_theGxDevicePtr->BufCreate(CDetailDoodad::s_gxVertexPool, sizeof(CGxVertexPNCT), CDetailDoodad::s_vtxBufItems, sizeof(CGxVertexPNCT) * CDetailDoodad::s_vtxBufItems * (i >> 1));
+         *CDetailDoodad::s_freeGxBufs.New() = g_theGxDevicePtr->BufCreate(CDetailDoodad::s_gxIndexPool, sizeof(uint16_t), CDetailDoodad::s_idxBufItems, sizeof(uint16_t) * CDetailDoodad::s_idxBufItems * (i >> 1));
+         unk_D1C4E8 += 2;
+     }
+ 
+-    unk_D1C4DC = 256;
++    unk_D1C4DC = 2 * pairs;
+     CDetailDoodad::s_bPoolsDirty = 0;
+ }
+ 
+diff --git a/WoW/Source/WorldClient/ViewDistance.cpp b/WoW/Source/WorldClient/ViewDistance.cpp
+new file mode 100644
+index 0000000..75799cd
+--- /dev/null
++++ b/WoW/Source/WorldClient/ViewDistance.cpp
+@@ -0,0 +1,114 @@
++#include "WoW/Source/WorldClient/ViewDistance.h"
++
++#include "WoW/Source/WorldClient/World.h"
++#include "WoW/Source/WorldClient/WorldParam.h"
++#include "Engine/Source/ConsoleBase/ConsoleVar.h"
++#include "Engine/Source/WXL/Ini.h"
++#include "Engine/Source/WXL/Log.h"
++
++#include <algorithm>
++
++namespace {
++    // The world is sorted into 64 distance buckets of 33.33 yards (CSortTable): nothing past 2133 is drawn.
++    constexpr float kMaxFarClip = sizeof(void*) == 8 ? 2100.0f : 1583.0f;     // 32 bit: address space
++    constexpr float kMinFarClip = 550.0f / 3.0f;                              // the client's own minimum
++    constexpr float kMaxClutter = 300.0f;                                     // the client stops at 140
++
++    struct Settings {
++        float farClip = 0.0f, modelScale = 1.0f, clutterDistance = 0.0f;      // 0: keep the game's value
++        int32_t clutterDensity = 0;
++        bool enabled = false, scaleFog = true;
++    };
++
++    // Re-read on demand: the first far clip is asked for while the map loads, before any world frame.
++    const Settings& Get() {
++        static Settings s;
++        static uint32_t seen = ~0u;
++        const uint32_t generation = wxl::ini::Generation();
++
++        if (generation != seen) {
++            seen = generation;
++            s = Settings();
++            s.enabled = wxl::ini::GetBool("ViewDistance", "Enabled", false);
++
++            if (s.enabled) {
++                const float farClip = wxl::ini::GetFloat("ViewDistance", "FarClip", 0.0f);
++                const float clutter = wxl::ini::GetFloat("ViewDistance", "GroundClutterDistance", 0.0f);
++                const int32_t density = wxl::ini::GetInt("ViewDistance", "GroundClutterDensity", 0);
++
++                s.farClip = farClip > 0.0f ? std::clamp(farClip, kMinFarClip, kMaxFarClip) : 0.0f;
++                s.modelScale = std::clamp(wxl::ini::GetFloat("ViewDistance", "ModelDistance", 1.0f), 0.5f, 8.0f);
++                s.clutterDistance = clutter > 0.0f ? std::min(clutter, kMaxClutter) : 0.0f;
++                s.clutterDensity = density > 0 ? std::clamp(density, 16, 256) : 0;
++                s.scaleFog = wxl::ini::GetBool("ViewDistance", "ScaleFog", true);
++            }
++        }
++
++        return s;
++    }
++}
++
++float ViewDistance::FarClip(float gameValue) {
++    const Settings& s = Get();
++    return s.farClip > 0.0f ? s.farClip : gameValue;
++}
++
++float ViewDistance::ModelScale() {
++    return Get().modelScale;
++}
++
++float ViewDistance::ClutterDistance(float gameValue) {
++    const Settings& s = Get();
++    return s.clutterDistance > 0.0f ? s.clutterDistance : gameValue;
++}
++
++int32_t ViewDistance::ClutterDensity(int32_t gameValue) {
++    const Settings& s = Get();
++    return s.clutterDensity > 0 ? s.clutterDensity : gameValue;
++}
++
++uint32_t ViewDistance::ClutterBufferPairs(float distance) {
++    // The client's 128 pairs up to its own maximum distance, then more with the area, capped (about 155 KB a pair).
++    // Past the pool a batch is rebuilt every frame: correct, only slower.
++    if (distance <= 140.0f) {
++        return 128;
++    }
++
++    const float ratio = distance / 140.0f;
++    return std::min(static_cast<uint32_t>(128.0f * ratio * ratio), 512u);
++}
++
++float ViewDistance::FogScale(float farClip, float gameFarClip) {
++    const Settings& s = Get();
++
++    if (!s.scaleFog || s.farClip <= 0.0f || gameFarClip <= 0.0f) {
++        return 1.0f;
++    }
++
++    return std::max(farClip / gameFarClip, 1.0f);
++}
++
++void ViewDistance::Update() {
++    static uint32_t applied = ~0u;
++    const uint32_t generation = wxl::ini::Generation();
++
++    if (generation == applied || !CWorldParam::cvar_farClip || !CWorldParam::cvar_environmentDetail
++        || !CWorldParam::cvar_groundEffectDist || !CWorldParam::cvar_groundEffectDensity) {
++        return;
++    }
++
++    applied = generation;
++
++    // Each setter asks this file again, so handing it the game's own value applies the ini, or restores the game's.
++    World::SetFarClip(CWorldParam::cvar_farClip->m_floatValue);
++    CWorldScene::ScaleFadeDist(std::clamp(CWorldParam::cvar_environmentDetail->m_floatValue, 0.5f, 1.5f));
++    World::SetDetailDoodadDist(CWorldParam::cvar_groundEffectDist->m_floatValue);
++    World::SetDetailDoodadDensity(CWorldParam::cvar_groundEffectDensity->m_intValue);
++
++    const Settings& s = Get();
++
++    if (s.enabled) {
++        wxl::LogCat("VIEW", "far clip %.0f, model distance x%.2f, ground clutter %.0f at density %d",
++                    World::s_farClip, s.modelScale, CWorld::detailDoodadDist, World::s_detailDoodadDensity);
++    }
++}
+diff --git a/WoW/Source/WorldClient/ViewDistance.h b/WoW/Source/WorldClient/ViewDistance.h
+new file mode 100644
+index 0000000..79c6508
+--- /dev/null
++++ b/WoW/Source/WorldClient/ViewDistance.h
+@@ -0,0 +1,21 @@
++#ifndef WOW_SOURCE_WORLDCLIENT_VIEWDISTANCE_H
++#define WOW_SOURCE_WORLDCLIENT_VIEWDISTANCE_H
++
++#include <cstdint>
++
++// WXL: how far the world is drawn, from [ViewDistance] in WXLSetup.ini. Every function returns what it was given while
++// the section is off, so the client's own video settings then apply unchanged.
++namespace ViewDistance {
++    // Once per world frame: applies the section again after the ini was saved or overridden from the console.
++    void Update();
++
++    float FarClip(float gameValue);                 // terrain, WMOs, object streaming
++    float ModelScale();                             // multiplies the distances at which M2 doodads fade out
++    float ClutterDistance(float gameValue);         // groundEffectDist
++    int32_t ClutterDensity(int32_t gameValue);      // groundEffectDensity
++    uint32_t ClutterBufferPairs(float distance);    // vertex/index buffer pairs kept for ground clutter
++    // How much to push the outdoor fog end out, so the added distance is not hidden behind it.
++    float FogScale(float farClip, float gameFarClip);
++}
++
++#endif
+diff --git a/WoW/Source/WorldClient/World.cpp b/WoW/Source/WorldClient/World.cpp
+index b8c6a1c..c29cf8b 100644
+--- a/WoW/Source/WorldClient/World.cpp
++++ b/WoW/Source/WorldClient/World.cpp
+@@ -1,4 +1,5 @@
+ #include "World.h"
++#include "WoW/Source/WorldClient/ViewDistance.h"
+ #include "Engine/Source/WXL/Culling.h"
+ #include <cstdlib>
+ #include <new>
+@@ -732,6 +733,11 @@ void CWorld::UpdateTextureCacheBudget() {
+         megabytes = farClip <= 177 ? 16 : 32;
+     } else {
+         megabytes = farClip <= 727 ? 64 : 128;
++
++        // WXL: more of the world in view ([ViewDistance] FarClip) holds more textures at once.
++        if (ViewDistance::FarClip(0.0f) > 1000.0f) {
++            megabytes = 256;
++        }
+     }
+ 
+     g_theGxDevicePtr->TexSetCacheSize(megabytes << 20);
+@@ -1303,6 +1309,8 @@ void CWorld::SetShadowColor(const CImVector& color) {
+ // VERIFY: bf7ac74d auto
+ // OFFSET: 0x00780710
+ void World::SetDetailDoodadDensity(int32_t density) {
++    density = ViewDistance::ClutterDensity(density);
++
+     if (World::s_detailDoodadDensity != density) {
+         World::s_detailDoodadDensity = density;
+         CDetailDoodad::s_bPoolsDirty = 1;
+@@ -1312,6 +1320,8 @@ void World::SetDetailDoodadDensity(int32_t density) {
+ // VERIFY: 542dd26b auto
+ // OFFSET: 0x00780730
+ void World::SetDetailDoodadDist(float dist) {
++    dist = ViewDistance::ClutterDistance(dist);
++
+     if (dist != CWorld::detailDoodadDist) {
+         CWorld::detailDoodadDist = dist;
+         CDetailDoodad::s_bPoolsDirty = 1;
+@@ -1321,7 +1331,8 @@ void World::SetDetailDoodadDist(float dist) {
+ 
+ // VERIFY: 5f5281b3 auto
+ // OFFSET: 0x00780770
+-float World::ValidateFarClip(float farClip, int32_t mapID) {
++// The client's own limits, without [ViewDistance].
++static float GameFarClip(float farClip, int32_t mapID) {
+     float maxFarClip = 4750.0f / 3.0f;
+ 
+     if (mapID < 530 || mapID == 575 || mapID == 543) {
+@@ -1343,6 +1354,19 @@ float World::ValidateFarClip(float farClip, int32_t mapID) {
+     return maxFarClip;
+ }
+ 
++float World::ValidateFarClip(float farClip, int32_t mapID) {
++    // WXL: [ViewDistance] FarClip replaces the game's value and its per-map limits.
++    return ViewDistance::FarClip(GameFarClip(farClip, mapID));
++}
++
++float World::FogStretch() {
++    if (!CWorldParam::cvar_farClip) {
++        return 1.0f;
++    }
++
++    return ViewDistance::FogScale(World::s_farClip, GameFarClip(CWorldParam::cvar_farClip->m_floatValue, s_mapId));
++}
++
+ // VERIFY: 1f595043 auto
+ // OFFSET: 0x00780800
+ void World::SetFarClip(float farClip) {
+@@ -1487,6 +1511,7 @@ void World::UnloadMap() {
+ // VERIFY: 940255f7 manual
+ // OFFSET: 0x007831A0
+ void CWorld::Update(C3Vector* camPos, C3Vector* camTarget, C3Vector* position) {
++    ViewDistance::Update();
+     CWorld::UpdateTextureCacheBudget();
+ 
+     profTimes[profIdx] = FrameTime::s_tickTimeSec;
+diff --git a/WoW/Source/WorldClient/World.h b/WoW/Source/WorldClient/World.h
+index 339f791..9ff611e 100644
+--- a/WoW/Source/WorldClient/World.h
++++ b/WoW/Source/WorldClient/World.h
+@@ -475,6 +475,7 @@ void SetHorizonNearClipScale(float scale);
+ void SetNearClip(float nearClip);
+ void SetTexLodBias(float bias);
+ float ValidateFarClip(float farClip, int32_t mapID);
++    float FogStretch();    // WXL: how much [ViewDistance] pushes the outdoor fog end out
+     bool NDCClip(C3Vector* verts, uint32_t count, C3Vector*** outVerts, uint32_t* outCount);
+     bool GetFacets(CAaBox* a1, CAaBox* a2, FacetData* a3, uint32_t a4, uint32_t* a5);
+     bool NDCXform(CFrustum* frustum, C44Matrix* out, bool includeTranslation);
+diff --git a/WoW/Source/WorldClient/WorldScene.cpp b/WoW/Source/WorldClient/WorldScene.cpp
+index 0ddf757..66cc48d 100644
+--- a/WoW/Source/WorldClient/WorldScene.cpp
++++ b/WoW/Source/WorldClient/WorldScene.cpp
+@@ -1,4 +1,5 @@
+ #include "WorldScene.h"
++#include "WoW/Source/WorldClient/ViewDistance.h"
+ #include <new>
+ #include "Engine/Source/Base/Handle.h"
+ #include "Engine/Source/Gxu/GxuScene.h"
+@@ -136,32 +137,35 @@ void CWorldScene::Initialize() {
+ // VERIFY: 45953486 auto
+ // OFFSET: 0x0078F570
+ void CWorldScene::ScaleFadeDist(float scale) {
++    // WXL: [ViewDistance] ModelDistance, on top of environmentDetail and also for the smallest and largest classes.
++    const float model = ViewDistance::ModelScale();
++
+     CWorldView::s_fadeSize[0] = CWorldScene::s_fadeSizeDefault[0];
+-    CWorldScene::s_fadeDist[0] = CWorldScene::s_fadeDistDefault[0];
++    CWorldScene::s_fadeDist[0] = CWorldScene::s_fadeDistDefault[0] * model;
+     CWorldScene::s_fadeDistMin[0] = CWorldScene::s_fadeDist[0] - CWorldScene::s_fadeRangeDefault[0];
+     CWorldView::s_fadeDistSqr[0] = CWorldScene::s_fadeDist[0] * CWorldScene::s_fadeDist[0];
+     CWorldScene::s_fadeDistMinSqr[0] = CWorldScene::s_fadeDistMin[0] * CWorldScene::s_fadeDistMin[0];
+ 
+     CWorldView::s_fadeSize[1] = CWorldScene::s_fadeSizeDefault[1];
+-    CWorldScene::s_fadeDist[1] = CWorldScene::s_fadeDistDefault[1] * scale;
++    CWorldScene::s_fadeDist[1] = CWorldScene::s_fadeDistDefault[1] * scale * model;
+     CWorldScene::s_fadeDistMin[1] = CWorldScene::s_fadeDist[1] - CWorldScene::s_fadeRangeDefault[1];
+     CWorldView::s_fadeDistSqr[1] = CWorldScene::s_fadeDist[1] * CWorldScene::s_fadeDist[1];
+     CWorldScene::s_fadeDistMinSqr[1] = CWorldScene::s_fadeDistMin[1] * CWorldScene::s_fadeDistMin[1];
+ 
+     CWorldView::s_fadeSize[2] = CWorldScene::s_fadeSizeDefault[2];
+-    CWorldScene::s_fadeDist[2] = CWorldScene::s_fadeDistDefault[2] * scale;
++    CWorldScene::s_fadeDist[2] = CWorldScene::s_fadeDistDefault[2] * scale * model;
+     CWorldScene::s_fadeDistMin[2] = CWorldScene::s_fadeDist[2] - CWorldScene::s_fadeRangeDefault[2];
+     CWorldView::s_fadeDistSqr[2] = CWorldScene::s_fadeDist[2] * CWorldScene::s_fadeDist[2];
+     CWorldScene::s_fadeDistMinSqr[2] = CWorldScene::s_fadeDistMin[2] * CWorldScene::s_fadeDistMin[2];
+ 
+     CWorldView::s_fadeSize[3] = CWorldScene::s_fadeSizeDefault[3];
+-    CWorldScene::s_fadeDist[3] = CWorldScene::s_fadeDistDefault[3] * scale;
++    CWorldScene::s_fadeDist[3] = CWorldScene::s_fadeDistDefault[3] * scale * model;
+     CWorldScene::s_fadeDistMin[3] = CWorldScene::s_fadeDist[3] - CWorldScene::s_fadeRangeDefault[3];
+     CWorldView::s_fadeDistSqr[3] = CWorldScene::s_fadeDist[3] * CWorldScene::s_fadeDist[3];
+     CWorldScene::s_fadeDistMinSqr[3] = CWorldScene::s_fadeDistMin[3] * CWorldScene::s_fadeDistMin[3];
+ 
+     CWorldView::s_fadeSize[4] = CWorldScene::s_fadeSizeDefault[4];
+-    CWorldScene::s_fadeDist[4] = CWorldScene::s_fadeDistDefault[4];
++    CWorldScene::s_fadeDist[4] = CWorldScene::s_fadeDistDefault[4] * model;
+     CWorldScene::s_fadeDistMin[4] = CWorldScene::s_fadeDist[4] - CWorldScene::s_fadeRangeDefault[4];
+     CWorldView::s_fadeDistSqr[4] = CWorldScene::s_fadeDist[4] * CWorldScene::s_fadeDist[4];
+     CWorldScene::s_fadeDistMinSqr[4] = CWorldScene::s_fadeDistMin[4] * CWorldScene::s_fadeDistMin[4];

@@ -1,4 +1,5 @@
 #include "World.h"
+#include "WoW/Source/WorldClient/ViewDistance.h"
 #include "Engine/Source/WXL/Culling.h"
 #include <cstdlib>
 #include <new>
@@ -732,6 +733,11 @@ void CWorld::UpdateTextureCacheBudget() {
         megabytes = farClip <= 177 ? 16 : 32;
     } else {
         megabytes = farClip <= 727 ? 64 : 128;
+
+        // WXL: more of the world in view ([ViewDistance] FarClip) holds more textures at once.
+        if (ViewDistance::FarClip(0.0f) > 1000.0f) {
+            megabytes = 256;
+        }
     }
 
     g_theGxDevicePtr->TexSetCacheSize(megabytes << 20);
@@ -1303,6 +1309,8 @@ void CWorld::SetShadowColor(const CImVector& color) {
 // VERIFY: bf7ac74d auto
 // OFFSET: 0x00780710
 void World::SetDetailDoodadDensity(int32_t density) {
+    density = ViewDistance::ClutterDensity(density);
+
     if (World::s_detailDoodadDensity != density) {
         World::s_detailDoodadDensity = density;
         CDetailDoodad::s_bPoolsDirty = 1;
@@ -1312,6 +1320,8 @@ void World::SetDetailDoodadDensity(int32_t density) {
 // VERIFY: 542dd26b auto
 // OFFSET: 0x00780730
 void World::SetDetailDoodadDist(float dist) {
+    dist = ViewDistance::ClutterDistance(dist);
+
     if (dist != CWorld::detailDoodadDist) {
         CWorld::detailDoodadDist = dist;
         CDetailDoodad::s_bPoolsDirty = 1;
@@ -1321,7 +1331,8 @@ void World::SetDetailDoodadDist(float dist) {
 
 // VERIFY: 5f5281b3 auto
 // OFFSET: 0x00780770
-float World::ValidateFarClip(float farClip, int32_t mapID) {
+// The client's own limits, without [ViewDistance].
+static float GameFarClip(float farClip, int32_t mapID) {
     float maxFarClip = 4750.0f / 3.0f;
 
     if (mapID < 530 || mapID == 575 || mapID == 543) {
@@ -1341,6 +1352,19 @@ float World::ValidateFarClip(float farClip, int32_t mapID) {
     }
 
     return maxFarClip;
+}
+
+float World::ValidateFarClip(float farClip, int32_t mapID) {
+    // WXL: [ViewDistance] FarClip replaces the game's value and its per-map limits.
+    return ViewDistance::FarClip(GameFarClip(farClip, mapID));
+}
+
+float World::FogStretch() {
+    if (!CWorldParam::cvar_farClip) {
+        return 1.0f;
+    }
+
+    return ViewDistance::FogScale(World::s_farClip, GameFarClip(CWorldParam::cvar_farClip->m_floatValue, s_mapId));
 }
 
 // VERIFY: 1f595043 auto
@@ -1487,6 +1511,7 @@ void World::UnloadMap() {
 // VERIFY: 940255f7 manual
 // OFFSET: 0x007831A0
 void CWorld::Update(C3Vector* camPos, C3Vector* camTarget, C3Vector* position) {
+    ViewDistance::Update();
     CWorld::UpdateTextureCacheBudget();
 
     profTimes[profIdx] = FrameTime::s_tickTimeSec;

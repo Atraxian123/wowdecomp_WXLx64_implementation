@@ -272,6 +272,21 @@ baked terrain shadows. Direct3D 9 / 9Ex with `ps_3_0` only. Re-read when the ini
 | `Darkness` | 1.0 | 0..3: above 1 darker, below 1 lighter, 0 = no darkening |
 | `Saturation` | 1.0 | 0..2: colour strength in shadow, 0 = black and white |
 
+### View distance (`[ViewDistance]`)
+
+Draws terrain, buildings, models and ground clutter farther than the video settings allow. Part of the client itself (no DLL). Off unless
+`Enabled=1`; re-read when the ini is saved or set from the console.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `FarClip` | 0 (game's) | yards, 184..2100 (1583 on 32 bit): terrain, WMOs, large models |
+| `ModelDistance` | 1.0 | multiplier 0.5..8 on the M2 doodad fade-out distances |
+| `GroundClutterDistance` | 0 (game's) | yards, up to 300 |
+| `GroundClutterDensity` | 0 (game's) | 16..256 |
+| `ScaleFog` | 1 | push the fog end out with `FarClip` |
+
+Creatures, players and game objects appear when the server sends them, so their range is a server setting.
+
 ### Spell area indicators (`wxl_spellarea`)
 
 Colored, terrain-hugging circles, cones and lines for the area of a spell while it is cast, channeled, or lies on the ground (Blizzard,

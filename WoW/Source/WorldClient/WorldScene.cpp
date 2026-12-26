@@ -1,4 +1,5 @@
 #include "WorldScene.h"
+#include "WoW/Source/WorldClient/ViewDistance.h"
 #include <new>
 #include "Engine/Source/Base/Handle.h"
 #include "Engine/Source/Gxu/GxuScene.h"
@@ -136,32 +137,35 @@ void CWorldScene::Initialize() {
 // VERIFY: 45953486 auto
 // OFFSET: 0x0078F570
 void CWorldScene::ScaleFadeDist(float scale) {
+    // WXL: [ViewDistance] ModelDistance, on top of environmentDetail and also for the smallest and largest classes.
+    const float model = ViewDistance::ModelScale();
+
     CWorldView::s_fadeSize[0] = CWorldScene::s_fadeSizeDefault[0];
-    CWorldScene::s_fadeDist[0] = CWorldScene::s_fadeDistDefault[0];
+    CWorldScene::s_fadeDist[0] = CWorldScene::s_fadeDistDefault[0] * model;
     CWorldScene::s_fadeDistMin[0] = CWorldScene::s_fadeDist[0] - CWorldScene::s_fadeRangeDefault[0];
     CWorldView::s_fadeDistSqr[0] = CWorldScene::s_fadeDist[0] * CWorldScene::s_fadeDist[0];
     CWorldScene::s_fadeDistMinSqr[0] = CWorldScene::s_fadeDistMin[0] * CWorldScene::s_fadeDistMin[0];
 
     CWorldView::s_fadeSize[1] = CWorldScene::s_fadeSizeDefault[1];
-    CWorldScene::s_fadeDist[1] = CWorldScene::s_fadeDistDefault[1] * scale;
+    CWorldScene::s_fadeDist[1] = CWorldScene::s_fadeDistDefault[1] * scale * model;
     CWorldScene::s_fadeDistMin[1] = CWorldScene::s_fadeDist[1] - CWorldScene::s_fadeRangeDefault[1];
     CWorldView::s_fadeDistSqr[1] = CWorldScene::s_fadeDist[1] * CWorldScene::s_fadeDist[1];
     CWorldScene::s_fadeDistMinSqr[1] = CWorldScene::s_fadeDistMin[1] * CWorldScene::s_fadeDistMin[1];
 
     CWorldView::s_fadeSize[2] = CWorldScene::s_fadeSizeDefault[2];
-    CWorldScene::s_fadeDist[2] = CWorldScene::s_fadeDistDefault[2] * scale;
+    CWorldScene::s_fadeDist[2] = CWorldScene::s_fadeDistDefault[2] * scale * model;
     CWorldScene::s_fadeDistMin[2] = CWorldScene::s_fadeDist[2] - CWorldScene::s_fadeRangeDefault[2];
     CWorldView::s_fadeDistSqr[2] = CWorldScene::s_fadeDist[2] * CWorldScene::s_fadeDist[2];
     CWorldScene::s_fadeDistMinSqr[2] = CWorldScene::s_fadeDistMin[2] * CWorldScene::s_fadeDistMin[2];
 
     CWorldView::s_fadeSize[3] = CWorldScene::s_fadeSizeDefault[3];
-    CWorldScene::s_fadeDist[3] = CWorldScene::s_fadeDistDefault[3] * scale;
+    CWorldScene::s_fadeDist[3] = CWorldScene::s_fadeDistDefault[3] * scale * model;
     CWorldScene::s_fadeDistMin[3] = CWorldScene::s_fadeDist[3] - CWorldScene::s_fadeRangeDefault[3];
     CWorldView::s_fadeDistSqr[3] = CWorldScene::s_fadeDist[3] * CWorldScene::s_fadeDist[3];
     CWorldScene::s_fadeDistMinSqr[3] = CWorldScene::s_fadeDistMin[3] * CWorldScene::s_fadeDistMin[3];
 
     CWorldView::s_fadeSize[4] = CWorldScene::s_fadeSizeDefault[4];
-    CWorldScene::s_fadeDist[4] = CWorldScene::s_fadeDistDefault[4];
+    CWorldScene::s_fadeDist[4] = CWorldScene::s_fadeDistDefault[4] * model;
     CWorldScene::s_fadeDistMin[4] = CWorldScene::s_fadeDist[4] - CWorldScene::s_fadeRangeDefault[4];
     CWorldView::s_fadeDistSqr[4] = CWorldScene::s_fadeDist[4] * CWorldScene::s_fadeDist[4];
     CWorldScene::s_fadeDistMinSqr[4] = CWorldScene::s_fadeDistMin[4] * CWorldScene::s_fadeDistMin[4];

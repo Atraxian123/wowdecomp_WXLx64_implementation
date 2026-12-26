@@ -2141,8 +2141,11 @@ void DayNight::UpdateFog() {
         info.m_fog.m_start = end * s_overrideFogStart;
         info.m_fog.m_density = s_overrideFogRate;
     } else {
-        if (info.m_bands.m_fogEnd < end) {
-            end = info.m_bands.m_fogEnd;
+        // WXL: [ViewDistance] a longer far clip takes the fog with it (not under water).
+        const float fogEnd = info.m_bands.m_fogEnd * (World::SceneCamLiquidStatus(nullptr) ? 1.0f : World::FogStretch());
+
+        if (fogEnd < end) {
+            end = fogEnd;
         }
 
         info.m_fog.m_end = end;
