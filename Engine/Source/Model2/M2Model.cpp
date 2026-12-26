@@ -15,6 +15,7 @@
 #include "Engine/Source/Model2/M2Model.h"
 #include "Engine/Source/Model2/M2BoneRegisters.h"
 #include "Engine/Source/Model2/M2Diag.h"
+#include "Engine/Source/Model2/M2ExtraLights.h"
 #include "Engine/Source/Base/Handle.h"
 #include "Engine/Source/Base/ObjectAlloc.h"
 #include "Engine/Source/Base/SIMD.h"
@@ -102,6 +103,8 @@ void CModelBatchList::Add(CM2Model* model, uint32_t batchIndex) {
 // VERIFY: d951ddda manual
 // OFFSET: 0x00823D90
 void CM2Model::DetachFromScene() {
+    M2ExtraLights::Remove(this);
+
     if (this->m_scenePrev) {
         *this->m_scenePrev = this->m_sceneNext;
     }
@@ -2534,6 +2537,8 @@ void CM2Model::AnimateST() {
     if (!this->m_currentLighting) {
         this->m_currentLighting = &this->m_lighting;
     }
+
+    M2ExtraLights::Update(this);
 
     for (uint32_t i = 0; i < data->m_lights.m_count; i++) {
         M2ModelLight* light = &this->m_lights[i];
@@ -6615,6 +6620,8 @@ void CM2Model::ProcessCallbacksRecursive() {
 // VERIFY: d96ccadd manual
 // OFFSET: 0x00832640
 CM2Model::~CM2Model() {
+    M2ExtraLights::Remove(this);
+
     CM2Model* model30 = this->m_model30;
 
     if (model30 && model30->m_refCount-- == 1) {

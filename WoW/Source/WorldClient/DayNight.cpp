@@ -32,6 +32,8 @@
 #include "WoW/Source/WorldClient/WorldParam.h"
 #include "Engine/Source/Gxu/Gxu.h"
 #include "WoW/Source/Ui/WorldFrame.h"
+#include "WoW/Source/Ui/CGWorldStateInfo.h"
+#include "WoW/Source/WorldClient/Atmosphere.h"
 
 // STATIC: 0x00AF4C20
 static C2Vector s_starFadeTable[4] = { C2Vector(0.125f, 1.0f), C2Vector(0.1875f, 0.0f), C2Vector(0.9375f, 0.0f), C2Vector(1.0f, 1.0f) };
@@ -2147,6 +2149,10 @@ void DayNight::UpdateFog() {
         info.m_fog.m_color = info.m_bands.m_skyColors[5];
         info.m_fog.m_start = end * info.m_bands.m_fogStartMul;
         info.m_fog.m_density = info.m_bands.m_fogRate;
+
+        if (!World::SceneCamLiquidStatus(nullptr)) {
+            Atmosphere::Range(info.m_fog.m_start, info.m_fog.m_end);
+        }
     }
 
     if (fogScale <= 0.0f) {
@@ -2705,6 +2711,11 @@ void DayNight::SetColors() {
         info.m_bands.m_oceanDeepAlpha = 1.0f;
         info.m_bands.m_waterDeepAlpha = 1.0f;
         info.m_bands.m_waterShallowAlpha = 0.5f;
+    }
+
+    // WXL: [Atmosphere] tuning. Underwater light is left as authored.
+    if (!liquidStatus) {
+        Atmosphere::Grade(info.m_bands, CGWorldStateInfo::m_areaID, info.m_deltaSec);
     }
 
     DayNight::SetLightColors();

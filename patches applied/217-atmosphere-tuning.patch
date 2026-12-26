@@ -1,0 +1,232 @@
+diff -ruN "base/Example config files/WXLSetup.ini" "w/Example config files/WXLSetup.ini"
+--- "base/Example config files/WXLSetup.ini"	2026-12-26 11:41:47.259645453 +0000
++++ "w/Example config files/WXLSetup.ini"	2026-12-26 11:41:47.633525903 +0000
+@@ -430,3 +430,29 @@
+ Flicker=0.15
+ AdditiveOnly=1
+ Log=0
++
++[Atmosphere]
++Enabled=0
++Log=0
++FogBrightness=1.0
++FogSaturation=1.0
++FogColor=808890
++FogColorMix=0.0
++FogDistance=1.0
++FogStart=0.0
++AmbientBrightness=1.0
++AmbientSaturation=1.0
++AmbientTint=FFFFFF
++SunBrightness=1.0
++SunSaturation=1.0
++SunTint=FFFFFF
++SkyBrightness=1.0
++SkySaturation=1.0
++SkyTint=FFFFFF
++
++; Duskwood. Only the keys listed here replace the global ones.
++[Atmosphere.Zone.10]
++FogColor=3A4250
++FogColorMix=0.6
++FogBrightness=0.85
++FogDistance=0.8
+diff -ruN base/WoW/Source/WorldClient/Atmosphere.cpp w/WoW/Source/WorldClient/Atmosphere.cpp
+--- a/WoW/Source/WorldClient/Atmosphere.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/WoW/Source/WorldClient/Atmosphere.cpp	2026-12-26 11:41:47.601190646 +0000
+@@ -0,0 +1,139 @@
++#include "WoW/Source/WorldClient/Atmosphere.h"
++
++#include "WoW/Source/WorldClient/DayNight.h"
++#include "Engine/Source/Tempest/CImVector.h"
++#include "Engine/Source/WXL/Ini.h"
++#include "Engine/Source/WXL/Log.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++namespace {
++    enum Value {
++        kFogBrightness, kFogSaturation, kFogColorMix, kFogDistance, kFogStart,
++        kAmbientBrightness, kAmbientSaturation, kSunBrightness, kSunSaturation, kSkyBrightness, kSkySaturation,
++        kFogR, kFogG, kFogB, kAmbientR, kAmbientG, kAmbientB, kSunR, kSunG, kSunB, kSkyR, kSkyG, kSkyB,
++        kCount
++    };
++
++    struct Number { const char* key; float neutral, low, high; };
++    const Number kNumbers[] = {     // in the order of Value
++        { "FogBrightness", 1.0f, 0.0f, 3.0f }, { "FogSaturation", 1.0f, 0.0f, 3.0f }, { "FogColorMix", 0.0f, 0.0f, 1.0f },
++        { "FogDistance", 1.0f, 0.1f, 4.0f }, { "FogStart", 0.0f, -1.0f, 1.0f },
++        { "AmbientBrightness", 1.0f, 0.0f, 3.0f }, { "AmbientSaturation", 1.0f, 0.0f, 3.0f },
++        { "SunBrightness", 1.0f, 0.0f, 3.0f }, { "SunSaturation", 1.0f, 0.0f, 3.0f },
++        { "SkyBrightness", 1.0f, 0.0f, 3.0f }, { "SkySaturation", 1.0f, 0.0f, 3.0f },
++    };
++    const char* const kColors[] = { "FogColor", "AmbientTint", "SunTint", "SkyTint" };    // from kFogR, three each
++
++    struct State {
++        uint32_t generation = ~0u, zone = ~0u;
++        bool enabled = false, log = false, started = false, active = false;
++        float target[kCount] = {}, now[kCount] = {};
++        std::chrono::steady_clock::time_point nextLog{};
++    } s;
++
++    void Read(const char* section) {
++        for (int i = 0; i < kFogR; i++) {
++            const Number& n = kNumbers[i];
++            s.target[i] = std::clamp(wxl::ini::GetFloat(section, n.key, s.target[i]), n.low, n.high);
++        }
++
++        for (int i = 0; i < 4; i++) {
++            char text[16] = {};
++            if (!wxl::ini::GetString(section, kColors[i], text, sizeof(text))) continue;
++            char* end = nullptr;
++            const unsigned long rgb = std::strtoul(text, &end, 16);
++            if (end != text + 6) continue;
++            s.target[kFogR + 3 * i] = ((rgb >> 16) & 0xFF) / 255.0f;
++            s.target[kFogR + 3 * i + 1] = ((rgb >> 8) & 0xFF) / 255.0f;
++            s.target[kFogR + 3 * i + 2] = (rgb & 0xFF) / 255.0f;
++        }
++    }
++
++    void Load(uint32_t zone) {
++        for (int i = 0; i < kFogR; i++) s.target[i] = kNumbers[i].neutral;
++        for (int i = kFogR; i < kCount; i++) s.target[i] = 1.0f;
++
++        s.enabled = wxl::ini::GetBool("Atmosphere", "Enabled", false);
++        s.log = wxl::ini::GetBool("Atmosphere", "Log", false);
++
++        if (s.enabled) {
++            Read("Atmosphere");
++            Read(("Atmosphere.Zone." + std::to_string(zone)).c_str());   // keys given here replace the global ones
++        }
++    }
++
++    // Saturation, then brightness and tint.
++    void Adjust(CImVector& color, float saturation, float brightness, const float* tint) {
++        const float r = color.r / 255.0f, g = color.g / 255.0f, b = color.b / 255.0f;
++        const float grey = 0.2126f * r + 0.7152f * g + 0.0722f * b;
++        auto channel = [&](float c, float t) {
++            return static_cast<uint8_t>(std::clamp((grey + (c - grey) * saturation) * brightness * t, 0.0f, 1.0f) * 255.0f + 0.5f);
++        };
++        color.r = channel(r, tint ? tint[0] : 1.0f);
++        color.g = channel(g, tint ? tint[1] : 1.0f);
++        color.b = channel(b, tint ? tint[2] : 1.0f);
++    }
++}
++
++void Atmosphere::Grade(DayNight::CurrentLight& bands, uint32_t zoneId, float deltaSec) {
++    const uint32_t generation = wxl::ini::Generation();
++    const bool saved = generation != s.generation;
++
++    if (saved || zoneId != s.zone) {
++        s.generation = generation;
++        s.zone = zoneId;
++        Load(zoneId);
++    }
++
++    // A save shows at once; crossing into another zone eases over about two seconds.
++    const float step = saved || !s.started ? 1.0f : std::clamp(1.0f - std::exp(-deltaSec * 2.0f), 0.0f, 1.0f);
++    s.started = true;
++    s.active = false;
++
++    for (int i = 0; i < kCount; i++) {
++        s.now[i] += (s.target[i] - s.now[i]) * step;
++        const float neutral = i < kFogR ? kNumbers[i].neutral : 1.0f;
++        // FogColor on its own does nothing until FogColorMix is above 0.
++        if (!(i >= kFogR && i <= kFogB) && std::fabs(s.now[i] - neutral) > 0.001f) s.active = true;
++    }
++
++    if (s.log && std::chrono::steady_clock::now() >= s.nextLog) {
++        s.nextLog = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++        const CImVector& fog = bands.m_skyColors[5];
++        wxl::LogCat("ATMOS", "zone %u, DBC fog %02X%02X%02X end %.0f start x%.2f, ambient %02X%02X%02X, sun %02X%02X%02X",
++                    zoneId, fog.r, fog.g, fog.b, bands.m_fogEnd, bands.m_fogStartMul,
++                    bands.m_ambient.r, bands.m_ambient.g, bands.m_ambient.b,
++                    bands.m_diffuse.r, bands.m_diffuse.g, bands.m_diffuse.b);
++    }
++
++    if (!s.active) return;
++
++    Adjust(bands.m_ambient, s.now[kAmbientSaturation], s.now[kAmbientBrightness], &s.now[kAmbientR]);
++    Adjust(bands.m_diffuse, s.now[kSunSaturation], s.now[kSunBrightness], &s.now[kSunR]);
++
++    for (int i = 0; i < 5; i++) {
++        Adjust(bands.m_skyColors[i], s.now[kSkySaturation], s.now[kSkyBrightness], &s.now[kSkyR]);
++    }
++
++    // Sky colour 5 is the fog colour: first moved toward FogColor, then graded.
++    CImVector& fog = bands.m_skyColors[5];
++    const float mix = s.now[kFogColorMix];
++    fog.r = static_cast<uint8_t>(fog.r + (s.now[kFogR] * 255.0f - fog.r) * mix + 0.5f);
++    fog.g = static_cast<uint8_t>(fog.g + (s.now[kFogG] * 255.0f - fog.g) * mix + 0.5f);
++    fog.b = static_cast<uint8_t>(fog.b + (s.now[kFogB] * 255.0f - fog.b) * mix + 0.5f);
++    Adjust(fog, s.now[kFogSaturation], s.now[kFogBrightness], nullptr);
++}
++
++void Atmosphere::Range(float& start, float& end) {
++    if (!s.active) return;
++
++    const float mul = end != 0.0f ? start / end : 0.0f;
++    end *= s.now[kFogDistance];
++    start = end * std::clamp(mul + s.now[kFogStart], -1.0f, 0.99f);
++}
+diff -ruN base/WoW/Source/WorldClient/Atmosphere.h w/WoW/Source/WorldClient/Atmosphere.h
+--- a/WoW/Source/WorldClient/Atmosphere.h	1970-01-01 00:00:00.000000000 +0000
++++ b/WoW/Source/WorldClient/Atmosphere.h	2026-12-26 11:41:47.599923532 +0000
+@@ -0,0 +1,17 @@
++#ifndef WOW_SOURCE_WORLDCLIENT_ATMOSPHERE_H
++#define WOW_SOURCE_WORLDCLIENT_ATMOSPHERE_H
++
++#include <cstdint>
++
++namespace DayNight { class CurrentLight; }
++
++// WXL: live tuning of the outdoor fog and light the client blends from Light.dbc.
++// [Atmosphere] in WXLSetup.ini, with per-zone overrides in [Atmosphere.Zone.<AreaTable id>].
++namespace Atmosphere {
++    // Call each frame on the freshly blended bands, before anything reads them.
++    void Grade(DayNight::CurrentLight& bands, uint32_t zoneId, float deltaSec);
++    // Call on the fog range worked out from those bands.
++    void Range(float& start, float& end);
++}
++
++#endif
+diff -ruN base/WoW/Source/WorldClient/DayNight.cpp w/WoW/Source/WorldClient/DayNight.cpp
+--- a/WoW/Source/WorldClient/DayNight.cpp	2026-12-26 11:41:46.763553234 +0000
++++ b/WoW/Source/WorldClient/DayNight.cpp	2026-12-26 11:41:47.633525903 +0000
+@@ -32,6 +32,8 @@
+ #include "WoW/Source/WorldClient/WorldParam.h"
+ #include "Engine/Source/Gxu/Gxu.h"
+ #include "WoW/Source/Ui/WorldFrame.h"
++#include "WoW/Source/Ui/CGWorldStateInfo.h"
++#include "WoW/Source/WorldClient/Atmosphere.h"
+ 
+ // STATIC: 0x00AF4C20
+ static C2Vector s_starFadeTable[4] = { C2Vector(0.125f, 1.0f), C2Vector(0.1875f, 0.0f), C2Vector(0.9375f, 0.0f), C2Vector(1.0f, 1.0f) };
+@@ -2147,6 +2149,10 @@
+         info.m_fog.m_color = info.m_bands.m_skyColors[5];
+         info.m_fog.m_start = end * info.m_bands.m_fogStartMul;
+         info.m_fog.m_density = info.m_bands.m_fogRate;
++
++        if (!World::SceneCamLiquidStatus(nullptr)) {
++            Atmosphere::Range(info.m_fog.m_start, info.m_fog.m_end);
++        }
+     }
+ 
+     if (fogScale <= 0.0f) {
+@@ -2707,6 +2713,11 @@
+         info.m_bands.m_waterShallowAlpha = 0.5f;
+     }
+ 
++    // WXL: [Atmosphere] tuning. Underwater light is left as authored.
++    if (!liquidStatus) {
++        Atmosphere::Grade(info.m_bands, CGWorldStateInfo::m_areaID, info.m_deltaSec);
++    }
++
+     DayNight::SetLightColors();
+ 
+     if (liquidStatus && liquid && liquid->m_maxDarkenDepth > 0.0f) {
