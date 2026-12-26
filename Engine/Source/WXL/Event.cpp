@@ -92,6 +92,7 @@ namespace wxl::events
             case Event::OnDeviceReset:       return "OnDeviceReset";
             case Event::OnCreatureModelBuilt:return "OnCreatureModelBuilt";
             case Event::OnWorldRenderEnd:    return "OnWorldRenderEnd";
+            case Event::OnWorldOpaqueDone:   return "OnWorldOpaqueDone";
             default:                         return "Event#?";
         }
     }

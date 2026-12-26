@@ -85,6 +85,7 @@ typedef void (*WxlEventHandler)(void* user, const void* args);
 #define WXL_EVENT_DEVICE_LOST        "OnDeviceLost"
 #define WXL_EVENT_DEVICE_RESET       "OnDeviceReset"
 #define WXL_EVENT_WORLD_RENDER_END   "OnWorldRenderEnd"
+#define WXL_EVENT_WORLD_OPAQUE_DONE  "OnWorldOpaqueDone"
 
 /* OnModelLoadPre (a model's raw bytes are read, before parse) and OnModelLoad (parsed): `model` is the
  * engine's model object, an opaque handle. */
@@ -158,6 +159,16 @@ typedef struct WxlWorldRenderEndArgs
     const float* proj;
     float        viewLeft, viewTop, viewRight, viewBottom;
 } WxlWorldRenderEndArgs;
+/* OnWorldOpaqueDone: the opaque world is in the colour and depth buffers; liquids, particles, effects and the interface
+ * are not. projection is the native D3D9 matrix (16 floats, row-major, row vectors), minZ/maxZ the viewport depth range
+ * the world was drawn with, view* as in WxlWorldRenderEndArgs. Direct3D 9 only. */
+typedef struct WxlWorldOpaqueDoneArgs
+{
+    void*        device;
+    const float* projection;
+    float        minZ, maxZ;
+    float        viewLeft, viewTop, viewRight, viewBottom;
+} WxlWorldOpaqueDoneArgs;
 
 /* ---- files ------------------------------------------------------------------------------------ */
 

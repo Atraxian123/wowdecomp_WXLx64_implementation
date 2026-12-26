@@ -72,6 +72,7 @@ namespace wxl::events
         OnWorldLeave,    // the world/map is being torn down           (WorldLeaveArgs)
         OnBeforeHostLaunch, // the DLL is about to launch the asset host (HostLaunchArgs)
         OnM2BatchDrawPre, // one M2 triangle batch is about to draw; a subscriber may stop the native draw (M2BatchDrawPreArgs)
+        OnWorldOpaqueDone,// opaque world drawn, nothing transparent yet  (WorldOpaqueDoneArgs)
         Count
     };
 
@@ -110,6 +111,8 @@ namespace wxl::events
      *        boundary leaves it null (the subscriber reads the live world camera), while the glue boundary
      *        passes the glue scene's projection, whose camera is not in the world camera globals.
      */
+    struct WorldOpaqueDoneArgs { void* device; const float* projection; float minZ, maxZ;
+                                 float viewLeft, viewTop, viewRight, viewBottom; };
     struct WorldRenderEndArgs { void* device; void* superSampleSource; float ssaaFactor; void* depthSource; const float* proj;
                                 float viewLeft, viewTop, viewRight, viewBottom; /* the world's rectangle, 0..1, y down */ };
     /**

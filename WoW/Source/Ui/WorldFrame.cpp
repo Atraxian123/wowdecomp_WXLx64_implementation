@@ -1758,6 +1758,9 @@ void CGWorldFrame::OnWorldRender() {
     scene->SetFloat18(-CWorld::s_unk_CD7758);
     scene->m_passMask = CWorld::m_M2PassMask;
     scene->Draw(M2PASS_0);
+    // WXL: ambient occlusion and the like, before anything transparent and before the water takes its copy of the view.
+    wxl::api::postfxhost::OpaqueWorldDone(width * this->m_viewportNDC.minX + minX, this->m_viewportNDC.maxX * width + minX,
+                                          height * bottom + minY, top * height + minY, renderTarget != nullptr);
     wxl::waterhooks::OpaqueDone(); // WXL: the opaque world is in the depth buffer; the modern water captures the view here
 
     if (s_spellShadowStyle < 2) {

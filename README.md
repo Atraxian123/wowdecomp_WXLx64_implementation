@@ -287,6 +287,11 @@ Draws terrain, buildings, models and ground clutter farther than the video setti
 
 Creatures, players and game objects appear when the server sends them, so their range is a server setting.
 
+### Ambient occlusion (`wxl_ssao`)
+
+Soft contact shadows in the opaque world; water, particles, spell effects and the interface are not darkened. Direct3D 9 / 9Ex, shader model 3.
+Off unless `[AmbientOcclusion] Enabled=1`. Keys and troubleshooting: `Engine/Source/WXLModules/SSAO/README.md` and the example ini.
+
 ### Spell area indicators (`wxl_spellarea`)
 
 Colored, terrain-hugging circles, cones and lines for the area of a spell while it is cast, channeled, or lies on the ground (Blizzard,
