@@ -1,0 +1,200 @@
+diff --git a/Engine/Source/Services/Texture.cpp b/Engine/Source/Services/Texture.cpp
+index ee4a3f1..335ddfd 100644
+--- a/Engine/Source/Services/Texture.cpp
++++ b/Engine/Source/Services/Texture.cpp
+@@ -1,4 +1,6 @@
+ #include <cstddef>
++#include "Engine/Source/WXL/Ini.h"
++#include <unordered_map>
+ #include <cstdint>
+ #include <cstring>
+ #include "Engine/Source/BlizzardCore/SFile2-Core.h"
+@@ -1922,6 +1924,100 @@ int32_t PumpBlpTextureAsync(CTexture* texture, void* data, size_t dataSize) {
+     return 1;
+ }
+ 
++// WXL: see Texture.h. Main (render) thread, like every caller of PumpBlpTextureAsync.
++CGxTex* TextureGetGxTexOrReload(CTexture* texture) {
++    CGxTex* gxTex = TextureGetGxTex(texture, 0, nullptr);
++
++    if (gxTex || !texture) {
++        return gxTex;
++    }
++
++    struct Stuck {
++        char name[260];
++        uint32_t since;
++        int32_t attempts;
++    };
++
++    static std::unordered_map<CTexture*, Stuck> s_stuck;
++    static uint32_t s_generation = ~0u;
++    static bool s_enabled = true;
++
++    if (wxl::ini::Generation() != s_generation) {
++        s_generation = wxl::ini::Generation();
++        s_enabled = wxl::ini::GetBool("Textures", "ReloadUnready", true);
++        s_stuck.clear();    // saving the ini tries the given-up ones again
++    }
++
++    if (!s_enabled) {
++        return nullptr;
++    }
++
++    const uint32_t now = OsGetAsyncTimeMs();
++    Stuck& stuck = s_stuck[texture];
++
++    if (SStrCmpI(stuck.name, texture->m_filename, 260) || !stuck.since) {    // new, or a reused address
++        SStrCopy(stuck.name, texture->m_filename, 260);
++        stuck.since = now | 1;
++        stuck.attempts = 0;
++    }
++
++    // The queue gets two seconds; then up to three direct reads, two seconds apart.
++    if (stuck.attempts >= 3 || now - stuck.since < 2000) {
++        return nullptr;
++    }
++
++    stuck.since = now | 1;
++    stuck.attempts++;
++
++    char path[260];
++    SStrCopy(path, texture->m_filename, 260);
++
++    if (!OsPathFindExtensionWithDot(path) || SStrCmpI(OsPathFindExtensionWithDot(path), ".blp", 260)) {
++        SStrPack(path, ".blp", 260);
++    }
++
++    const CAsyncObject* object = texture->m_asyncObject;
++    const char* state = !object ? "no read pending (the load was dropped)"
++        : !object->m_buffer ? "waiting for room in the read buffer"
++        : object->m_isProcessed ? "read, not handed over" : "queued for reading";
++
++    wxl::LogCat("TEXTURE", "'%s' still not ready: %s; read buffer %u of %u bytes in use. Reading it directly (try %d)",
++                path, state, s_asyncLoadBufferUsed, 0x400000u, stuck.attempts);
++
++    SFileImpl* file = nullptr;
++
++    if (!SFile::OpenEx(nullptr, path, (texture->m_flags >> 1) & 1, &file) || !file) {
++        wxl::LogCat("TEXTURE", "'%s' cannot be opened: not in the archives or the loose files under this name", path);
++        return nullptr;
++    }
++
++    const uint32_t size = SFileGetFileSize(file, nullptr);
++
++    if (size && size < 64u * 1024 * 1024) {
++        std::vector<uint8_t> data(size);
++
++        if (!SFileReadFile(file, data.data(), size, nullptr, nullptr, 0)) {
++            wxl::LogCat("TEXTURE", "'%s' opens but cannot be read (%u bytes)", path, size);
++        } else if (PumpBlpTextureAsync(texture, data.data(), data.size())) {
++            wxl::LogCat("TEXTURE", "'%s' loaded directly", path);
++        } else {
++            wxl::LogCat("TEXTURE", "'%s' was read but is not a usable BLP", path);
++        }
++    } else {
++        wxl::LogCat("TEXTURE", "'%s' has an impossible size (%u bytes)", path, size);
++    }
++
++    SFileCloseFile(file);
++
++    gxTex = TextureGetGxTex(texture, 0, nullptr);
++
++    if (gxTex) {
++        s_stuck.erase(texture);
++    }
++
++    return gxTex;
++}
++
+ // VERIFY: 85a7ce70 manual
+ // OFFSET: 0x004B7E80
+ void AsyncTextureSuccessCallback(CTexture* texture) {
+diff --git a/Engine/Source/Services/Texture.h b/Engine/Source/Services/Texture.h
+index 6706d6d..ac6b5d6 100644
+--- a/Engine/Source/Services/Texture.h
++++ b/Engine/Source/Services/Texture.h
+@@ -147,6 +147,9 @@ void TextureFreeMippedImg(MipBits* bits);
+ void TextureFreeMippedImg(MipBits* bits, PIXEL_FORMAT format, uint32_t width, uint32_t height);
+ void TextureGenerateMips(uint32_t width, uint32_t height, uint32_t firstLevel, uint32_t levelCount, MipBits* images);
+ CGxTex* TextureGetGxTex(CTexture* texture, int32_t wait, CStatus* status);
++// WXL: TextureGetGxTex without waiting, for draws that skip a surface whose texture is not ready. A texture that stays
++// that way is read directly from its file, past the async queue, and the reason is written to WXL.log.
++CGxTex* TextureGetGxTexOrReload(CTexture* texture);
+ int32_t TextureGetAtlasOffsetAndScale(CTexture* texture, C2Vector& offset, float& scale);
+ uint32_t TextureGetBytesPerBlock(PIXEL_FORMAT format);
+ int32_t TextureGetDimensions(CTexture* texture, uint32_t* width, uint32_t* height, int32_t wait);
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+index ed96d7b..b38a0fe 100644
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -471,6 +471,11 @@ MaxDistance=250
+ ; 1 = show the occlusion alone
+ Debug=0
+ 
++[Textures]
++; a building (WMO) texture that is still not loaded after two seconds is read directly from its file; why is written to
++; WXL.log, tag TEXTURE. 0 = off, 1 = on (also when this section is missing). Saving this file tries failed ones again.
++ReloadUnready=1
++
+ [Atmosphere]
+ Enabled=0
+ Log=0
+diff --git a/WoW/Source/WorldClient/MapObj.cpp b/WoW/Source/WorldClient/MapObj.cpp
+index 70a855a..fa777a7 100644
+--- a/WoW/Source/WorldClient/MapObj.cpp
++++ b/WoW/Source/WorldClient/MapObj.cpp
+@@ -978,7 +978,7 @@ void CMapObj::UnifiedRender(CMapObjGroup* group, uint32_t index) {
+         }
+ 
+         CTexture* texture = material.Textures()[0];
+-        CGxTex* gxTex0 = TextureGetGxTex(texture, 0, nullptr);
++        CGxTex* gxTex0 = TextureGetGxTexOrReload(texture);
+ 
+         if (!gxTex0) {
+             if (!defaultTex) {
+@@ -991,7 +991,7 @@ void CMapObj::UnifiedRender(CMapObjGroup* group, uint32_t index) {
+         CGxTex* gxTex1 = nullptr;
+ 
+         if (material.Textures()[1]) {
+-            gxTex1 = TextureGetGxTex(material.Textures()[1], 0, nullptr);
++            gxTex1 = TextureGetGxTexOrReload(material.Textures()[1]);
+ 
+             if (!gxTex1) {
+                 if (!defaultTex) {
+@@ -1441,7 +1441,7 @@ void CMapObj::ExteriorRender(CMapObjGroup* group, uint32_t index) {
+         batch.m_flags |= 0xF0;
+         SMOMaterial& material = this->m_materialList[batch.m_texture];
+         CTexture* texture = material.Textures()[0];
+-        CGxTex* gxTex0 = TextureGetGxTex(texture, 0, nullptr);
++        CGxTex* gxTex0 = TextureGetGxTexOrReload(texture);
+ 
+         if (!gxTex0) {
+             if (!defaultTex) {
+@@ -1454,7 +1454,7 @@ void CMapObj::ExteriorRender(CMapObjGroup* group, uint32_t index) {
+         CGxTex* gxTex1 = defaultTex;
+ 
+         if (material.Textures()[1]) {
+-            gxTex1 = TextureGetGxTex(material.Textures()[1], 0, nullptr);
++            gxTex1 = TextureGetGxTexOrReload(material.Textures()[1]);
+ 
+             if (!gxTex1) {
+                 if (!defaultTex) {
+@@ -1560,7 +1560,7 @@ void CMapObj::InteriorRender(CMapObjGroup* group, uint32_t index) {
+         batch.m_flags |= 0xF0;
+         SMOMaterial& material = this->m_materialList[batch.m_texture];
+         CTexture* texture = material.Textures()[0];
+-        CGxTex* gxTex0 = TextureGetGxTex(texture, 0, nullptr);
++        CGxTex* gxTex0 = TextureGetGxTexOrReload(texture);
+ 
+         if (!gxTex0) {
+             if (!defaultTex) {
+@@ -1573,7 +1573,7 @@ void CMapObj::InteriorRender(CMapObjGroup* group, uint32_t index) {
+         CGxTex* gxTex1 = nullptr;
+ 
+         if (material.Textures()[1]) {
+-            gxTex1 = TextureGetGxTex(material.Textures()[1], 0, nullptr);
++            gxTex1 = TextureGetGxTexOrReload(material.Textures()[1]);
+ 
+             if (!gxTex1) {
+                 if (!defaultTex) {

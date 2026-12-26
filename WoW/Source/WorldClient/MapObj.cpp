@@ -1,5 +1,9 @@
 #include "MapObj.h"
 #include "Engine/Source/WXL/Culling.h"
+#include "Engine/Source/WXL/Log.h"
+#include <cstdio>
+#include <set>
+#include <string>
 #include <cstdlib>
 #include <malloc.h>
 #include <new>
@@ -918,6 +922,47 @@ void CMapObj::AddInteriorPortalView(SMOPortal* portal, SMOPortalRef* ref, SPorta
     ext->m_flags |= 0x8;
 }
 
+// WXL: [Culling] TraceWmo: one line for each batch of a traced building and each state it is seen in, so a surface that
+// does not show can be told apart: never reached, off screen, without a texture, or submitted to the device.
+static void WxlTraceBatch(CMapObj* mapObj, CMapObjGroup* group, const char* path, uint32_t index, SMOBatch& batch) {
+    if (!wxl::culling::TraceWmoWanted(mapObj->m_wmoName)) {
+        return;
+    }
+
+    SMOMaterial& material = mapObj->m_materialList[batch.m_texture];
+    CTexture* texture = material.Textures()[0];
+    CGxTex* gxTex = texture ? TextureGetGxTex(texture, 0, nullptr) : nullptr;
+    const char* state = CMapObj::CullBatch(&batch) ? "OFF SCREEN" : !texture ? "NO TEXTURE OBJECT"
+        : !gxTex ? "TEXTURE NOT READY" : "submitted";
+
+    static std::set<std::string> s_seen;
+    char key[400];
+    snprintf(key, sizeof(key), "%s group %u %s batch %u material %u: %s", mapObj->m_wmoName, group->m_wmoGroupId, path,
+             index, batch.m_texture, state);
+
+    if (s_seen.size() > 2000 || !s_seen.insert(key).second) {
+        return;
+    }
+
+    wxl::LogCat("WMOTRACE", "%s | blend %u shader %u flags 0x%X | '%s'", key, material.m_blendMode, material.m_shader,
+                material.m_flags, texture ? texture->m_filename : "");
+
+    if (!gxTex) {
+        return;
+    }
+
+    CGxTexParms parms;
+    GxTexParameters(gxTex, parms);
+
+    // The file as the client finds it, which may not be the one that was looked at on disk.
+    uint8_t header[20] = {};
+    const uint32_t size = TextureReadFileHeader(texture, header, sizeof(header));
+
+    wxl::LogCat("WMOTRACE", "    gpu %ux%u format %d, alpha bits %u | file %u bytes, encoding %u alphaDepth %u alphaType %u",
+                static_cast<uint32_t>(parms.m_width), static_cast<uint32_t>(parms.m_height),
+                static_cast<int32_t>(parms.m_format), texture->m_alphaBits, size, header[8], header[9], header[10]);
+}
+
 // VERIFY: 8052ccf3 manual
 // OFFSET: 0x007A9380
 void CMapObj::UnifiedRender(CMapObjGroup* group, uint32_t index) {
@@ -962,6 +1007,8 @@ void CMapObj::UnifiedRender(CMapObjGroup* group, uint32_t index) {
             continue;
         }
 
+        WxlTraceBatch(this, group, "unified", i, batch);
+
         if ((batch.m_flags & 0xF0) || CMapObj::CullBatch(&batch)) {
             continue;
         }
@@ -978,7 +1025,7 @@ void CMapObj::UnifiedRender(CMapObjGroup* group, uint32_t index) {
         }
 
         CTexture* texture = material.Textures()[0];
-        CGxTex* gxTex0 = TextureGetGxTex(texture, 0, nullptr);
+        CGxTex* gxTex0 = TextureGetGxTexOrReload(texture);
 
         if (!gxTex0) {
             if (!defaultTex) {
@@ -991,7 +1038,7 @@ void CMapObj::UnifiedRender(CMapObjGroup* group, uint32_t index) {
         CGxTex* gxTex1 = nullptr;
 
         if (material.Textures()[1]) {
-            gxTex1 = TextureGetGxTex(material.Textures()[1], 0, nullptr);
+            gxTex1 = TextureGetGxTexOrReload(material.Textures()[1]);
 
             if (!gxTex1) {
                 if (!defaultTex) {
@@ -1434,6 +1481,8 @@ void CMapObj::ExteriorRender(CMapObjGroup* group, uint32_t index) {
             batch.m_flags &= 0xF;
         }
 
+        WxlTraceBatch(this, group, "exterior", i, batch);
+
         if ((batch.m_flags & 0xF0) || CMapObj::CullBatch(&batch)) {
             continue;
         }
@@ -1441,7 +1490,7 @@ void CMapObj::ExteriorRender(CMapObjGroup* group, uint32_t index) {
         batch.m_flags |= 0xF0;
         SMOMaterial& material = this->m_materialList[batch.m_texture];
         CTexture* texture = material.Textures()[0];
-        CGxTex* gxTex0 = TextureGetGxTex(texture, 0, nullptr);
+        CGxTex* gxTex0 = TextureGetGxTexOrReload(texture);
 
         if (!gxTex0) {
             if (!defaultTex) {
@@ -1454,7 +1503,7 @@ void CMapObj::ExteriorRender(CMapObjGroup* group, uint32_t index) {
         CGxTex* gxTex1 = defaultTex;
 
         if (material.Textures()[1]) {
-            gxTex1 = TextureGetGxTex(material.Textures()[1], 0, nullptr);
+            gxTex1 = TextureGetGxTexOrReload(material.Textures()[1]);
 
             if (!gxTex1) {
                 if (!defaultTex) {
@@ -1553,6 +1602,8 @@ void CMapObj::InteriorRender(CMapObjGroup* group, uint32_t index) {
             batch.m_flags &= 0xF;
         }
 
+        WxlTraceBatch(this, group, "interior", i, batch);
+
         if ((batch.m_flags & 0xF0) || CMapObj::CullBatch(&batch)) {
             continue;
         }
@@ -1560,7 +1611,7 @@ void CMapObj::InteriorRender(CMapObjGroup* group, uint32_t index) {
         batch.m_flags |= 0xF0;
         SMOMaterial& material = this->m_materialList[batch.m_texture];
         CTexture* texture = material.Textures()[0];
-        CGxTex* gxTex0 = TextureGetGxTex(texture, 0, nullptr);
+        CGxTex* gxTex0 = TextureGetGxTexOrReload(texture);
 
         if (!gxTex0) {
             if (!defaultTex) {
@@ -1573,7 +1624,7 @@ void CMapObj::InteriorRender(CMapObjGroup* group, uint32_t index) {
         CGxTex* gxTex1 = nullptr;
 
         if (material.Textures()[1]) {
-            gxTex1 = TextureGetGxTex(material.Textures()[1], 0, nullptr);
+            gxTex1 = TextureGetGxTexOrReload(material.Textures()[1]);
 
             if (!gxTex1) {
                 if (!defaultTex) {

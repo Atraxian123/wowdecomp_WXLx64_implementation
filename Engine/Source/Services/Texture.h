@@ -147,6 +147,11 @@ void TextureFreeMippedImg(MipBits* bits);
 void TextureFreeMippedImg(MipBits* bits, PIXEL_FORMAT format, uint32_t width, uint32_t height);
 void TextureGenerateMips(uint32_t width, uint32_t height, uint32_t firstLevel, uint32_t levelCount, MipBits* images);
 CGxTex* TextureGetGxTex(CTexture* texture, int32_t wait, CStatus* status);
+// WXL: TextureGetGxTex without waiting, for draws that skip a surface whose texture is not ready. A texture that stays
+// that way is read directly from its file, past the async queue, and the reason is written to WXL.log.
+CGxTex* TextureGetGxTexOrReload(CTexture* texture);
+// WXL: size of the texture's .blp as the client's file system finds it (0: cannot be opened), its first bytes in header.
+uint32_t TextureReadFileHeader(CTexture* texture, void* header, uint32_t headerSize);
 int32_t TextureGetAtlasOffsetAndScale(CTexture* texture, C2Vector& offset, float& scale);
 uint32_t TextureGetBytesPerBlock(PIXEL_FORMAT format);
 int32_t TextureGetDimensions(CTexture* texture, uint32_t* width, uint32_t* height, int32_t wait);

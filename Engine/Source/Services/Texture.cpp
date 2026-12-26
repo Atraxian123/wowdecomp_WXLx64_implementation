@@ -1,4 +1,6 @@
 #include <cstddef>
+#include "Engine/Source/WXL/Ini.h"
+#include <unordered_map>
 #include <cstdint>
 #include <cstring>
 #include "Engine/Source/BlizzardCore/SFile2-Core.h"
@@ -1920,6 +1922,125 @@ int32_t PumpBlpTextureAsync(CTexture* texture, void* data, size_t dataSize) {
     s_pumping = 0;
 
     return 1;
+}
+
+// WXL: see Texture.h.
+uint32_t TextureReadFileHeader(CTexture* texture, void* header, uint32_t headerSize) {
+    char path[260];
+    SStrCopy(path, texture->m_filename, 260);
+
+    if (!OsPathFindExtensionWithDot(path) || SStrCmpI(OsPathFindExtensionWithDot(path), ".blp", 260)) {
+        SStrPack(path, ".blp", 260);
+    }
+
+    SFileImpl* file = nullptr;
+
+    if (!SFile::OpenEx(nullptr, path, (texture->m_flags >> 1) & 1, &file) || !file) {
+        return 0;
+    }
+
+    const uint32_t size = SFileGetFileSize(file, nullptr);
+
+    if (size >= headerSize) {
+        SFileReadFile(file, header, headerSize, nullptr, nullptr, 0);
+    }
+
+    SFileCloseFile(file);
+    return size;
+}
+
+// WXL: see Texture.h. Main (render) thread, like every caller of PumpBlpTextureAsync.
+CGxTex* TextureGetGxTexOrReload(CTexture* texture) {
+    CGxTex* gxTex = TextureGetGxTex(texture, 0, nullptr);
+
+    if (gxTex || !texture) {
+        return gxTex;
+    }
+
+    struct Stuck {
+        char name[260];
+        uint32_t since;
+        int32_t attempts;
+    };
+
+    static std::unordered_map<CTexture*, Stuck> s_stuck;
+    static uint32_t s_generation = ~0u;
+    static bool s_enabled = true;
+
+    if (wxl::ini::Generation() != s_generation) {
+        s_generation = wxl::ini::Generation();
+        s_enabled = wxl::ini::GetBool("Textures", "ReloadUnready", true);
+        s_stuck.clear();    // saving the ini tries the given-up ones again
+    }
+
+    if (!s_enabled) {
+        return nullptr;
+    }
+
+    const uint32_t now = OsGetAsyncTimeMs();
+    Stuck& stuck = s_stuck[texture];
+
+    if (SStrCmpI(stuck.name, texture->m_filename, 260) || !stuck.since) {    // new, or a reused address
+        SStrCopy(stuck.name, texture->m_filename, 260);
+        stuck.since = now | 1;
+        stuck.attempts = 0;
+    }
+
+    // The queue gets two seconds; then up to three direct reads, two seconds apart.
+    if (stuck.attempts >= 3 || now - stuck.since < 2000) {
+        return nullptr;
+    }
+
+    stuck.since = now | 1;
+    stuck.attempts++;
+
+    char path[260];
+    SStrCopy(path, texture->m_filename, 260);
+
+    if (!OsPathFindExtensionWithDot(path) || SStrCmpI(OsPathFindExtensionWithDot(path), ".blp", 260)) {
+        SStrPack(path, ".blp", 260);
+    }
+
+    const CAsyncObject* object = texture->m_asyncObject;
+    const char* state = !object ? "no read pending (the load was dropped)"
+        : !object->m_buffer ? "waiting for room in the read buffer"
+        : object->m_isProcessed ? "read, not handed over" : "queued for reading";
+
+    wxl::LogCat("TEXTURE", "'%s' still not ready: %s; read buffer %u of %u bytes in use. Reading it directly (try %d)",
+                path, state, s_asyncLoadBufferUsed, 0x400000u, stuck.attempts);
+
+    SFileImpl* file = nullptr;
+
+    if (!SFile::OpenEx(nullptr, path, (texture->m_flags >> 1) & 1, &file) || !file) {
+        wxl::LogCat("TEXTURE", "'%s' cannot be opened: not in the archives or the loose files under this name", path);
+        return nullptr;
+    }
+
+    const uint32_t size = SFileGetFileSize(file, nullptr);
+
+    if (size && size < 64u * 1024 * 1024) {
+        std::vector<uint8_t> data(size);
+
+        if (!SFileReadFile(file, data.data(), size, nullptr, nullptr, 0)) {
+            wxl::LogCat("TEXTURE", "'%s' opens but cannot be read (%u bytes)", path, size);
+        } else if (PumpBlpTextureAsync(texture, data.data(), data.size())) {
+            wxl::LogCat("TEXTURE", "'%s' loaded directly", path);
+        } else {
+            wxl::LogCat("TEXTURE", "'%s' was read but is not a usable BLP", path);
+        }
+    } else {
+        wxl::LogCat("TEXTURE", "'%s' has an impossible size (%u bytes)", path, size);
+    }
+
+    SFileCloseFile(file);
+
+    gxTex = TextureGetGxTex(texture, 0, nullptr);
+
+    if (gxTex) {
+        s_stuck.erase(texture);
+    }
+
+    return gxTex;
 }
 
 // VERIFY: 85a7ce70 manual
