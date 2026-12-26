@@ -168,6 +168,11 @@ typedef struct WxlWorldOpaqueDoneArgs
     const float* projection;
     float        minZ, maxZ;
     float        viewLeft, viewTop, viewRight, viewBottom;
+    /* The frame's point lights in view space, 8 floats each: x, y, z, radius, r, g, b, unused. replaced is
+     * written by a subscriber: 1 when it has drawn them, so the client stops lighting with them itself. */
+    const float* lights;
+    uint32_t     lightCount;
+    uint32_t*    replaced;
 } WxlWorldOpaqueDoneArgs;
 
 /* ---- files ------------------------------------------------------------------------------------ */

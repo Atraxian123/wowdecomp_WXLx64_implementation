@@ -1,0 +1,146 @@
+diff -ruN pre/Engine/Source/Model2/M2ExtraLights.cpp cur/Engine/Source/Model2/M2ExtraLights.cpp
+--- a/Engine/Source/Model2/M2ExtraLights.cpp	2026-12-26 17:16:00.146453935 +0000
++++ b/Engine/Source/Model2/M2ExtraLights.cpp	2026-12-26 17:16:00.213416999 +0000
+@@ -48,6 +48,7 @@
+         bool enabled = false;
+         bool additiveOnly = true;
+         bool log = false;
++        float distance = 0.0f;     // 0: every loaded model
+         float intensity = 1.0f;
+         float radius = 1.0f;
+         float flicker = 0.15f;
+@@ -70,6 +71,7 @@
+         s.enabled = wxl::ini::GetBool("LocalLights", "Enabled", false);
+         s.additiveOnly = wxl::ini::GetBool("LocalLights", "AdditiveOnly", true);
+         s.log = wxl::ini::GetBool("LocalLights", "Log", false);
++        s.distance = std::max(wxl::ini::GetFloat("LocalLights", "Distance", 0.0f), 0.0f);
+         s.intensity = std::clamp(wxl::ini::GetFloat("LocalLights", "Intensity", 1.0f), 0.0f, 8.0f);
+         s.radius = std::clamp(wxl::ini::GetFloat("LocalLights", "Radius", 1.0f), 0.1f, 4.0f);
+         s.flicker = std::clamp(wxl::ini::GetFloat("LocalLights", "Flicker", 0.15f), 0.0f, 1.0f);
+@@ -220,28 +222,64 @@
+             wxl::LogCat("LIGHTS", "%s: %u glowing emitters", model->m_shared->m_fileName, static_cast<unsigned>(out.size()));
+         }
+     }
++
++    // Models with nothing to glow are remembered too, so each is examined once per reload.
++    Entry& Prepare(State& s, CM2Model* model) {
++        Entry& e = s.models[model];
++
++        if (e.version != s.version) {
++            e.version = s.version;
++            e.sources.clear();
++            e.light.reset();
++            FindSources(s, model, e.sources);
++
++            if (!e.sources.empty()) {
++                e.light = std::make_unique<CM2Light>();
++                e.light->Initialize(model->m_scene);
++            }
++        }
++
++        return e;
++    }
+ }
+ 
+-void M2ExtraLights::Update(CM2Model* model) {
++// The client only animates a model that is in view (or within 10 yards), and lights are updated by animating. So
++// every loaded model that gives light is put back on the animation list, wherever the camera points.
++void M2ExtraLights::KeepAnimating(CM2Scene* scene, const C3Vector& cameraPos) {
+     State& s = GetState();
+     Refresh(s);
+ 
+-    if (!s.enabled || !model->m_scene) return;
++    if (!s.enabled) return;
+ 
+-    // Models with nothing to glow are remembered too, so each is examined once per reload.
+-    Entry& e = s.models[model];
++    for (CM2Model* model = scene->m_modelList; model; model = model->m_sceneNext) {
++        if (!(model->m_fFlags & 1)) continue;          // still loading
++
++        CM2Model* root = model;
++        while (root->m_attachParent) root = root->m_attachParent;
+ 
+-    if (e.version != s.version) {
+-        e.version = s.version;
+-        e.sources.clear();
+-        e.light.reset();
+-        FindSources(s, model, e.sources);
+-
+-        if (!e.sources.empty()) {
+-            e.light = std::make_unique<CM2Light>();
+-            e.light->Initialize(model->m_scene);
++        if (!(root->m_fFlags & 0x8000)) continue;      // never placed in the world
++
++        if (s.distance > 0.0f) {
++            const float x = root->m_worldTransform.d0 - cameraPos.x;
++            const float y = root->m_worldTransform.d1 - cameraPos.y;
++            const float z = root->m_worldTransform.d2 - cameraPos.z;
++            if (x * x + y * y + z * z > s.distance * s.distance) continue;
++        }
++
++        // Own light records are lit by the client; the others by their particles.
++        if (model->m_shared->m_data->m_lights.m_count || !Prepare(s, model).sources.empty()) {
++            root->SetAnimating(1);
+         }
+     }
++}
++
++void M2ExtraLights::Update(CM2Model* model) {
++    State& s = GetState();
++    Refresh(s);
++
++    if (!s.enabled || !model->m_scene) return;
++
++    Entry& e = Prepare(s, model);
+ 
+     if (e.sources.empty()) return;
+ 
+diff -ruN pre/Engine/Source/Model2/M2ExtraLights.h cur/Engine/Source/Model2/M2ExtraLights.h
+--- a/Engine/Source/Model2/M2ExtraLights.h	2026-12-26 17:16:00.146445652 +0000
++++ b/Engine/Source/Model2/M2ExtraLights.h	2026-12-26 17:16:00.213722485 +0000
+@@ -1,11 +1,14 @@
+ #ifndef ENGINE_SOURCE_MODEL2_M2EXTRALIGHTS_H
+ #define ENGINE_SOURCE_MODEL2_M2EXTRALIGHTS_H
+ 
++class C3Vector;
+ class CM2Model;
++class CM2Scene;
+ 
+ // WXL: point lights for models that have none of their own, taken from their glowing particle emitters.
+ // [LocalLights] in WXLSetup.ini. Main (render) thread only.
+ namespace M2ExtraLights {
++    void KeepAnimating(CM2Scene* scene, const C3Vector& cameraPos);   // each frame, before models animate
+     void Update(CM2Model* model);   // every frame the model is animated
+     void Remove(CM2Model* model);   // the model leaves its scene or is destroyed
+ }
+diff -ruN pre/Engine/Source/Model2/M2Scene.cpp cur/Engine/Source/Model2/M2Scene.cpp
+--- a/Engine/Source/Model2/M2Scene.cpp	2026-12-26 17:16:00.146291066 +0000
++++ b/Engine/Source/Model2/M2Scene.cpp	2026-12-26 17:16:00.214241875 +0000
+@@ -6,6 +6,7 @@
+ #include <xmmintrin.h>
+ #include "Engine/Source/Model2/ModernM2/ModernM2.h"
+ #include "Engine/Source/Model2/M2Scene.h"
++#include "Engine/Source/Model2/M2ExtraLights.h"
+ #include "Engine/Source/Base/ObjectAlloc.h"
+ #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
+ #include "Engine/Source/Model2/M2Cache.h"
+@@ -1711,6 +1712,8 @@
+ int32_t CM2Scene::Animate(const C3Vector& cameraPos) {
+     this->m_frameStamp++;
+ 
++    M2ExtraLights::KeepAnimating(this, cameraPos);
++
+     uint32_t optFlags = this->m_cache->m_flags & 0xE000;
+ 
+     if (CM2Scene::s_optFlags != optFlags) {
+diff -ruN "a/Example config files/WXLSetup.ini" "b/Example config files/WXLSetup.ini"
+--- "a/Example config files/WXLSetup.ini"	2026-12-26 17:16:00.164108076 +0000
++++ "b/Example config files/WXLSetup.ini"	2026-12-26 17:16:00.214495203 +0000
+@@ -429,6 +429,7 @@
+ Radius=1.0
+ Flicker=0.15
+ AdditiveOnly=1
++Distance=0
+ Log=0
+ 
+ [ViewDistance]

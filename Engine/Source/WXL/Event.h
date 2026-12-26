@@ -112,7 +112,8 @@ namespace wxl::events
      *        passes the glue scene's projection, whose camera is not in the world camera globals.
      */
     struct WorldOpaqueDoneArgs { void* device; const float* projection; float minZ, maxZ;
-                                 float viewLeft, viewTop, viewRight, viewBottom; };
+                                 float viewLeft, viewTop, viewRight, viewBottom;
+                                 const float* lights; uint32_t lightCount; uint32_t* replaced; };
     struct WorldRenderEndArgs { void* device; void* superSampleSource; float ssaaFactor; void* depthSource; const float* proj;
                                 float viewLeft, viewTop, viewRight, viewBottom; /* the world's rectangle, 0..1, y down */ };
     /**

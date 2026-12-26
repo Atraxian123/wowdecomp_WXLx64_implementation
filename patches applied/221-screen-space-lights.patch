@@ -1,0 +1,546 @@
+
+--- a/CMakeLists.txt	2026-12-26 17:35:57.119429008 +0000
++++ b/CMakeLists.txt	2026-12-26 17:35:57.458470708 +0000
+@@ -92,6 +92,7 @@
+ add_subdirectory(Engine/Source/WXLModules/Outline)
+ add_subdirectory(Engine/Source/WXLModules/Bloom)
+ add_subdirectory(Engine/Source/WXLModules/SSAO)
++add_subdirectory(Engine/Source/WXLModules/ScreenLights)
+ add_subdirectory(Engine/Source/WXLModules/Vibrance)
+ add_subdirectory(Engine/Source/WXLModules/Ghost)
+ add_subdirectory(Engine/Source/WXLModules/SpellArea)
+
+--- a/Engine/Source/Model2/M2Light.cpp	2026-12-26 17:35:57.132335020 +0000
++++ b/Engine/Source/Model2/M2Light.cpp	2026-12-26 17:35:57.459441683 +0000
+@@ -213,6 +213,8 @@
+ 
+ // VERIFY: 7d1db3b8 manual
+ // OFFSET: 0x00834F60
++CM2Scene* CM2Lighting::s_screenLit = nullptr;
++
+ void CM2Lighting::AddLight(CM2Light* light) {
+     if (!light->m_visible) {
+         return;
+@@ -225,6 +227,11 @@
+         return;
+     }
+ 
++    // WXL: a screen-space module draws this light; lighting with it here as well would double it.
++    if (light->m_scene && light->m_scene == CM2Lighting::s_screenLit) {
++        return;
++    }
++
+     float dz = light->m_pos.z - this->m_sphere4.c.z;
+     float dy = light->m_pos.y - this->m_sphere4.c.y;
+     float dx = light->m_pos.x - this->m_sphere4.c.x;
+
+--- a/Engine/Source/Model2/M2Light.h	2026-12-26 17:35:57.132345397 +0000
++++ b/Engine/Source/Model2/M2Light.h	2026-12-26 17:35:57.459181351 +0000
+@@ -43,6 +43,9 @@
+ 
+ class CM2Lighting {
+     public:
++    // WXL: the scene whose point lights are drawn in screen space instead (null: none).
++    static CM2Scene* s_screenLit;
++
+     /* 0000 */ CM2Scene* m_scene;
+     /* 0004 */ CAaSphere m_sphere4;
+     /* 0014 */ uint32_t m_flags;
+
+--- a/Engine/Source/WXL/Event.h	2026-12-26 17:35:57.147821826 +0000
++++ b/Engine/Source/WXL/Event.h	2026-12-26 17:35:57.459026197 +0000
+@@ -112,7 +112,8 @@
+      *        passes the glue scene's projection, whose camera is not in the world camera globals.
+      */
+     struct WorldOpaqueDoneArgs { void* device; const float* projection; float minZ, maxZ;
+-                                 float viewLeft, viewTop, viewRight, viewBottom; };
++                                 float viewLeft, viewTop, viewRight, viewBottom;
++                                 const float* lights; uint32_t lightCount; uint32_t* replaced; };
+     struct WorldRenderEndArgs { void* device; void* superSampleSource; float ssaaFactor; void* depthSource; const float* proj;
+                                 float viewLeft, viewTop, viewRight, viewBottom; /* the world's rectangle, 0..1, y down */ };
+     /**
+
+--- a/Engine/Source/WXL/Sdk/wxl_api.h	2026-12-26 17:35:57.147707282 +0000
++++ b/Engine/Source/WXL/Sdk/wxl_api.h	2026-12-26 17:35:57.458837742 +0000
+@@ -168,6 +168,11 @@
+     const float* projection;
+     float        minZ, maxZ;
+     float        viewLeft, viewTop, viewRight, viewBottom;
++    /* The frame's point lights in view space, 8 floats each: x, y, z, radius, r, g, b, unused. replaced is
++     * written by a subscriber: 1 when it has drawn them, so the client stops lighting with them itself. */
++    const float* lights;
++    uint32_t     lightCount;
++    uint32_t*    replaced;
+ } WxlWorldOpaqueDoneArgs;
+ 
+ /* ---- files ------------------------------------------------------------------------------------ */
+
+--- a/Engine/Source/WXLApi/PostFxHost.cpp	2026-12-26 17:35:57.148124251 +0000
++++ b/Engine/Source/WXLApi/PostFxHost.cpp	2026-12-26 17:35:57.459685078 +0000
+@@ -8,6 +8,13 @@
+ #include "Engine/Source/Gx/CGxDeviceD3d9Ex/CGxDeviceD3d9Ex.h"
+ #include "Engine/Source/WXL/Event.h"
+ #include "Engine/Source/WXL/Hooks.h"
++#include "Engine/Source/Model2/M2Light.h"
++#include "Engine/Source/Model2/M2Scene.h"
++#include "WoW/Source/WorldClient/World.h"
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
+ 
+ namespace wxl::api::postfxhost
+ {
+@@ -28,6 +35,47 @@
+                 return nullptr;   // OpenGL and Vulkan: no Direct3D 9 device to hand over
+             }
+         }
++
++        struct ViewLight { float x, y, z, radius, r, g, b, pad; };
++
++        // Every point light stamped this frame, in view space, nearest first.
++        void GatherLights(CM2Scene* scene, std::vector<ViewLight>& out)
++        {
++            out.clear();
++            if (!scene || !scene->m_lightGrid)
++                return;
++
++            for (uint32_t cell = 0; cell < 64 * 64; ++cell)
++            {
++                for (CM2Light* light = scene->m_lightGrid[cell]; light; light = light->m_lightNext)
++                {
++                    if (!light->m_visible || light->m_stamp != scene->m_frameStamp)
++                        continue;
++
++                    const C3Vector p = light->m_pos * scene->m_view;
++
++                    // Radius: where the client's own falloff, 1 / (c + l d + q d^2), is down to 1/20.
++                    const float c = light->m_constantAttenuation - 20.0f, l = light->m_linearAttenuation,
++                                q = light->m_quadraticAttenuation;
++                    float radius = 0.0f;
++                    if (q > 0.00001f)
++                        radius = (-l + std::sqrt(std::max(l * l - 4.0f * q * c, 0.0f))) / (2.0f * q);
++                    else if (l > 0.00001f)
++                        radius = -c / l;
++                    radius = std::min(std::max(radius, 0.0f), 40.0f);
++
++                    const C3Vector& color = light->m_dirColor;
++                    if (radius <= 0.0f || (color.x <= 0.0f && color.y <= 0.0f && color.z <= 0.0f))
++                        continue;
++
++                    out.push_back({ p.x, p.y, p.z, radius, color.x, color.y, color.z, 0.0f });
++                }
++            }
++
++            std::sort(out.begin(), out.end(), [](const ViewLight& a, const ViewLight& b) {
++                return a.x * a.x + a.y * a.y + a.z * a.z < b.x * b.x + b.y * b.y + b.z * b.z;
++            });
++        }
+     }
+ 
+     void WorldSceneDone(float x0, float x1, float y0, float y1, bool toTexture)
+@@ -57,7 +105,16 @@
+         const float top = toTexture ? y0 : 1.0f - y1;
+         const float low = toTexture ? y1 : 1.0f - y0;
+ 
++        static std::vector<ViewLight> lights;
++        uint32_t replaced = 0;
++        GatherLights(World::s_m2Scene, lights);
++
+         wxl::events::EmitIfAny(wxl::events::Event::OnWorldOpaqueDone,
+-                               wxl::events::WorldOpaqueDoneArgs{ device, &projection.a0, minZ, maxZ, x0, top, x1, low });
++                               wxl::events::WorldOpaqueDoneArgs{ device, &projection.a0, minZ, maxZ, x0, top, x1, low,
++                                                                 lights.empty() ? nullptr : &lights[0].x,
++                                                                 static_cast<uint32_t>(lights.size()), &replaced });
++
++        // Takes effect from the next frame's terrain and models.
++        CM2Lighting::s_screenLit = replaced ? World::s_m2Scene : nullptr;
+     }
+ }
+
+--- a/Engine/Source/WXLModules/ScreenLights/CMakeLists.txt	1970-01-01 00:00:00.000000000 +0000
++++ b/Engine/Source/WXLModules/ScreenLights/CMakeLists.txt	2026-12-26 17:35:57.458313510 +0000
+@@ -0,0 +1,28 @@
++# WXL screen-space light module: wxl_screenlights.dll, loaded from <client folder>\WXL\Modules\ by the 64-bit client.
++# Built against Engine/Source/WXL/Sdk (wxl_api.h, wxl_module.hpp, wxl_d3d9_guard.hpp) and its own folder only. D3D9 comes
++# from the Windows SDK; the module does not link d3d9.lib or d3dcompiler (it uses the client's device and loads the
++# compiler at run time).
++if (NOT WOWDECOMP_ARCH_64)
++    message(STATUS "WXL modules are 64-bit only: wxl_screenlights is not built")
++    return()
++endif ()
++
++file(GLOB MODULE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
++# The depth copy is the ambient occlusion module's.
++list(APPEND MODULE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/../SSAO/DepthResolve.cpp")
++
++add_library(wxl_screenlights SHARED ${MODULE_SOURCES})
++
++target_include_directories(wxl_screenlights
++    PRIVATE
++        ${CMAKE_CURRENT_SOURCE_DIR}
++        ${CMAKE_SOURCE_DIR}/Engine/Source/WXL/Sdk
++        ${CMAKE_CURRENT_SOURCE_DIR}/../SSAO
++)
++
++set_target_properties(wxl_screenlights PROPERTIES
++    PREFIX ""
++    CXX_VISIBILITY_PRESET hidden
++    VISIBILITY_INLINES_HIDDEN ON
++    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_SOURCE_DIR}/bin/Win/WXL/Modules>"
++)
+
+--- a/Engine/Source/WXLModules/ScreenLights/Module.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/Engine/Source/WXLModules/ScreenLights/Module.cpp	2026-12-26 17:35:57.462469420 +0000
+@@ -0,0 +1,27 @@
++// The screen-space light module's entry points. See Engine/Source/WXL/Sdk/wxl_api.h.
++
++#include "wxl_module.hpp"
++
++#include <cstring>
++
++namespace wxl::screenlights
++{
++    bool Start(const WxlApi* api);   // ScreenLights.cpp
++}
++
++WXL_DEFINE_MODULE_ABI()
++
++WXL_MODULE_API int WxlModuleInit(const WxlApi* api, WxlModuleInfo* info)
++{
++    if (!api || api->abiVersion != WXL_ABI_VERSION || !WXL_API_HAS(api, iniStamp)) return 1;
++    wxl::module::Bind(api);
++    if (info)
++    {
++        std::strncpy(info->name, "screenlights", sizeof(info->name) - 1);
++        info->versionMajor = 1;
++        info->versionMinor = 0;
++    }
++    return wxl::screenlights::Start(api) ? 0 : 1;
++}
++
++WXL_MODULE_API void WxlModuleShutdown(void) {}
+
+--- a/Engine/Source/WXLModules/ScreenLights/ScreenLights.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/Engine/Source/WXLModules/ScreenLights/ScreenLights.cpp	2026-12-26 17:35:57.463328032 +0000
+@@ -0,0 +1,293 @@
++// Point lights drawn over the opaque world from its depth: per pixel, on terrain, buildings and models alike.
++// The frame is multiplied by (1 + light), so the colour already there stands in for the surface's own colour.
++// Settings are [ScreenLights] in WXLSetup.ini. No blur, no sharpening, no extra render targets.
++
++#include "wxl_module.hpp"
++#include "wxl_d3d9_guard.hpp"
++
++#include "DepthResolve.h"
++
++#include <d3d9.h>
++#include <d3dcompiler.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++
++namespace wxl::screenlights
++{
++    namespace
++    {
++        constexpr int kMaxLights = 32;
++
++        const char* kVertex = R"(
++struct V { float4 p : POSITION; float2 uv : TEXCOORD0; };
++V main(float3 p : POSITION, float2 uv : TEXCOORD0) { V o; o.p = float4(p, 1.0); o.uv = uv; return o; }
++)";
++
++        const char* kPixel = R"(
++sampler2D sDepth : register(s0);
++float4 cScale : register(c0);   // m00, m11, m20, m21
++float4 cZ     : register(c1);   // m22, m32, m23, m33
++float4 cMove  : register(c2);   // m30, m31
++float4 cRange : register(c3);   // viewport minZ, 1/(maxZ-minZ), sky threshold
++float4 cRect  : register(c4);   // the world's rectangle in the depth texture: origin, size
++float4 cTexel : register(c5);   // 1/width, 1/height, width, height
++float4 cSet   : register(c6);   // intensity, light count, max distance, debug
++float4 cLight[64] : register(c8);   // view position + radius, colour
++
++float2 Snap(float2 uv) { return (floor(uv * cTexel.zw) + 0.5) * cTexel.xy; }
++float Raw(float2 uv) { return tex2Dlod(sDepth, float4(uv, 0, 0)).r; }
++float3 ViewPos(float2 uv, float d) {
++  float nz = (d - cRange.x) * cRange.y;
++  float z = (cZ.y - nz * cZ.w) / (nz * cZ.z - cZ.x);
++  float w = z * cZ.z + cZ.w;
++  float2 local = (uv - cRect.xy) / cRect.zw;
++  float2 ndc = float2(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0);
++  return float3((ndc * w - z * cScale.zw - cMove.xy) / cScale.xy, z);
++}
++float3 At(float2 uv) { return ViewPos(uv, Raw(uv)); }
++
++float4 main(float2 uvIn : TEXCOORD0) : COLOR0 {
++  float2 uv = Snap(uvIn);
++  float d = Raw(uv);
++  if (d >= cRange.z) return float4(0, 0, 0, 0);                  // sky
++  float3 p = ViewPos(uv, d);
++  float2 tx = float2(cTexel.x, 0), ty = float2(0, cTexel.y);
++  float3 r = At(uv + tx) - p, l = p - At(uv - tx), b = At(uv + ty) - p, t = p - At(uv - ty);
++  float3 dx = abs(r.z) < abs(l.z) ? r : l;
++  float3 dy = abs(b.z) < abs(t.z) ? b : t;
++  float3 n = normalize(cross(dx, dy));
++  if (dot(n, p) > 0) n = -n;
++
++  float3 sum = 0;
++  [unroll] for (int i = 0; i < 32; i++) {
++    float4 at = cLight[i * 2];
++    float3 v = at.xyz - p;
++    float len2 = dot(v, v);
++    float reach = saturate(1.0 - len2 / max(at.w * at.w, 0.0001));  // 0 for unused slots
++    float facing = saturate((dot(n, v) * rsqrt(max(len2, 0.0001)) + 0.3) / 1.3);
++    sum += cLight[i * 2 + 1].rgb * (reach * reach * facing);
++  }
++  float fade = saturate((cSet.z - abs(p.z)) / (cSet.z * 0.25));
++  return float4(sum * cSet.x * fade, 1);
++}
++)";
++
++        struct Settings
++        {
++            bool  enabled = false, debug = false;
++            int   maxLights = kMaxLights;
++            float intensity = 1.0f, radius = 1.0f, maxDistance = 200.0f;
++        };
++
++        const WxlApi*           g_api = nullptr;
++        Settings                g_set;
++        uint64_t                g_stamp = 0;
++        IDirect3DDevice9*       g_device = nullptr;
++        IDirect3DVertexShader9* g_vs = nullptr;
++        IDirect3DPixelShader9*  g_ps = nullptr;
++        bool                    g_shaderFailed = false;
++        wxl::ssao::DepthResolve g_depth;
++
++        template <class T> void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
++
++        float IniFloat(const char* key, float def, float lo, float hi)
++        {
++            char text[64] = {};
++            if (!g_api->iniGetString("ScreenLights", key, text, sizeof(text)) || !text[0]) return def;
++            char* end = nullptr;
++            const float v = static_cast<float>(std::strtod(text, &end));
++            if (end == text || v != v) return def;
++            return std::min(std::max(v, lo), hi);
++        }
++
++        void ReadSettings()
++        {
++            Settings s;
++            s.enabled     = g_api->iniGetBool("ScreenLights", "Enabled", 0) != 0;
++            s.debug       = g_api->iniGetBool("ScreenLights", "Debug", 0) != 0;
++            s.maxLights   = std::min(std::max(g_api->iniGetInt("ScreenLights", "MaxLights", kMaxLights), 1), kMaxLights);
++            s.intensity   = IniFloat("Intensity", s.intensity, 0.0f, 8.0f);
++            s.radius      = IniFloat("Radius", s.radius, 0.1f, 4.0f);
++            s.maxDistance = IniFloat("MaxDistance", s.maxDistance, 20.0f, 2000.0f);
++            g_set = s;
++            wxl::LogCat("LIGHTS", "screen lights %s: up to %d, to %.0f yards", s.enabled ? "on" : "off", s.maxLights,
++                        s.maxDistance);
++        }
++
++        void ReleaseAll()
++        {
++            g_depth.Release();
++            SafeRelease(g_vs);
++            SafeRelease(g_ps);
++            g_shaderFailed = false;
++        }
++
++        bool EnsureShaders(IDirect3DDevice9* dev)
++        {
++            if (g_ps) return true;
++            if (g_shaderFailed) return false;
++
++            HMODULE m = LoadLibraryA("d3dcompiler_47.dll");
++            if (!m) m = LoadLibraryA("d3dcompiler_43.dll");
++            const auto compile = m ? reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(m, "D3DCompile"))) : nullptr;
++
++            auto build = [&](const char* source, const char* profile, ID3DBlob** blob) {
++                if (!compile) return false;
++                ID3DBlob* error = nullptr;
++                const HRESULT hr = compile(source, std::strlen(source), "screenlights", nullptr, nullptr, "main", profile,
++                                           0, 0, blob, &error);
++                if (FAILED(hr))
++                    wxl::LogCat("LIGHTS", "shader failed: %s", error ? static_cast<const char*>(error->GetBufferPointer()) : "no message");
++                SafeRelease(error);
++                return SUCCEEDED(hr) && *blob;
++            };
++
++            ID3DBlob* vs = nullptr;
++            ID3DBlob* ps = nullptr;
++            const bool ok = build(kVertex, "vs_3_0", &vs) && build(kPixel, "ps_3_0", &ps)
++                && SUCCEEDED(dev->CreateVertexShader(static_cast<const DWORD*>(vs->GetBufferPointer()), &g_vs))
++                && SUCCEEDED(dev->CreatePixelShader(static_cast<const DWORD*>(ps->GetBufferPointer()), &g_ps));
++            SafeRelease(vs);
++            SafeRelease(ps);
++            g_shaderFailed = !ok;
++            return ok;
++        }
++
++        // True when the lights were drawn.
++        bool Render(IDirect3DDevice9* dev, const WxlWorldOpaqueDoneArgs& a)
++        {
++            wxl::d3d9guard::ScopedDeviceState state(dev);
++            if (!state.Valid()) return false;
++
++            IDirect3DSurface9* frameRT = nullptr;
++            IDirect3DSurface9* frameDS = nullptr;
++            wxl::d3d9guard::QueryRenderTarget(dev, 0, frameRT);
++            wxl::d3d9guard::QueryDepthStencil(dev, frameDS);
++            D3DSURFACE_DESC frame{}, depth{};
++            auto done = [&](bool result) {
++                SafeRelease(frameRT);
++                SafeRelease(frameDS);
++                return result;
++            };
++            if (!frameRT || !frameDS || FAILED(frameRT->GetDesc(&frame)) || FAILED(frameDS->GetDesc(&depth))) return done(false);
++
++            auto pixel = [](float f, UINT size) {
++                return static_cast<float>(static_cast<int>(std::min(std::max(f, 0.0f), 1.0f) * size + 0.5f));
++            };
++            const float left = pixel(a.viewLeft, frame.Width), top = pixel(a.viewTop, frame.Height);
++            const float w = pixel(a.viewRight, frame.Width) - left, h = pixel(a.viewBottom, frame.Height) - top;
++            if (w < 16.0f || h < 16.0f || a.maxZ <= a.minZ) return done(false);
++
++            IDirect3DTexture9* depthTexture = g_depth.Acquire(dev, frameDS, depth);
++            if (!depthTexture) return done(false);
++
++            // The nearest lights that can touch something within MaxDistance.
++            float lights[kMaxLights * 8] = {};
++            int count = 0;
++            for (uint32_t i = 0; i < a.lightCount && count < g_set.maxLights; ++i)
++            {
++                const float* in = a.lights + 8 * i;
++                const float radius = in[3] * g_set.radius;
++                if (std::sqrt(in[0] * in[0] + in[1] * in[1] + in[2] * in[2]) - radius > g_set.maxDistance) continue;
++                std::memcpy(lights + 8 * count, in, 8 * sizeof(float));
++                lights[8 * count + 3] = radius;
++                ++count;
++            }
++
++            const float* m = a.projection;
++            const float tx = 1.0f / depth.Width, ty = 1.0f / depth.Height;
++            const float c[7][4] = {
++                { m[0], m[5], m[8], m[9] },
++                { m[10], m[14], m[11], m[15] },
++                { m[12], m[13], 0, 0 },
++                { a.minZ, 1.0f / (a.maxZ - a.minZ), a.maxZ - 0.000001f, 0 },
++                { left * tx, top * ty, w * tx, h * ty },
++                { tx, ty, static_cast<float>(depth.Width), static_cast<float>(depth.Height) },
++                { g_set.intensity, static_cast<float>(count), g_set.maxDistance, 0 },
++            };
++
++            static const struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] = {
++                { D3DRS_ZENABLE, 0 }, { D3DRS_ZWRITEENABLE, 0 }, { D3DRS_STENCILENABLE, 0 }, { D3DRS_ALPHATESTENABLE, 0 },
++                { D3DRS_SEPARATEALPHABLENDENABLE, 0 }, { D3DRS_BLENDOP, D3DBLENDOP_ADD }, { D3DRS_CULLMODE, D3DCULL_NONE },
++                { D3DRS_FILLMODE, D3DFILL_SOLID }, { D3DRS_SCISSORTESTENABLE, 0 }, { D3DRS_FOGENABLE, 0 },
++                { D3DRS_SRGBWRITEENABLE, 0 }, { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_WRAP0, 0 },
++                { D3DRS_COLORWRITEENABLE, 0x7 }, { D3DRS_MULTISAMPLEMASK, 0xFFFFFFFF },
++            };
++            for (const auto& s : kStates) dev->SetRenderState(s.state, s.value);
++            dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
++            dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
++            dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
++            dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
++            dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
++            dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, 0);
++
++            // frame = frame * light + frame. Debug shows the light alone.
++            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, g_set.debug ? 0 : 1);
++            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_DESTCOLOR);
++            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
++
++            dev->SetDepthStencilSurface(nullptr);   // it is about to be read
++            dev->SetTexture(0, depthTexture);
++            dev->SetStreamSourceFreq(0, 1);
++            dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
++            dev->SetVertexShader(g_vs);
++            dev->SetPixelShader(g_ps);
++            dev->SetPixelShaderConstantF(0, &c[0][0], 7);
++            dev->SetPixelShaderConstantF(8, lights, kMaxLights * 2);
++
++            D3DVIEWPORT9 world = { static_cast<DWORD>(left), static_cast<DWORD>(top), static_cast<DWORD>(w),
++                                   static_cast<DWORD>(h), 0.0f, 1.0f };
++            dev->SetViewport(&world);
++
++            const float x = 1.0f / w, y = 1.0f / h;     // D3D9's half-pixel rule
++            const float u0 = c[4][0], v0 = c[4][1], u1 = u0 + c[4][2], v1 = v0 + c[4][3];
++            const float q[4][5] = {
++                { -1.0f - x,  1.0f + y, 0.0f, u0, v0 }, { 1.0f - x,  1.0f + y, 0.0f, u1, v0 },
++                { -1.0f - x, -1.0f + y, 0.0f, u0, v1 }, { 1.0f - x, -1.0f + y, 0.0f, u1, v1 },
++            };
++            const bool drawn = count == 0 || SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(q[0])));
++
++            dev->SetTexture(0, nullptr);
++            dev->SetDepthStencilSurface(frameDS);
++            state.Restore();
++            return done(drawn);
++        }
++
++        void OnWorldOpaqueDone(void*, const void* args)
++        {
++            const auto& a = *static_cast<const WxlWorldOpaqueDoneArgs*>(args);
++
++            const uint64_t stamp = g_api->iniStamp();
++            if (stamp != g_stamp)
++            {
++                g_stamp = stamp;
++                ReadSettings();
++                if (!g_set.enabled) ReleaseAll();
++            }
++            if (!g_set.enabled) return;
++
++            auto* dev = static_cast<IDirect3DDevice9*>(a.device);
++            if (!dev || !a.projection || !a.replaced) return;
++            if (dev != g_device)
++            {
++                ReleaseAll();
++                g_device = dev;
++            }
++            if (EnsureShaders(dev) && Render(dev, a)) *a.replaced = 1;
++        }
++
++        void OnDeviceLost(void*, const void*) { g_depth.Release(); }
++    }
++
++    bool Start(const WxlApi* api)
++    {
++        g_api = api;
++        g_stamp = api->iniStamp();
++        ReadSettings();
++        if (api->subscribe(WXL_EVENT_DEVICE_LOST, &OnDeviceLost, nullptr) != 0) return false;
++        return api->subscribe(WXL_EVENT_WORLD_OPAQUE_DONE, &OnWorldOpaqueDone, nullptr) == 0;
++    }
++}
+
+--- a/Example config files/WXLSetup.ini	2026-12-26 17:35:57.364535074 +0000
++++ b/Example config files/WXLSetup.ini	2026-12-26 17:35:57.459685078 +0000
+@@ -497,3 +497,11 @@
+ FogColorMix=0.6
+ FogBrightness=0.85
+ FogDistance=0.8
++
++[ScreenLights]
++Enabled=0
++Intensity=1.0
++Radius=1.0
++MaxLights=32
++MaxDistance=200
++Debug=0
+
+--- a/Tools/WowClient/CMakeLists.txt	2026-12-26 17:35:57.432232947 +0000
++++ b/Tools/WowClient/CMakeLists.txt	2026-12-26 17:35:57.458577594 +0000
+@@ -43,7 +43,7 @@
+ option(WOWCLIENT_BUILD_WXL_MODULES "Also build the WXL module DLLs when building WowClient" ON)
+ 
+ if (WOWCLIENT_BUILD_WXL_MODULES)
+-	foreach (wxl_module wxl_equip wxl_outline wxl_spellarea wxl_spellvisualextra wxl_ghost wxl_module wxl_physics wxl_creature wxl_weapon wxl_listfile wxl_modernm2 wxl_water wxl_bloom wxl_ssao wxl_vibrance)
++	foreach (wxl_module wxl_equip wxl_outline wxl_spellarea wxl_spellvisualextra wxl_ghost wxl_module wxl_physics wxl_creature wxl_weapon wxl_listfile wxl_modernm2 wxl_water wxl_bloom wxl_ssao wxl_screenlights wxl_vibrance)
+ 		if (TARGET ${wxl_module})
+ 			add_dependencies(WowClient ${wxl_module})
+ 		endif ()

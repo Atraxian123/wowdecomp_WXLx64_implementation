@@ -1,3 +1,4 @@
+#include "Engine/Source/Model2/M2ExtraLights.h"
 #include "Effect_C.h"
 #include "Engine/Source/WXL/CastAnim.h"
 #include "Engine/Source/WXLApi/SpellVisualRender.h"
@@ -732,6 +733,11 @@ void CEffect::AddSpecialByPosition(int32_t type, C3Vector position, const WOWGUI
     this->m_position.z = position.z;
     this->m_transportGuid = WOWGUID();
     this->m_effectNameRec = g_spellVisualEffectNameDB.GetRecord(s_specialUnitEffectIDs[type]);
+
+    if (type <= 1) {    // WXL: the two water splashes are not light sources
+        M2ExtraLights::Exclude(this->m_effectNameRec->m_fileName);
+    }
+
     this->m_model = World::s_m2Scene->CreateModel(this->m_effectNameRec->m_fileName, 0);
 
     if (this->m_model) {

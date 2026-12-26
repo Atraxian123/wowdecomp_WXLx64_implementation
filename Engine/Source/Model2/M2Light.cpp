@@ -213,6 +213,8 @@ void CM2Lighting::AddDiffuse(const C3Vector& color, const C3Vector& dir) {
 
 // VERIFY: 7d1db3b8 manual
 // OFFSET: 0x00834F60
+CM2Scene* CM2Lighting::s_screenLit = nullptr;
+
 void CM2Lighting::AddLight(CM2Light* light) {
     if (!light->m_visible) {
         return;
@@ -222,6 +224,11 @@ void CM2Lighting::AddLight(CM2Light* light) {
         this->AddAmbient(light->m_ambColor);
         this->AddDiffuse(light->m_dirColor, light->m_dir);
         this->m_sunSpecular += light->m_specColor;
+        return;
+    }
+
+    // WXL: a screen-space module draws this light; lighting with it here as well would double it.
+    if (light->m_scene && light->m_scene == CM2Lighting::s_screenLit) {
         return;
     }
 

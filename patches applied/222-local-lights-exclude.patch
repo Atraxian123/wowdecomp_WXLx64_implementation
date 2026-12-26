@@ -1,0 +1,155 @@
+--- a/Engine/Source/Model2/M2ExtraLights.cpp	2026-12-26 17:43:43.128716669 +0000
++++ b/Engine/Source/Model2/M2ExtraLights.cpp	2026-12-26 17:43:43.521604743 +0000
+@@ -18,6 +18,7 @@
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ // The light of a model is worked out from its own particle emitters. An emitter glows when it is unlit (M2 particle
+@@ -54,6 +55,8 @@
+         float flicker = 0.15f;
+         std::unordered_map<CM2Model*, Entry> models;
+         std::unordered_map<std::string, Rgb> textures;
++        std::unordered_set<std::string> excluded;       // file names from the client, without extension
++        std::vector<std::string> excludedParts;         // [LocalLights] Exclude
+     };
+ 
+     // Never destroyed: a static destructor would unlink lights from a scene that is already gone.
+@@ -62,6 +65,33 @@
+         return *state;
+     }
+ 
++    std::string Lower(const char* text) {
++        std::string out = text;
++        for (char& c : out) {
++            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
++            if (c == '/') c = '\\';
++        }
++        return out;
++    }
++
++    // Lower case and without extension: the DBCs name .mdx files that load as .m2.
++    std::string Stem(const char* fileName) {
++        std::string out = Lower(fileName);
++        const size_t dot = out.find_last_of('.');
++        if (dot != std::string::npos && out.find('\\', dot) == std::string::npos) out.resize(dot);
++        return out;
++    }
++
++    bool IsExcluded(const State& s, const char* fileName) {
++        if (s.excluded.count(Stem(fileName))) return true;
++
++        const std::string name = Lower(fileName);
++        for (const std::string& part : s.excludedParts) {
++            if (name.find(part) != std::string::npos) return true;
++        }
++        return false;
++    }
++
+     void Refresh(State& s) {
+         const uint32_t generation = wxl::ini::Generation();
+         if (generation == s.generation) return;
+@@ -76,6 +106,19 @@
+         s.radius = std::clamp(wxl::ini::GetFloat("LocalLights", "Radius", 1.0f), 0.1f, 4.0f);
+         s.flicker = std::clamp(wxl::ini::GetFloat("LocalLights", "Flicker", 0.15f), 0.0f, 1.0f);
+ 
++        char list[512] = {};
++        if (!wxl::ini::GetString("LocalLights", "Exclude", list, sizeof(list))) std::strcpy(list, "footstep,breath");
++
++        s.excludedParts.clear();
++        const std::string parts = Lower(list);
++        for (size_t at = 0; at < parts.size(); ) {
++            size_t end = parts.find(',', at);
++            if (end == std::string::npos) end = parts.size();
++            const size_t first = parts.find_first_not_of(" \t", at), last = parts.find_last_not_of(" \t", end - 1);
++            if (first < end) s.excludedParts.push_back(parts.substr(first, last - first + 1));
++            at = end + 1;
++        }
++
+         if (!s.enabled) s.models.clear();   // ~CM2Light unlinks
+     }
+ 
+@@ -167,6 +210,8 @@
+         // Models with light records are already lit by the client.
+         if (data->m_lights.m_count) return;
+ 
++        if (IsExcluded(s, model->m_shared->m_fileName)) return;
++
+         for (uint32_t i = 0; i < data->m_particles.m_count; i++) {
+             M2Particle& particle = data->m_particles[i];
+ 
+@@ -273,6 +318,13 @@
+     }
+ }
+ 
++void M2ExtraLights::Exclude(const char* fileName) {
++    State& s = GetState();
++
++    // A new name makes every model be examined again.
++    if (fileName && s.excluded.insert(Stem(fileName)).second) s.version++;
++}
++
+ void M2ExtraLights::Update(CM2Model* model) {
+     State& s = GetState();
+     Refresh(s);
+--- a/Engine/Source/Model2/M2ExtraLights.h	2026-12-26 17:43:43.128706226 +0000
++++ b/Engine/Source/Model2/M2ExtraLights.h	2026-12-26 17:43:43.520597165 +0000
+@@ -8,6 +8,9 @@
+ // WXL: point lights for models that have none of their own, taken from their glowing particle emitters.
+ // [LocalLights] in WXLSetup.ini. Main (render) thread only.
+ namespace M2ExtraLights {
++    // Models of this file never light from their particles: ground spray, splashes and the like.
++    void Exclude(const char* fileName);
++
+     void KeepAnimating(CM2Scene* scene, const C3Vector& cameraPos);   // each frame, before models animate
+     void Update(CM2Model* model);   // every frame the model is animated
+     void Remove(CM2Model* model);   // the model leaves its scene or is destroyed
+--- a/Example config files/WXLSetup.ini	2026-12-26 17:43:43.374404047 +0000
++++ b/Example config files/WXLSetup.ini	2026-12-26 17:43:43.525592313 +0000
+@@ -430,6 +430,7 @@
+ Flicker=0.15
+ AdditiveOnly=1
+ Distance=0
++Exclude=footstep,breath
+ Log=0
+ 
+ [ViewDistance]
+--- a/WoW/Source/Object/ObjectClient/Effect_C.cpp	2026-12-26 17:43:43.074902029 +0000
++++ b/WoW/Source/Object/ObjectClient/Effect_C.cpp	2026-12-26 17:43:43.525431902 +0000
+@@ -1,3 +1,4 @@
++#include "Engine/Source/Model2/M2ExtraLights.h"
+ #include "Effect_C.h"
+ #include "Engine/Source/WXL/CastAnim.h"
+ #include "Engine/Source/WXLApi/SpellVisualRender.h"
+@@ -732,6 +733,11 @@
+     this->m_position.z = position.z;
+     this->m_transportGuid = WOWGUID();
+     this->m_effectNameRec = g_spellVisualEffectNameDB.GetRecord(s_specialUnitEffectIDs[type]);
++
++    if (type <= 1) {    // WXL: the two water splashes are not light sources
++        M2ExtraLights::Exclude(this->m_effectNameRec->m_fileName);
++    }
++
+     this->m_model = World::s_m2Scene->CreateModel(this->m_effectNameRec->m_fileName, 0);
+ 
+     if (this->m_model) {
+--- a/WoW/Source/Object/ObjectClient/Unit_C.cpp	2026-12-26 17:43:43.076960782 +0000
++++ b/WoW/Source/Object/ObjectClient/Unit_C.cpp	2026-12-26 17:43:43.524529843 +0000
+@@ -1,4 +1,5 @@
+ #include "Unit_C.h"
++#include "Engine/Source/Model2/M2ExtraLights.h"
+ #include <cmath>
+ #include <new>
+ #include <typeinfo>
+@@ -21661,6 +21662,9 @@
+         return;
+     }
+ 
++    // WXL: snow, sand or mud kicked up is not a light source.
++    M2ExtraLights::Exclude(effectName->m_fileName);
++
+     C3Vector effectPosition = *position;
+ 
+     if (this->GetTransportGUID()) {

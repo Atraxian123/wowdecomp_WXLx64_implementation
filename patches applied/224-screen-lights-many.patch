@@ -1,0 +1,269 @@
+--- a/Engine/Source/WXLModules/ScreenLights/ScreenLights.cpp	2026-12-26 17:55:54.446978095 +0000
++++ b/Engine/Source/WXLModules/ScreenLights/ScreenLights.cpp	2026-12-26 17:55:54.586919334 +0000
+@@ -1,6 +1,7 @@
+ // Point lights drawn over the opaque world from its depth: per pixel, on terrain, buildings and models alike.
+-// The frame is multiplied by (1 + light), so the colour already there stands in for the surface's own colour.
+-// Settings are [ScreenLights] in WXLSetup.ini. No blur, no sharpening, no extra render targets.
++// Each light is one additive draw, scissored to the part of the screen it can reach. A copy of the frame, taken
++// before the first, stands in for the surfaces' own colour.
++// Settings are [ScreenLights] in WXLSetup.ini. No blur, no sharpening.
+ 
+ #include "wxl_module.hpp"
+ #include "wxl_d3d9_guard.hpp"
+@@ -21,7 +22,8 @@
+ {
+     namespace
+     {
+-        constexpr int kMaxLights = 32;
++        constexpr int kMaxLights = 512;
++        constexpr int kDefaultLights = 128;
+ 
+         const char* kVertex = R"(
+ struct V { float4 p : POSITION; float2 uv : TEXCOORD0; };
+@@ -36,8 +38,11 @@
+ float4 cRange : register(c3);   // viewport minZ, 1/(maxZ-minZ), sky threshold
+ float4 cRect  : register(c4);   // the world's rectangle in the depth texture: origin, size
+ float4 cTexel : register(c5);   // 1/width, 1/height, width, height
+-float4 cSet   : register(c6);   // intensity, light count, max distance, debug
+-float4 cLight[64] : register(c8);   // view position + radius, colour
++float4 cSet   : register(c6);   // intensity, unused, max distance, debug
++float4 cFrame : register(c7);   // depth size / frame size
++float4 cPos   : register(c8);   // view position + radius
++float4 cColor : register(c9);
++sampler2D sFrame : register(s1);
+ 
+ float2 Snap(float2 uv) { return (floor(uv * cTexel.zw) + 0.5) * cTexel.xy; }
+ float Raw(float2 uv) { return tex2Dlod(sDepth, float4(uv, 0, 0)).r; }
+@@ -63,24 +68,21 @@
+   float3 n = normalize(cross(dx, dy));
+   if (dot(n, p) > 0) n = -n;
+ 
+-  float3 sum = 0;
+-  [unroll] for (int i = 0; i < 32; i++) {
+-    float4 at = cLight[i * 2];
+-    float3 v = at.xyz - p;
+-    float len2 = dot(v, v);
+-    float reach = saturate(1.0 - len2 / max(at.w * at.w, 0.0001));  // 0 for unused slots
+-    float facing = saturate((dot(n, v) * rsqrt(max(len2, 0.0001)) + 0.3) / 1.3);
+-    sum += cLight[i * 2 + 1].rgb * (reach * reach * facing);
+-  }
++  float3 v = cPos.xyz - p;
++  float len2 = dot(v, v);
++  float reach = saturate(1.0 - len2 / max(cPos.w * cPos.w, 0.0001));
++  float facing = saturate((dot(n, v) * rsqrt(max(len2, 0.0001)) + 0.3) / 1.3);
+   float fade = saturate((cSet.z - abs(p.z)) / (cSet.z * 0.25));
+-  return float4(sum * cSet.x * fade, 1);
++  float3 light = cColor.rgb * (reach * reach * facing * cSet.x * fade);
++  float3 base = tex2Dlod(sFrame, float4(uv * cFrame.xy, 0, 0)).rgb;
++  return float4(cSet.w > 0.5 ? light : light * base, 1);
+ }
+ )";
+ 
+         struct Settings
+         {
+             bool  enabled = false, debug = false;
+-            int   maxLights = kMaxLights;
++            int   maxLights = kDefaultLights;
+             float intensity = 1.0f, radius = 1.0f, maxDistance = 200.0f;
+         };
+ 
+@@ -92,6 +94,10 @@
+         IDirect3DPixelShader9*  g_ps = nullptr;
+         bool                    g_shaderFailed = false;
+         wxl::ssao::DepthResolve g_depth;
++        IDirect3DTexture9*      g_frame = nullptr;       // the frame before any light
++        IDirect3DSurface9*      g_frameSurface = nullptr;
++        UINT                    g_frameW = 0, g_frameH = 0;
++        D3DFORMAT               g_frameFormat = D3DFMT_UNKNOWN;
+ 
+         template <class T> void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
+ 
+@@ -110,7 +116,7 @@
+             Settings s;
+             s.enabled     = g_api->iniGetBool("ScreenLights", "Enabled", 0) != 0;
+             s.debug       = g_api->iniGetBool("ScreenLights", "Debug", 0) != 0;
+-            s.maxLights   = std::min(std::max(g_api->iniGetInt("ScreenLights", "MaxLights", kMaxLights), 1), kMaxLights);
++            s.maxLights   = std::min(std::max(g_api->iniGetInt("ScreenLights", "MaxLights", kDefaultLights), 1), kMaxLights);
+             s.intensity   = IniFloat("Intensity", s.intensity, 0.0f, 8.0f);
+             s.radius      = IniFloat("Radius", s.radius, 0.1f, 4.0f);
+             s.maxDistance = IniFloat("MaxDistance", s.maxDistance, 20.0f, 2000.0f);
+@@ -119,9 +125,68 @@
+                         s.maxDistance);
+         }
+ 
+-        void ReleaseAll()
++        // D3DPOOL_DEFAULT: gone before the client resets the device.
++        void ReleaseTargets()
+         {
++            SafeRelease(g_frameSurface);
++            SafeRelease(g_frame);
++            g_frameW = g_frameH = 0;
+             g_depth.Release();
++        }
++
++        // Copies the frame (resolving MSAA) into a texture.
++        bool CopyFrame(IDirect3DDevice9* dev, IDirect3DSurface9* source, const D3DSURFACE_DESC& desc)
++        {
++            if (desc.Width != g_frameW || desc.Height != g_frameH || desc.Format != g_frameFormat || !g_frame)
++            {
++                SafeRelease(g_frameSurface);
++                SafeRelease(g_frame);
++                if (FAILED(dev->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, desc.Format, D3DPOOL_DEFAULT,
++                                              &g_frame, nullptr))
++                    || FAILED(g_frame->GetSurfaceLevel(0, &g_frameSurface)))
++                    return false;
++                g_frameW = desc.Width;
++                g_frameH = desc.Height;
++                g_frameFormat = desc.Format;
++            }
++            return SUCCEEDED(dev->StretchRect(source, nullptr, g_frameSurface, nullptr, D3DTEXF_NONE));
++        }
++
++        // The screen rectangle of a light's bounding box, or the whole view when the box reaches behind the camera.
++        // False when it covers no pixel.
++        bool LightRect(const float* m, const float* light, float left, float top, float w, float h, RECT& out)
++        {
++            float minX = 1.0f, minY = 1.0f, maxX = -1.0f, maxY = -1.0f;
++            for (int corner = 0; corner < 8; ++corner)
++            {
++                const float x = light[0] + (corner & 1 ? light[3] : -light[3]);
++                const float y = light[1] + (corner & 2 ? light[3] : -light[3]);
++                const float z = light[2] + (corner & 4 ? light[3] : -light[3]);
++                const float cw = x * m[3] + y * m[7] + z * m[11] + m[15];
++                if (cw < 0.1f) { minX = minY = -1.0f; maxX = maxY = 1.0f; break; }
++                const float nx = (x * m[0] + y * m[4] + z * m[8] + m[12]) / cw;
++                const float ny = (x * m[1] + y * m[5] + z * m[9] + m[13]) / cw;
++                minX = std::min(minX, nx);
++                maxX = std::max(maxX, nx);
++                minY = std::min(minY, ny);
++                maxY = std::max(maxY, ny);
++            }
++            minX = std::max(minX, -1.0f);
++            minY = std::max(minY, -1.0f);
++            maxX = std::min(maxX, 1.0f);
++            maxY = std::min(maxY, 1.0f);
++            if (minX >= maxX || minY >= maxY) return false;
++
++            out.left   = static_cast<LONG>(std::floor(left + (minX * 0.5f + 0.5f) * w));
++            out.right  = static_cast<LONG>(std::ceil(left + (maxX * 0.5f + 0.5f) * w));
++            out.top    = static_cast<LONG>(std::floor(top + (0.5f - maxY * 0.5f) * h));
++            out.bottom = static_cast<LONG>(std::ceil(top + (0.5f - minY * 0.5f) * h));
++            return true;
++        }
++
++        void ReleaseAll()
++        {
++            ReleaseTargets();
+             SafeRelease(g_vs);
+             SafeRelease(g_ps);
+             g_shaderFailed = false;
+@@ -233,25 +298,28 @@
+             IDirect3DTexture9* depthTexture = g_depth.Acquire(dev, frameDS, depth);
+             if (!depthTexture) return done(false);
+ 
+-            float lights[kMaxLights * 8] = {};
++            static float lights[kMaxLights * 8];
+             const int count = SelectLights(a, g_set, lights);
++            if (count == 0) return done(true);
++            if (!CopyFrame(dev, frameRT, frame)) return done(false);
+ 
+             const float* m = a.projection;
+             const float tx = 1.0f / depth.Width, ty = 1.0f / depth.Height;
+-            const float c[7][4] = {
++            const float c[8][4] = {
+                 { m[0], m[5], m[8], m[9] },
+                 { m[10], m[14], m[11], m[15] },
+                 { m[12], m[13], 0, 0 },
+                 { a.minZ, 1.0f / (a.maxZ - a.minZ), a.maxZ - 0.000001f, 0 },
+                 { left * tx, top * ty, w * tx, h * ty },
+                 { tx, ty, static_cast<float>(depth.Width), static_cast<float>(depth.Height) },
+-                { g_set.intensity, static_cast<float>(count), g_set.maxDistance, 0 },
++                { g_set.intensity, 0, g_set.maxDistance, g_set.debug ? 1.0f : 0.0f },
++                { static_cast<float>(depth.Width) / frame.Width, static_cast<float>(depth.Height) / frame.Height, 0, 0 },
+             };
+ 
+             static const struct { D3DRENDERSTATETYPE state; DWORD value; } kStates[] = {
+                 { D3DRS_ZENABLE, 0 }, { D3DRS_ZWRITEENABLE, 0 }, { D3DRS_STENCILENABLE, 0 }, { D3DRS_ALPHATESTENABLE, 0 },
+                 { D3DRS_SEPARATEALPHABLENDENABLE, 0 }, { D3DRS_BLENDOP, D3DBLENDOP_ADD }, { D3DRS_CULLMODE, D3DCULL_NONE },
+-                { D3DRS_FILLMODE, D3DFILL_SOLID }, { D3DRS_SCISSORTESTENABLE, 0 }, { D3DRS_FOGENABLE, 0 },
++                { D3DRS_FILLMODE, D3DFILL_SOLID }, { D3DRS_SCISSORTESTENABLE, 1 }, { D3DRS_FOGENABLE, 0 },
+                 { D3DRS_SRGBWRITEENABLE, 0 }, { D3DRS_CLIPPLANEENABLE, 0 }, { D3DRS_WRAP0, 0 },
+                 { D3DRS_COLORWRITEENABLE, 0x7 }, { D3DRS_MULTISAMPLEMASK, 0xFFFFFFFF },
+             };
+@@ -263,19 +331,25 @@
+             dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+             dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, 0);
+ 
+-            // frame = frame * light + frame. Debug shows the light alone.
+-            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, g_set.debug ? 0 : 1);
+-            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_DESTCOLOR);
++            // Every light adds (frame copy * light) on its own, so lights do not compound one another.
++            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, 1);
++            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+             dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
++            dev->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
++            dev->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
++            dev->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
++            dev->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
++            dev->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
++            dev->SetSamplerState(1, D3DSAMP_SRGBTEXTURE, 0);
+ 
+             dev->SetDepthStencilSurface(nullptr);   // it is about to be read
+             dev->SetTexture(0, depthTexture);
++            dev->SetTexture(1, g_frame);
+             dev->SetStreamSourceFreq(0, 1);
+             dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
+             dev->SetVertexShader(g_vs);
+             dev->SetPixelShader(g_ps);
+-            dev->SetPixelShaderConstantF(0, &c[0][0], 7);
+-            dev->SetPixelShaderConstantF(8, lights, kMaxLights * 2);
++            dev->SetPixelShaderConstantF(0, &c[0][0], 8);
+ 
+             D3DVIEWPORT9 world = { static_cast<DWORD>(left), static_cast<DWORD>(top), static_cast<DWORD>(w),
+                                    static_cast<DWORD>(h), 0.0f, 1.0f };
+@@ -287,9 +361,25 @@
+                 { -1.0f - x,  1.0f + y, 0.0f, u0, v0 }, { 1.0f - x,  1.0f + y, 0.0f, u1, v0 },
+                 { -1.0f - x, -1.0f + y, 0.0f, u0, v1 }, { 1.0f - x, -1.0f + y, 0.0f, u1, v1 },
+             };
+-            const bool drawn = count == 0 || SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(q[0])));
++            // Debug shows the light alone, on black.
++            if (g_set.debug) {
++                const RECT whole = { static_cast<LONG>(left), static_cast<LONG>(top), static_cast<LONG>(left + w),
++                                     static_cast<LONG>(top + h) };
++                dev->SetScissorRect(&whole);
++                dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
++            }
++
++            bool drawn = true;
++            for (int i = 0; i < count && drawn; ++i) {
++                RECT rect;
++                if (!LightRect(a.projection, lights + 8 * i, left, top, w, h, rect)) continue;
++                dev->SetScissorRect(&rect);
++                dev->SetPixelShaderConstantF(8, lights + 8 * i, 2);
++                drawn = SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(q[0])));
++            }
+ 
+             dev->SetTexture(0, nullptr);
++            dev->SetTexture(1, nullptr);
+             dev->SetDepthStencilSurface(frameDS);
+             state.Restore();
+             return done(drawn);
+@@ -318,7 +408,7 @@
+             if (EnsureShaders(dev) && Render(dev, a)) *a.replaced = 1;
+         }
+ 
+-        void OnDeviceLost(void*, const void*) { g_depth.Release(); }
++        void OnDeviceLost(void*, const void*) { ReleaseTargets(); }
+     }
+ 
+     bool Start(const WxlApi* api)
+--- a/Example config files/WXLSetup.ini	2026-12-26 17:55:54.449329622 +0000
++++ b/Example config files/WXLSetup.ini	2026-12-26 17:55:54.587191637 +0000
+@@ -503,6 +503,6 @@
+ Enabled=0
+ Intensity=1.0
+ Radius=1.0
+-MaxLights=32
++MaxLights=128
+ MaxDistance=200
+ Debug=0

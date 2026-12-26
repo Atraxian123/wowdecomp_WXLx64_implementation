@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // The light of a model is worked out from its own particle emitters. An emitter glows when it is unlit (M2 particle
@@ -48,17 +49,47 @@ namespace {
         bool enabled = false;
         bool additiveOnly = true;
         bool log = false;
+        float distance = 0.0f;     // 0: every loaded model
         float intensity = 1.0f;
         float radius = 1.0f;
         float flicker = 0.15f;
         std::unordered_map<CM2Model*, Entry> models;
         std::unordered_map<std::string, Rgb> textures;
+        std::unordered_set<std::string> excluded;       // file names from the client, without extension
+        std::vector<std::string> excludedParts;         // [LocalLights] Exclude
     };
 
     // Never destroyed: a static destructor would unlink lights from a scene that is already gone.
     State& GetState() {
         static State* state = new State();
         return *state;
+    }
+
+    std::string Lower(const char* text) {
+        std::string out = text;
+        for (char& c : out) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c == '/') c = '\\';
+        }
+        return out;
+    }
+
+    // Lower case and without extension: the DBCs name .mdx files that load as .m2.
+    std::string Stem(const char* fileName) {
+        std::string out = Lower(fileName);
+        const size_t dot = out.find_last_of('.');
+        if (dot != std::string::npos && out.find('\\', dot) == std::string::npos) out.resize(dot);
+        return out;
+    }
+
+    bool IsExcluded(const State& s, const char* fileName) {
+        if (s.excluded.count(Stem(fileName))) return true;
+
+        const std::string name = Lower(fileName);
+        for (const std::string& part : s.excludedParts) {
+            if (name.find(part) != std::string::npos) return true;
+        }
+        return false;
     }
 
     void Refresh(State& s) {
@@ -70,9 +101,23 @@ namespace {
         s.enabled = wxl::ini::GetBool("LocalLights", "Enabled", false);
         s.additiveOnly = wxl::ini::GetBool("LocalLights", "AdditiveOnly", true);
         s.log = wxl::ini::GetBool("LocalLights", "Log", false);
+        s.distance = std::max(wxl::ini::GetFloat("LocalLights", "Distance", 0.0f), 0.0f);
         s.intensity = std::clamp(wxl::ini::GetFloat("LocalLights", "Intensity", 1.0f), 0.0f, 8.0f);
         s.radius = std::clamp(wxl::ini::GetFloat("LocalLights", "Radius", 1.0f), 0.1f, 4.0f);
         s.flicker = std::clamp(wxl::ini::GetFloat("LocalLights", "Flicker", 0.15f), 0.0f, 1.0f);
+
+        char list[512] = {};
+        if (!wxl::ini::GetString("LocalLights", "Exclude", list, sizeof(list))) std::strcpy(list, "footstep,breath");
+
+        s.excludedParts.clear();
+        const std::string parts = Lower(list);
+        for (size_t at = 0; at < parts.size(); ) {
+            size_t end = parts.find(',', at);
+            if (end == std::string::npos) end = parts.size();
+            const size_t first = parts.find_first_not_of(" \t", at), last = parts.find_last_not_of(" \t", end - 1);
+            if (first < end) s.excludedParts.push_back(parts.substr(first, last - first + 1));
+            at = end + 1;
+        }
 
         if (!s.enabled) s.models.clear();   // ~CM2Light unlinks
     }
@@ -165,6 +210,8 @@ namespace {
         // Models with light records are already lit by the client.
         if (data->m_lights.m_count) return;
 
+        if (IsExcluded(s, model->m_shared->m_fileName)) return;
+
         for (uint32_t i = 0; i < data->m_particles.m_count; i++) {
             M2Particle& particle = data->m_particles[i];
 
@@ -220,6 +267,62 @@ namespace {
             wxl::LogCat("LIGHTS", "%s: %u glowing emitters", model->m_shared->m_fileName, static_cast<unsigned>(out.size()));
         }
     }
+
+    // Models with nothing to glow are remembered too, so each is examined once per reload.
+    Entry& Prepare(State& s, CM2Model* model) {
+        Entry& e = s.models[model];
+
+        if (e.version != s.version) {
+            e.version = s.version;
+            e.sources.clear();
+            e.light.reset();
+            FindSources(s, model, e.sources);
+
+            if (!e.sources.empty()) {
+                e.light = std::make_unique<CM2Light>();
+                e.light->Initialize(model->m_scene);
+            }
+        }
+
+        return e;
+    }
+}
+
+// The client only animates a model that is in view (or within 10 yards), and lights are updated by animating. So
+// every loaded model that gives light is put back on the animation list, wherever the camera points.
+void M2ExtraLights::KeepAnimating(CM2Scene* scene, const C3Vector& cameraPos) {
+    State& s = GetState();
+    Refresh(s);
+
+    if (!s.enabled) return;
+
+    for (CM2Model* model = scene->m_modelList; model; model = model->m_sceneNext) {
+        if (!(model->m_fFlags & 1)) continue;          // still loading
+
+        CM2Model* root = model;
+        while (root->m_attachParent) root = root->m_attachParent;
+
+        if (!(root->m_fFlags & 0x8000)) continue;      // never placed in the world
+
+        if (s.distance > 0.0f) {
+            const float x = root->m_worldTransform.d0 - cameraPos.x;
+            const float y = root->m_worldTransform.d1 - cameraPos.y;
+            const float z = root->m_worldTransform.d2 - cameraPos.z;
+            if (x * x + y * y + z * z > s.distance * s.distance) continue;
+        }
+
+        // Own light records are lit by the client; the others by their particles.
+        if (model->m_shared->m_data->m_lights.m_count || !Prepare(s, model).sources.empty()) {
+            root->SetAnimating(1);
+        }
+    }
+}
+
+void M2ExtraLights::Exclude(const char* fileName) {
+    State& s = GetState();
+
+    // A new name makes every model be examined again.
+    if (fileName && s.excluded.insert(Stem(fileName)).second) s.version++;
 }
 
 void M2ExtraLights::Update(CM2Model* model) {
@@ -228,20 +331,7 @@ void M2ExtraLights::Update(CM2Model* model) {
 
     if (!s.enabled || !model->m_scene) return;
 
-    // Models with nothing to glow are remembered too, so each is examined once per reload.
-    Entry& e = s.models[model];
-
-    if (e.version != s.version) {
-        e.version = s.version;
-        e.sources.clear();
-        e.light.reset();
-        FindSources(s, model, e.sources);
-
-        if (!e.sources.empty()) {
-            e.light = std::make_unique<CM2Light>();
-            e.light->Initialize(model->m_scene);
-        }
-    }
+    Entry& e = Prepare(s, model);
 
     if (e.sources.empty()) return;
 
@@ -295,8 +385,12 @@ void M2ExtraLights::Update(CM2Model* model) {
         return;
     }
 
+    // m_fadeAlpha is how far a prop has faded out with distance. The light must not fade with it, so it is divided out
+    // of the model's opacity; what is left is the model's own transparency.
+    const float alpha = model->m_fadeAlpha > 0.01f ? std::min(model->m_effectiveAlpha / model->m_fadeAlpha, 1.0f) : 1.0f;
+
     // Hue at full brightness; how dark the particles are (high / total) dims the light instead.
-    float strength = std::min(total * 1.5f, 1.8f) * (high / total) * s.intensity * model->m_effectiveAlpha;
+    float strength = std::min(total * 1.5f, 1.8f) * (high / total) * s.intensity * alpha;
 
     if (s.flicker > 0.0f) {
         using namespace std::chrono;

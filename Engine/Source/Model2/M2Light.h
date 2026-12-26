@@ -43,6 +43,9 @@ class CM2Light {
 
 class CM2Lighting {
     public:
+    // WXL: the scene whose point lights are drawn in screen space instead (null: none).
+    static CM2Scene* s_screenLit;
+
     /* 0000 */ CM2Scene* m_scene;
     /* 0004 */ CAaSphere m_sphere4;
     /* 0014 */ uint32_t m_flags;

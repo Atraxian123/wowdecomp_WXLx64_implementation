@@ -1,4 +1,5 @@
 #include "Unit_C.h"
+#include "Engine/Source/Model2/M2ExtraLights.h"
 #include <cmath>
 #include <new>
 #include <typeinfo>
@@ -21660,6 +21661,9 @@ void CGUnit_C::FootstepAnimEventHit(const C3Vector* position, int32_t left) {
     if (!effectName) {
         return;
     }
+
+    // WXL: snow, sand or mud kicked up is not a light source.
+    M2ExtraLights::Exclude(effectName->m_fileName);
 
     C3Vector effectPosition = *position;
 

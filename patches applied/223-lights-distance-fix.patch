@@ -1,0 +1,101 @@
+--- a/Engine/Source/Model2/M2ExtraLights.cpp	2026-12-26 17:53:45.367790507 +0000
++++ b/Engine/Source/Model2/M2ExtraLights.cpp	2026-12-26 17:53:45.855730993 +0000
+@@ -385,8 +385,12 @@
+         return;
+     }
+ 
++    // m_fadeAlpha is how far a prop has faded out with distance. The light must not fade with it, so it is divided out
++    // of the model's opacity; what is left is the model's own transparency.
++    const float alpha = model->m_fadeAlpha > 0.01f ? std::min(model->m_effectiveAlpha / model->m_fadeAlpha, 1.0f) : 1.0f;
++
+     // Hue at full brightness; how dark the particles are (high / total) dims the light instead.
+-    float strength = std::min(total * 1.5f, 1.8f) * (high / total) * s.intensity * model->m_effectiveAlpha;
++    float strength = std::min(total * 1.5f, 1.8f) * (high / total) * s.intensity * alpha;
+ 
+     if (s.flicker > 0.0f) {
+         using namespace std::chrono;
+--- a/Engine/Source/WXLModules/ScreenLights/ScreenLights.cpp	2026-12-26 17:53:45.694209493 +0000
++++ b/Engine/Source/WXLModules/ScreenLights/ScreenLights.cpp	2026-12-26 17:53:45.856200680 +0000
+@@ -14,6 +14,8 @@
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
++#include <utility>
++#include <vector>
+ 
+ namespace wxl::screenlights
+ {
+@@ -125,6 +127,53 @@
+             g_shaderFailed = false;
+         }
+ 
++        // False when a light's sphere lies wholly outside the camera's view, so it cannot touch any pixel. The planes are
++        // w +/- x >= 0 and w +/- y >= 0 of the clip space the projection m (row vectors) makes.
++        bool InView(const float* m, const float* p, float radius)
++        {
++            for (int axis = 0; axis < 2; ++axis)
++                for (float side = -1.0f; side <= 1.0f; side += 2.0f)
++                {
++                    const float nx = m[3] + side * m[axis], ny = m[7] + side * m[4 + axis], nz = m[11] + side * m[8 + axis];
++                    const float d = m[15] + side * m[12 + axis];
++                    if (nx * p[0] + ny * p[1] + nz * p[2] + d < -radius * std::sqrt(nx * nx + ny * ny + nz * nz)) return false;
++                }
++            return true;
++        }
++
++        // Fills out with up to max of the lights that can be seen, those reaching nearest the camera first. When there
++        // are more, the ones close to the cut are dimmed, so that none switches on or off in one step.
++        int SelectLights(const WxlWorldOpaqueDoneArgs& a, const Settings& set, float* out)
++        {
++            std::vector<std::pair<float, uint32_t>> seen;   // distance to the light's reach, index
++            for (uint32_t i = 0; i < a.lightCount; ++i)
++            {
++                const float* in = a.lights + 8 * i;
++                const float radius = in[3] * set.radius;
++                const float key = std::sqrt(in[0] * in[0] + in[1] * in[1] + in[2] * in[2]) - radius;
++                if (key > set.maxDistance || !InView(a.projection, in, radius)) continue;
++                seen.push_back({ std::max(key, 0.0f), i });
++            }
++            std::sort(seen.begin(), seen.end());
++
++            const int count = static_cast<int>(std::min<size_t>(seen.size(), set.maxLights));
++            const bool over = seen.size() > static_cast<size_t>(count);
++            const float cut = over ? seen[count].first : 0.0f;
++
++            for (int i = 0; i < count; ++i)
++            {
++                float* light = out + 8 * i;
++                std::memcpy(light, a.lights + 8 * seen[i].second, 8 * sizeof(float));
++                light[3] *= set.radius;
++                if (over && cut > 0.0f)
++                {
++                    const float weight = std::min((cut - seen[i].first) / (0.25f * cut), 1.0f);
++                    for (int k = 4; k < 7; ++k) light[k] *= weight;
++                }
++            }
++            return count;
++        }
++
+         bool EnsureShaders(IDirect3DDevice9* dev)
+         {
+             if (g_ps) return true;
+@@ -184,18 +233,8 @@
+             IDirect3DTexture9* depthTexture = g_depth.Acquire(dev, frameDS, depth);
+             if (!depthTexture) return done(false);
+ 
+-            // The nearest lights that can touch something within MaxDistance.
+             float lights[kMaxLights * 8] = {};
+-            int count = 0;
+-            for (uint32_t i = 0; i < a.lightCount && count < g_set.maxLights; ++i)
+-            {
+-                const float* in = a.lights + 8 * i;
+-                const float radius = in[3] * g_set.radius;
+-                if (std::sqrt(in[0] * in[0] + in[1] * in[1] + in[2] * in[2]) - radius > g_set.maxDistance) continue;
+-                std::memcpy(lights + 8 * count, in, 8 * sizeof(float));
+-                lights[8 * count + 3] = radius;
+-                ++count;
+-            }
++            const int count = SelectLights(a, g_set, lights);
+ 
+             const float* m = a.projection;
+             const float tx = 1.0f / depth.Width, ty = 1.0f / depth.Height;

@@ -43,7 +43,7 @@ target_link_options(WowClient PRIVATE "/INCREMENTAL:NO" "/ENTRY:start")
 option(WOWCLIENT_BUILD_WXL_MODULES "Also build the WXL module DLLs when building WowClient" ON)
 
 if (WOWCLIENT_BUILD_WXL_MODULES)
-	foreach (wxl_module wxl_equip wxl_outline wxl_spellarea wxl_spellvisualextra wxl_ghost wxl_module wxl_physics wxl_creature wxl_weapon wxl_listfile wxl_modernm2 wxl_water wxl_bloom wxl_ssao wxl_vibrance)
+	foreach (wxl_module wxl_equip wxl_outline wxl_spellarea wxl_spellvisualextra wxl_ghost wxl_module wxl_physics wxl_creature wxl_weapon wxl_listfile wxl_modernm2 wxl_water wxl_bloom wxl_ssao wxl_screenlights wxl_vibrance)
 		if (TARGET ${wxl_module})
 			add_dependencies(WowClient ${wxl_module})
 		endif ()
