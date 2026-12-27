@@ -1,0 +1,80 @@
+--- a/WoW/Source/WorldClient/MapObj.cpp
++++ b/WoW/Source/WorldClient/MapObj.cpp
+@@ -943,6 +943,11 @@
+     return ref * (1.0f / 255.0f);
+ }
+ 
++// WXL: WXLSetup.ini [WMO] StockBatches=1 draws WMO batches as before patches 116 and 117 (for tracking down faults)
++static bool WmoStockBatches() {
++    return wxl::ini::GetBool("WMO", "StockBatches", false);
++}
++
+ // WXL: the alpha ref for a WMO batch, once its blend mode is set
+ static void SetWmoAlphaRef(const SMOMaterial& material) {
+     if (material.m_blendMode == GxBlend_AlphaKey) {
+@@ -1031,7 +1036,7 @@
+             batch.m_flags &= 0xF;
+         }
+ 
+-        const bool deferredBlend = batch.m_texture < this->m_header->m_nTextures && this->m_materialList[batch.m_texture].m_blendMode >= 2;
++        const bool deferredBlend = batch.m_texture < this->m_header->m_nTextures && !WmoStockBatches() && this->m_materialList[batch.m_texture].m_blendMode >= 2;
+ 
+         if (deferredBlend != (blendPass == 1)) {
+             continue;
+@@ -1050,7 +1055,7 @@
+         // transparency range of the batch list too (converted groups can have all of their batches there). Returns
+         // false when there is no sidecar, the batch is not one of its materials, the material has a blend mode of its
+         // own or a layer texture is still loading.
+-        if (s23 && wxl::shader23::DrawBatch(s23, this, group, batch, material, fogMode)) {
++        if (s23 && !(WmoStockBatches() && i < group->m_transparencyBatchesCount) && wxl::shader23::DrawBatch(s23, this, group, batch, material, fogMode)) {
+             continue;
+         }
+ 
+@@ -1107,7 +1112,7 @@
+         // which ignores the material's own blend mode. A converted group can have ALL of its batches in that range, so
+         // a material that asks for a blend mode (additive glow, alpha) would be drawn solid. Those take the regular
+         // path below, which honours the blend mode.
+-        if (i >= group->m_transparencyBatchesCount || material.m_blendMode != 0) {
++        if (i >= group->m_transparencyBatchesCount || (material.m_blendMode != 0 && !WmoStockBatches())) {
+             if (group->m_flags & 0x48) {
+                 CMapObjGroup::SetLighting(group, (material.m_flags & 0x1) == 0);
+                 if (s_shadowInterior) {
+@@ -1133,7 +1138,7 @@
+                 SetShaderFogFromDayNight(fogMode);
+             }
+ 
+-            GxRsSet(GxRs_DepthWrite, static_cast<int32_t>(material.m_blendMode < 2)); // WXL: blended batches do not write depth
++            GxRsSet(GxRs_DepthWrite, static_cast<int32_t>(WmoStockBatches() || material.m_blendMode < 2)); // WXL: blended batches do not write depth
+             GxRsSet(GxRs_BlendingMode, static_cast<int32_t>(material.m_blendMode));
+             SetWmoAlphaRef(material);
+             CMapObj::SelectWorldShaders();
+@@ -1690,7 +1695,7 @@
+         effect->SetCurrent();
+ 
+         // WXL: see UnifiedRender: a batch with a blend mode of its own is not drawn as a two-pass transition batch
+-        if (i >= group->m_transparencyBatchesCount || material.m_blendMode != 0) {
++        if (i >= group->m_transparencyBatchesCount || (material.m_blendMode != 0 && !WmoStockBatches())) {
+             bool interiorBatch = i < static_cast<uint32_t>(group->m_transparencyBatchesCount + group->m_intBatchCount);
+             SetShaderFogFromDayNight((material.m_flags & 0x2) == 0 ? fogMode : 0);
+ 
+--- a/WoW/Source/WorldClient/MapObjRead.cpp
++++ b/WoW/Source/WorldClient/MapObjRead.cpp
+@@ -17,6 +17,7 @@
+ #include "WoW/Source/WorldClient/MapObj.h"
+ #include "WoW/Source/WorldClient/MapObjGroup.h"
+ #include "WoW/Source/WorldClient/MapObjShader23.h"
++#include "Engine/Source/WXL/Ini.h"
+ #include "WoW/Source/WorldClient/WmoRetailInterior.h"
+ 
+ // STATIC: 0x00ADFC4C
+@@ -225,6 +226,10 @@
+     for (uint32_t b = 0; b < static_cast<uint32_t>(group->m_transparencyBatchesCount); b++) {
+         const SMOBatch& batch = group->m_batchList[b];
+ 
++        if (wxl::ini::GetBool("WMO", "StockBatches", false)) {
++            break;
++        }
++
+         if (!this->m_materialList[batch.m_texture].m_blendMode && !wxl::shader23::IsLayered(this, batch.m_texture)) {
+             continue;
+         }

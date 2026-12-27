@@ -1,0 +1,250 @@
+diff --git a/Engine/Source/BlizzardCore/Source/Packages/Mopaq/SFileArchives.cpp b/Engine/Source/BlizzardCore/Source/Packages/Mopaq/SFileArchives.cpp
+index 9b356f2..fd86e11 100644
+--- a/Engine/Source/BlizzardCore/Source/Packages/Mopaq/SFileArchives.cpp
++++ b/Engine/Source/BlizzardCore/Source/Packages/Mopaq/SFileArchives.cpp
+@@ -28,6 +28,7 @@
+ #include "Engine/Source/BlizzardCore/Source/System/String/Path.h"
+ #include "Engine/Source/BlizzardCore/Source/System/String/String.h"
+ #include "Engine/Source/Storm/H/storm.h"
++#include "Engine/Source/WXL/Ini.h"
+ 
+ // STATIC: 0x00AB7B8C
+ Blizzard::Lock::Atomic System_SFile::s_nextArchiveId = { static_cast<int32_t>(0x80000000) };
+@@ -859,6 +860,12 @@ bool Blizzard::Mopaq::SFileOpenArchive(const char* path, int32_t priority, uint3
+ 
+     if (exists == 1) {
+         int32_t mode = ((flags & 0x10) | 0x8028) >> 3;
++
++        // WXL: WXLSetup.ini [MPQ] SharedWrite=1 lets an editor write to an archive while the client has it open
++        if (wxl::ini::GetBool("MPQ", "SharedWrite", false)) {
++            mode |= 0x8;
++        }
++
+         IOUnit* file;
+ 
+         if (mode & 0x40) {
+diff --git a/Engine/Source/Services/Texture.cpp b/Engine/Source/Services/Texture.cpp
+index 41d4b3e..3551cd2 100644
+--- a/Engine/Source/Services/Texture.cpp
++++ b/Engine/Source/Services/Texture.cpp
+@@ -1949,6 +1949,59 @@ uint32_t TextureReadFileHeader(CTexture* texture, void* header, uint32_t headerS
+     return size;
+ }
+ 
++// WXL: see Texture.h. Main (render) thread.
++uint32_t TextureReloadAll() {
++    std::vector<CTexture*> textures;
++
++    for (CTexture* texture = s_textureCache.Head(); texture; texture = s_textureCache.Next(texture)) {
++        textures.push_back(texture);
++    }
++
++    uint32_t reloaded = 0;
++    std::vector<uint8_t> data;
++
++    for (CTexture* texture : textures) {
++        // still loading, never loaded, part of an atlas (its slot has a fixed size), or not made from a file
++        if (!texture->m_filename[0] || texture->m_asyncObject || texture->m_atlas || !texture->m_gxTex) {
++            continue;
++        }
++
++        char path[260];
++        SStrCopy(path, texture->m_filename, 260);
++
++        if (!OsPathFindExtensionWithDot(path) || SStrCmpI(OsPathFindExtensionWithDot(path), ".blp", 260)) {
++            SStrPack(path, ".blp", 260);
++        }
++
++        SFileImpl* file = nullptr;
++
++        if (!SFile::OpenEx(nullptr, path, (texture->m_flags >> 1) & 1, &file) || !file) {
++            continue;
++        }
++
++        const uint32_t size = SFileGetFileSize(file, nullptr);
++
++        if (size && size < (1u << 28)) {
++            data.resize(size);
++
++            if (SFileReadFile(file, data.data(), size, nullptr, nullptr, 0)) {
++                const auto oldFlags = texture->m_flags;
++                texture->m_flags &= ~1;    // "opaque" is worked out again from the new file
++
++                if (PumpBlpTextureAsync(texture, data.data(), size)) {
++                    reloaded++;
++                } else {
++                    texture->m_flags = oldFlags;
++                }
++            }
++        }
++
++        SFileCloseFile(file);
++    }
++
++    return reloaded;
++}
++
+ // WXL: see Texture.h. Main (render) thread, like every caller of PumpBlpTextureAsync.
+ CGxTex* TextureGetGxTexOrReload(CTexture* texture) {
+     CGxTex* gxTex = TextureGetGxTex(texture, 0, nullptr);
+diff --git a/Engine/Source/Services/Texture.h b/Engine/Source/Services/Texture.h
+index 5c75b64..ae509fe 100644
+--- a/Engine/Source/Services/Texture.h
++++ b/Engine/Source/Services/Texture.h
+@@ -150,6 +150,8 @@ CGxTex* TextureGetGxTex(CTexture* texture, int32_t wait, CStatus* status);
+ // WXL: TextureGetGxTex without waiting, for draws that skip a surface whose texture is not ready. A texture that stays
+ // that way is read directly from its file, past the async queue, and the reason is written to WXL.log.
+ CGxTex* TextureGetGxTexOrReload(CTexture* texture);
++// WXL: reads every loaded .blp texture again from the archives. Returns how many were replaced.
++uint32_t TextureReloadAll();
+ // WXL: size of the texture's .blp as the client's file system finds it (0: cannot be opened), its first bytes in header.
+ uint32_t TextureReadFileHeader(CTexture* texture, void* header, uint32_t headerSize);
+ int32_t TextureGetAtlasOffsetAndScale(CTexture* texture, C2Vector& offset, float& scale);
+diff --git a/Example config files/WXLSetup.ini b/Example config files/WXLSetup.ini
+index c37eca1..d919d07 100644
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -516,3 +516,8 @@ Radius=1.0
+ MaxLights=128
+ MaxDistance=200
+ Debug=0
++
++[MPQ]
++; 1 = an MPQ editor may write to archives while the client is running (then type /reloadmpq). For development only.
++; Read when an archive is opened, so restart the client after changing it.
++SharedWrite=0
+diff --git a/WoW/Source/Client.cpp b/WoW/Source/Client.cpp
+index c7f1a10..f0b4fac 100644
+--- a/WoW/Source/Client.cpp
++++ b/WoW/Source/Client.cpp
+@@ -1540,6 +1540,20 @@ static void OpenArchives() {
+     ClientServices::InitLoginServerCVars(1, locale);
+     LoadMopaqFileSigningData(locale);
+ }
++
++// WXL: see Client.h
++void ClientRemountArchives() {
++    // nothing may be in the middle of being read from an archive that is about to close
++    AsyncFileReadWaitAll();
++    CloseAllArchives();
++
++    for (uint32_t i = 0; i < s_archiveHandles.Count(); i++) {
++        s_archiveHandles[i] = nullptr;
++    }
++
++    SFile::RebuildHash();
++    OpenArchives();    // looks for patch files again, so new ones are picked up
++}
+ // VERIFY: 18427c91 manual
+ // OFFSET: 0x004064A0
+ int32_t ForEveryRunOnceWTF::AppendFileName(OS_FILE_DATA& data, void* param) {
+diff --git a/WoW/Source/Client.h b/WoW/Source/Client.h
+index f215106..da9d988 100644
+--- a/WoW/Source/Client.h
++++ b/WoW/Source/Client.h
+@@ -76,6 +76,7 @@ extern int32_t s_region;
+ void AsyncFileReadRegisterCVars();
+ void BeginCloseGame();
+ int32_t CCommand_Perf(const char* command, const char* arguments);
++int32_t CCommand_ReloadMPQ(const char* command, const char* arguments);
+ int32_t CCommand_ReloadUI(const char* command, const char* arguments);
+ int32_t CCommand_TimingInfo(const char* command, const char* arguments);
+ bool CheckDataFilesExist();
+@@ -85,6 +86,8 @@ void ClientPostClose(int32_t reason);
+ uint32_t ClientSetTimer(uint32_t delay, EVENTHANDLERFUNC handler, void* param);
+ uint32_t ClientSetTimer(uint32_t delay, EVENTHANDLERGUIDFUNC handler, uint64_t guid, void* param);
+ void ClientRegisterConsoleCommands();
++// WXL: closes every data archive and mounts them again
++void ClientRemountArchives();
+ int32_t CommonMain();
+ int32_t DestroyEngineCallback(const void* data, void* param);
+ uint8_t GetClientExpansionLevel();
+diff --git a/WoW/Source/Client_CVar.cpp b/WoW/Source/Client_CVar.cpp
+index f7f0319..ec4fdde 100644
+--- a/WoW/Source/Client_CVar.cpp
++++ b/WoW/Source/Client_CVar.cpp
+@@ -639,6 +639,7 @@ bool LocaleCallback(CVar* var, const char* oldValue, const char* value, void* ar
+ // OFFSET: 0x00401B60
+ void ClientRegisterConsoleCommands() {
+     ConsoleCommandRegister("reloadUI", CCommand_ReloadUI, CATEGORY_GRAPHICS, nullptr);
++    ConsoleCommandRegister("reloadmpq", CCommand_ReloadMPQ, CATEGORY_GRAPHICS, nullptr);
+     ConsoleCommandRegister("perf", CCommand_Perf, CATEGORY_DEBUG, nullptr);
+ 
+     g_accountNameVar = CVar::Register("accountName", "Saved account name", 0x40, "", nullptr, CATEGORY_GAME, false, nullptr, false);
+diff --git a/WoW/Source/Client_Console.cpp b/WoW/Source/Client_Console.cpp
+index 866e644..440fca9 100644
+--- a/WoW/Source/Client_Console.cpp
++++ b/WoW/Source/Client_Console.cpp
+@@ -21,6 +21,11 @@
+ 
+ // VERIFY: 803d6cc2 auto
+ // OFFSET: 0x00401B00
++int32_t CCommand_ReloadMPQ(const char* command, const char* arguments) {
++    CGGameUI::m_reloadMPQRequested = 1;    // done between frames, by the game UI's update
++    return 1;
++}
++
+ int32_t CCommand_ReloadUI(const char* command, const char* arguments) {
+     CGlueMgr::m_reload = 1;
+     CGGameUI::Reload();
+diff --git a/WoW/Source/Ui/GameUI.cpp b/WoW/Source/Ui/GameUI.cpp
+index 794341a..01e1b07 100644
+--- a/WoW/Source/Ui/GameUI.cpp
++++ b/WoW/Source/Ui/GameUI.cpp
+@@ -173,6 +173,8 @@
+ #include "Engine/Source/Tempest/C33Matrix.h"
+ #include "WoW/Source/DB/Rec/CreatureFamilyRec.h"
+ #include "WoW/Source/DB/Rec/CreatureTypeRec.h"
++#include "Engine/Source/Services/Texture.h"
++#include "Engine/Source/WXL/Log.h"
+ 
+ namespace {
+ // User inactivity thresholds in milliseconds; signed to match idleTime arithmetic.
+@@ -1006,6 +1008,7 @@ uint8_t CGGameUI::m_currentlyReloadingUI;
+ 
+ // STATIC: 0x00BD0791
+ uint8_t CGGameUI::m_reloadUIRequested;
++uint8_t CGGameUI::m_reloadMPQRequested;
+ 
+ // STATIC: 0x00BD0793
+ uint8_t CGGameUI::m_loggingIn;
+@@ -1831,6 +1834,10 @@ void CGGameUI::InitializeFrameXML() {
+ 
+     CGChat::Resume();
+     CGGameUI::m_currentlyReloadingUI = 0;
++
++    // WXL: /reloadmpq in chat (the second spelling is the common slip)
++    FrameScript_Execute("SLASH_RELOADMPQ1 = '/reloadmpq' SLASH_RELOADMPQ2 = '/realoadmpq' "
++                        "SlashCmdList['RELOADMPQ'] = function() ConsoleExec('reloadmpq') end", "ReloadMPQ", nullptr);
+ }
+ 
+ // VERIFY: 12c281d2 auto
+@@ -2011,6 +2018,16 @@ int32_t CGGameUI::Idle(const void* data, void* param) {
+         lua_gc(L, LUA_GCSTEP, 1);
+     }
+ 
++    // WXL: /reloadmpq. The UI is rebuilt by the block below, in the same update.
++    if (CGGameUI::m_reloadMPQRequested && !CGGameUI::m_inCinematic) {
++        CGGameUI::m_reloadMPQRequested = 0;
++        ClientRemountArchives();
++        const uint32_t textures = TextureReloadAll();
++        World::s_m2Scene->PurgeModelCache();    // models nothing is using are read again when next wanted
++        wxl::LogCat("MPQ", "archives remounted, %u texture(s) reloaded", textures);
++        CGGameUI::m_reloadUIRequested = 1;
++    }
++
+     if (CGGameUI::m_reloadUIRequested && !CGGameUI::m_inCinematic) {
+         CGGameUI::m_currentlyReloadingUI = 1;
+         CoordinateSetAspectRatio(Screen::GetAspectRatio());
+diff --git a/WoW/Source/Ui/GameUI.h b/WoW/Source/Ui/GameUI.h
+index 516d59d..ed6b0ad 100644
+--- a/WoW/Source/Ui/GameUI.h
++++ b/WoW/Source/Ui/GameUI.h
+@@ -215,6 +215,7 @@ class CGGameUI {
+     static int32_t m_hasControl;
+     static uint8_t m_currentlyReloadingUI;
+     static uint8_t m_reloadUIRequested;
++    static uint8_t m_reloadMPQRequested; // WXL: /reloadmpq
+     static uint8_t m_loggingIn;
+     static CGTooltip* m_gameTooltip;
+     static CSimpleFrame* m_UISimpleParent;

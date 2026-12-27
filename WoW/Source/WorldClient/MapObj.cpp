@@ -943,6 +943,12 @@ static float WmoAlphaKeyRef() {
     return ref * (1.0f / 255.0f);
 }
 
+// WXL: batches are drawn as before patches 116 and 117 unless the building has a .s23 sidecar, which is what those
+// changes are for. [WMO] StockBatches=1 does it for every building (for tracking down faults).
+static bool WmoStockBatches(const CMapObj* mapObj) {
+    return !wxl::shader23::HasSidecar(mapObj) || wxl::ini::GetBool("WMO", "StockBatches", false);
+}
+
 // WXL: the alpha ref for a WMO batch, once its blend mode is set
 static void SetWmoAlphaRef(const SMOMaterial& material) {
     if (material.m_blendMode == GxBlend_AlphaKey) {
@@ -1031,7 +1037,7 @@ void CMapObj::UnifiedRender(CMapObjGroup* group, uint32_t index) {
             batch.m_flags &= 0xF;
         }
 
-        const bool deferredBlend = batch.m_texture < this->m_header->m_nTextures && this->m_materialList[batch.m_texture].m_blendMode >= 2;
+        const bool deferredBlend = batch.m_texture < this->m_header->m_nTextures && !WmoStockBatches(this) && this->m_materialList[batch.m_texture].m_blendMode >= 2;
 
         if (deferredBlend != (blendPass == 1)) {
             continue;
@@ -1050,7 +1056,7 @@ void CMapObj::UnifiedRender(CMapObjGroup* group, uint32_t index) {
         // transparency range of the batch list too (converted groups can have all of their batches there). Returns
         // false when there is no sidecar, the batch is not one of its materials, the material has a blend mode of its
         // own or a layer texture is still loading.
-        if (s23 && wxl::shader23::DrawBatch(s23, this, group, batch, material, fogMode)) {
+        if (s23 && !(WmoStockBatches(this) && i < group->m_transparencyBatchesCount) && wxl::shader23::DrawBatch(s23, this, group, batch, material, fogMode)) {
             continue;
         }
 
@@ -1107,7 +1113,7 @@ void CMapObj::UnifiedRender(CMapObjGroup* group, uint32_t index) {
         // which ignores the material's own blend mode. A converted group can have ALL of its batches in that range, so
         // a material that asks for a blend mode (additive glow, alpha) would be drawn solid. Those take the regular
         // path below, which honours the blend mode.
-        if (i >= group->m_transparencyBatchesCount || material.m_blendMode != 0) {
+        if (i >= group->m_transparencyBatchesCount || (material.m_blendMode != 0 && !WmoStockBatches(this))) {
             if (group->m_flags & 0x48) {
                 CMapObjGroup::SetLighting(group, (material.m_flags & 0x1) == 0);
                 if (s_shadowInterior) {
@@ -1133,7 +1139,7 @@ void CMapObj::UnifiedRender(CMapObjGroup* group, uint32_t index) {
                 SetShaderFogFromDayNight(fogMode);
             }
 
-            GxRsSet(GxRs_DepthWrite, static_cast<int32_t>(material.m_blendMode < 2)); // WXL: blended batches do not write depth
+            GxRsSet(GxRs_DepthWrite, static_cast<int32_t>(WmoStockBatches(this) || material.m_blendMode < 2)); // WXL: blended batches do not write depth
             GxRsSet(GxRs_BlendingMode, static_cast<int32_t>(material.m_blendMode));
             SetWmoAlphaRef(material);
             CMapObj::SelectWorldShaders();
@@ -1690,7 +1696,7 @@ void CMapObj::InteriorRender(CMapObjGroup* group, uint32_t index) {
         effect->SetCurrent();
 
         // WXL: see UnifiedRender: a batch with a blend mode of its own is not drawn as a two-pass transition batch
-        if (i >= group->m_transparencyBatchesCount || material.m_blendMode != 0) {
+        if (i >= group->m_transparencyBatchesCount || (material.m_blendMode != 0 && !WmoStockBatches(this))) {
             bool interiorBatch = i < static_cast<uint32_t>(group->m_transparencyBatchesCount + group->m_intBatchCount);
             SetShaderFogFromDayNight((material.m_flags & 0x2) == 0 ? fogMode : 0);
 

@@ -1554,6 +1554,11 @@ namespace wxl::shader23
         return root && material < root->matRecord.size() && root->matRecord[material] >= 0;
     }
 
+    bool HasSidecar(const CMapObj* mapObj)
+    {
+        return s_roots.find(mapObj) != s_roots.end();
+    }
+
     bool HasData(const CMapObj* mapObj)
     {
         return Find(mapObj) != nullptr;

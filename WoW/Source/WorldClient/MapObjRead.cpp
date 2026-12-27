@@ -17,6 +17,7 @@
 #include "WoW/Source/WorldClient/MapObj.h"
 #include "WoW/Source/WorldClient/MapObjGroup.h"
 #include "WoW/Source/WorldClient/MapObjShader23.h"
+#include "Engine/Source/WXL/Ini.h"
 #include "WoW/Source/WorldClient/WmoRetailInterior.h"
 
 // STATIC: 0x00ADFC4C
@@ -224,6 +225,10 @@ CMapObjGroup* CMapObj::AttenTransVerts(CMapObjGroup* group) {
 
     for (uint32_t b = 0; b < static_cast<uint32_t>(group->m_transparencyBatchesCount); b++) {
         const SMOBatch& batch = group->m_batchList[b];
+
+        if (!wxl::shader23::HasSidecar(this) || wxl::ini::GetBool("WMO", "StockBatches", false)) {
+            break;
+        }
 
         if (!this->m_materialList[batch.m_texture].m_blendMode && !wxl::shader23::IsLayered(this, batch.m_texture)) {
             continue;

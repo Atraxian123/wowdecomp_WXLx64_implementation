@@ -44,6 +44,9 @@ namespace wxl::shader23
     /// True when this root has a usable sidecar.
     bool HasData(const CMapObj* mapObj);
 
+    // True when the building has a .s23 sidecar, including one that is still being read
+    bool HasSidecar(const CMapObj* mapObj);
+
     /// True when the sidecar lists this MOMT material as a shader 23 one.
     bool IsLayered(const CMapObj* mapObj, uint32_t material);
 
