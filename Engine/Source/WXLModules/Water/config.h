@@ -73,6 +73,7 @@ struct Config
     float waterSpecular = 1.0f;
     float waterClarity = 0.7f;
     float waterZoneColors = 0.7f;
+    float waterFlow = 1.0f;
     float waterRipples = 0.5f;
     bool waterClientSplashes = false;
     int waterDebugView = 0;

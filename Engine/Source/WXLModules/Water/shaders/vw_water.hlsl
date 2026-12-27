@@ -14,6 +14,8 @@ static const float kDebugRippleWindowShade = 0.25;
 
 float3 ClassColour(float waterClass)
 {
+    [branch] if (waterClass > 7.5)    // a region's own water type
+        return frac((waterClass - 8) * float3(0.61, 0.37, 0.83) + float3(0.9, 0.5, 0.2));
     float3 primaries = saturate(1 - abs(waterClass - float3(1, 2, 3)));
     return primaries + saturate(1 - abs(waterClass - 4)) * float3(1, 1, 0);
 }
@@ -52,8 +54,9 @@ float4 main(float2 pixelIndex : VPOS) : COLOR0
         return float4(frac(z * 0.05).xxx, 1);
     }
     RippleSample ripples = SampleRipples(w);
-    WaveState waves = SampleWaves(w, ripples.slope);
-    float4 foamAlbedo = FoamAlbedo(w, waves);
+    WaterFlow flow = FlowAt(w);
+    WaveState waves = SampleWaves(w, flow, ripples.slope);
+    float4 foamAlbedo = FoamAlbedo(w, flow, waves);
 
     float3 N = normalize(float3(-waves.moments.xy, 1));
     float3 V = w.toCamera;

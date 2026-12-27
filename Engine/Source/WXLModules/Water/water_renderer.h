@@ -8,6 +8,8 @@
 #include "water_contacts.h"
 #include "water_data.h"
 #include "water_fft.h"
+#include "water_flow.h"
+#include "water_regions.h"
 #include "water_ripples.h"
 #include "water_types.h"
 
@@ -66,7 +68,7 @@ public:
     unsigned HeldResources() const;
     int FoamMaskPool() const;
     int UploadedMasks() const;
-    int RequiredMasks() const { return static_cast<int>(m_foamMasks.size()); }
+    int RequiredMasks() const;
     WaterRippleStats RippleStats() const;
     WaterRippleShading RippleShading() const;
     bool RipplesAvailable() const { return m_ripplesAvailable; }
@@ -122,14 +124,25 @@ private:
         Float4 rippleWindow;
         Float4 rippleShape;
         Float4 rippleFade;
+        Float4 flowWindow;
+        Float4 rapidsTintLow;
+        Float4 rapidsTintHigh;
+        Float4 rapidsFoam;
     };
 
     struct FoamMaskTexture
     {
-        int32_t sources[kWaveFoamMaskSlots];
+        int32_t sources[kPackedFoamMasks];
         bool packed;
-        bool present[kWaveFoamMaskSlots];
+        bool present[kPackedFoamMasks];
         IDirect3DTexture9* texture;
+        bool drawn;    // uploaded only once a water that needs it has been drawn
+    };
+
+    struct RegionChunk
+    {
+        float centre[2];
+        int preset;
     };
 
     // What the client had bound, and whether the device really said so (see wxl_d3d9_guard.hpp): a binding the device did
@@ -149,13 +162,24 @@ private:
     bool Skip(const char* reason);
     bool EnsureShaders(IDirect3DDevice9* dev);
     bool EnsureStateBlock(IDirect3DDevice9* dev);
+    void EnsureFlowWindow(IDirect3DDevice9* dev);
     bool EnsureCopies(IDirect3DDevice9* dev, IDirect3DSurface9* target, UINT w, UINT h);
     bool EnsureFlatTexture(IDirect3DDevice9* dev);
     void PlanFoamMasks(const WaterData& data);
     void EnsureMasks(IDirect3DDevice9* dev);
     void ReleaseMasks();
     const FoamMaskTexture* SingleMask(int32_t index) const;
-    const FoamMaskTexture* WaveFoamMasks(const WaterPreset& preset) const;
+    const FoamMaskTexture* PackedMasks(const WaterPreset& preset) const;
+    void RequireMasksOf(const WaterPreset& preset);
+    void RequireDrawnMasks(const WaterData& data);
+    static uint32_t TilesOf(const WaterPreset& preset);
+    void EnsureRegionMap(IDirect3DDevice9* dev);
+    bool FillRegionMap(const std::vector<WaterRegionChunk>& chunks);
+    uint32_t RegionPresetsInView() const;
+    void TagRegions(IDirect3DDevice9* dev);
+    void ShadeTagged(IDirect3DDevice9* dev, const WaterPreset& preset, WaterClass waterClass, int region,
+                     double seconds);
+    Float4 DepthDecode() const;
     IDirect3DTexture9* MaskTexture(int32_t index) const;
     bool MaskPresent(const WaterPreset& preset, int slot) const;
     bool UsableTargets(IDirect3DSurface9* depthSurface, const D3DVIEWPORT9& vp, D3DSURFACE_DESC& depthDesc);
@@ -203,6 +227,18 @@ private:
     IDirect3DTexture9* m_sceneDepth = nullptr;
     IDirect3DTexture9* m_waterDepth = nullptr;
     IDirect3DTexture9* m_flat = nullptr;
+    IDirect3DTexture9* m_flow = nullptr;    // river flow of the 3x3 ADT tiles around the camera
+    FlowWindow m_flowWindow;
+    uint32_t m_flowRevision = 0;
+    bool m_flowFailed = false;
+    IDirect3DPixelShader9* m_regionTag = nullptr;
+    IDirect3DTexture9* m_regionMap = nullptr;    // one texel per map chunk: its water type
+    std::vector<RegionChunk> m_regionChunks;
+    int m_regionMapId = -1;
+    uint32_t m_regionRevision = 0;
+    uint32_t m_regionWaterRevision = 0;
+    bool m_regionFailed = false;
+    uint32_t m_regionPresets = 0;    // region types in view this frame
     std::vector<FoamMaskTexture> m_foamMasks;
     bool m_masksPlanned = false;
     bool m_masksUploaded = false;

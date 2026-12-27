@@ -3,6 +3,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -88,6 +89,16 @@ uint64_t MipChainBytes(const WaterMask& info)
     return bytes;
 }
 
+bool HoldsCoverage(const MaskRecord& mask)
+{
+    return mask.mipDataSize == MipChainBytes(mask.info) * kCoverageTexelBytes;
+}
+
+bool HoldsColours(const MaskRecord& mask)
+{
+    return mask.mipDataSize == MipChainBytes(mask.info) * kColouredTexelBytes;
+}
+
 bool IndexInRange(int32_t index, size_t count)
 {
     return index == kWaterNoIndex || (index >= 0 && static_cast<size_t>(index) < count);
@@ -117,6 +128,11 @@ bool AllFinite(const WaterFftTile& t)
 {
     return IsFinite(t.size) && IsFinite(t.amplitude) && IsFinite(t.windMultiplier) && IsFinite(t.windAlignment) &&
            AllFinite(t.foam) && AllFinite(t.oxygen);
+}
+
+bool WholeYards(float size)
+{
+    return size >= 1.0f && std::floor(size) == size;
 }
 
 bool AllFinite(const WaterMask& m)
@@ -180,7 +196,7 @@ const char* ParseWaterFile(const uint8_t* bytes, size_t size, WaterFile& out)
     std::vector<ByteRange> chains;
     for (const MaskRecord& mask : out.masks)
     {
-        if (!MaskGeometryValid(mask.info) || mask.mipDataSize != MipChainBytes(mask.info))
+        if (!MaskGeometryValid(mask.info) || !(HoldsCoverage(mask) || HoldsColours(mask)))
             return "a mask's mip chain does not match its size";
         chains.push_back({mask.mipDataOffset, static_cast<uint64_t>(mask.mipDataOffset) + mask.mipDataSize});
     }
@@ -194,11 +210,12 @@ std::vector<const uint8_t*> MipLevels(const MaskRecord& mask, const uint8_t* mip
 {
     std::vector<const uint8_t*> levels;
     const uint8_t* texels = mipData + mask.mipDataOffset;
+    const size_t texelBytes = HoldsColours(mask) ? kColouredTexelBytes : kCoverageTexelBytes;
     for (uint32_t level = 0; level < mask.info.mipCount; ++level)
     {
         levels.push_back(texels);
         const size_t side = MipSize(mask.info.size, level);
-        texels += side * side;
+        texels += side * side * texelBytes;
     }
     return levels;
 }
@@ -249,7 +266,7 @@ bool WaterData::LoadFromMemory(const uint8_t* bytes, size_t size)
     for (const MaskRecord& mask : file.masks)
     {
         levels.push_back(MipLevels(mask, file.mipData));
-        views.push_back({mask.info, levels.back().data()});
+        views.push_back({mask.info, levels.back().data(), HoldsColours(mask)});
     }
     if (!Assign(file.presets.data(), static_cast<int>(file.presets.size()), file.tiles.data(),
                 static_cast<int>(file.tiles.size()), views.data(), static_cast<int>(views.size())))
@@ -280,6 +297,7 @@ bool WaterData::Assign(const WaterPreset* presets, int presetCount, const WaterF
         }
         WaterMaskLevels levels;
         levels.info = masks[m].info;
+        levels.coloured = masks[m].coloured;
         for (uint32_t level = 0; level < masks[m].info.mipCount; ++level)
         {
             const size_t side = MipSize(masks[m].info.size, level);
@@ -289,7 +307,7 @@ bool WaterData::Assign(const WaterPreset* presets, int presetCount, const WaterF
                 Clear();
                 return false;
             }
-            levels.levels.emplace_back(texels, texels + side * side);
+            levels.levels.emplace_back(texels, texels + side * side * levels.TexelBytes());
         }
         m_masks.push_back(std::move(levels));
     }
@@ -313,11 +331,16 @@ void WaterData::Clear()
 
 const WaterPreset* WaterData::Preset(WaterClass waterClass) const
 {
-    const uint32_t id = ForeverLiquidOf(waterClass);
-    for (const WaterPreset& preset : m_presets)
-        if (id && preset.foreverLiquidId == id)
-            return &preset;
-    return nullptr;
+    const int index = PresetIndexOf(ForeverLiquidOf(waterClass));
+    return index >= 0 ? &m_presets[static_cast<size_t>(index)] : nullptr;
+}
+
+int WaterData::PresetIndexOf(uint32_t foreverLiquidId) const
+{
+    for (size_t i = 0; i < m_presets.size(); ++i)
+        if (foreverLiquidId && m_presets[i].foreverLiquidId == foreverLiquidId)
+            return static_cast<int>(i);
+    return kWaterNoIndex;
 }
 
 bool WaterData::Validate() const
@@ -341,12 +364,12 @@ bool WaterData::Validate() const
         for (uint32_t level = 0; level < mask.info.mipCount; ++level)
         {
             const uint32_t side = MipSize(mask.info.size, level);
-            if (mask.levels[level].size() != static_cast<size_t>(side) * side)
+            if (mask.levels[level].size() != static_cast<size_t>(side) * side * mask.TexelBytes())
                 return false;
         }
     }
     for (const WaterFftTile& tile : m_tiles)
-        if (!AllFinite(tile) || !(tile.size > 0.0f))
+        if (!AllFinite(tile) || !WholeYards(tile.size))
             return false;
     return true;
 }
@@ -357,40 +380,76 @@ WaterData& GlobalWaterData()
     return data;
 }
 
-WaterPackedMask PackWaveFoamMasks(const std::vector<WaterMaskLevels>& masks,
-                                  const int32_t (&indices)[kWaveFoamMaskSlots])
+namespace
+{
+bool HoldsWholeChain(const WaterMaskLevels& mask)
+{
+    return (mask.info.size & (mask.info.size - 1)) == 0 && mask.levels.size() == FullMipCount(mask.info.size);
+}
+
+std::vector<uint8_t> CoverageLevel(const WaterMaskLevels& mask, uint32_t side)
+{
+    const uint32_t stored = std::min(side, mask.info.size);
+    const size_t level = mask.levels.size() - FullMipCount(stored);
+    std::vector<uint8_t> coverage(static_cast<size_t>(side) * side);
+    if (stored == side)
+    {
+        for (size_t texel = 0; texel < coverage.size(); ++texel)
+            coverage[texel] = mask.Coverage(level, texel);
+        return coverage;
+    }
+    const float storedPerTexel = static_cast<float>(stored) / static_cast<float>(side);
+    const uint32_t wrap = stored - 1;
+    for (uint32_t y = 0; y < side; ++y)
+    {
+        const float v = (static_cast<float>(y) + 0.5f) * storedPerTexel - 0.5f + static_cast<float>(stored);
+        const uint32_t row = static_cast<uint32_t>(v);
+        const float down = v - static_cast<float>(row);
+        for (uint32_t x = 0; x < side; ++x)
+        {
+            const float u = (static_cast<float>(x) + 0.5f) * storedPerTexel - 0.5f + static_cast<float>(stored);
+            const uint32_t column = static_cast<uint32_t>(u);
+            const float across = u - static_cast<float>(column);
+            auto at = [&](uint32_t r, uint32_t c) {
+                return static_cast<float>(mask.Coverage(level, static_cast<size_t>(r & wrap) * stored + (c & wrap)));
+            };
+            const float upper = at(row, column) * (1.0f - across) + at(row, column + 1) * across;
+            const float lower = at(row + 1, column) * (1.0f - across) + at(row + 1, column + 1) * across;
+            coverage[static_cast<size_t>(y) * side + x] =
+                static_cast<uint8_t>(upper * (1.0f - down) + lower * down + 0.5f);
+        }
+    }
+    return coverage;
+}
+}
+
+WaterPackedMask PackFoamMasks(const std::vector<WaterMaskLevels>& masks, const int32_t (&indices)[kPackedFoamMasks])
 {
     WaterPackedMask packed;
-    const WaterMaskLevels* sources[kWaveFoamMaskSlots] = {};
-    const WaterMaskLevels* layout = nullptr;
-    for (int slot = 0; slot < kWaveFoamMaskSlots; ++slot)
+    for (int slot = 0; slot < kPackedFoamMasks; ++slot)
     {
         const int32_t index = indices[slot];
-        if (index < 0 || static_cast<size_t>(index) >= masks.size())
-            continue;
-        const WaterMaskLevels& mask = masks[index];
-        if (!layout)
-            layout = &mask;
-        if (mask.info.size != layout->info.size || mask.levels.size() != layout->levels.size())
-            continue;
-        sources[slot] = &mask;
-        packed.present[slot] = true;
+        packed.present[slot] =
+            index >= 0 && static_cast<size_t>(index) < masks.size() && HoldsWholeChain(masks[index]);
+        if (packed.present[slot])
+            packed.size = std::max(packed.size, masks[index].info.size);
     }
-    if (!layout)
-        return packed;
-    packed.size = layout->info.size;
-    for (size_t level = 0; level < layout->levels.size(); ++level)
+    for (uint32_t side = packed.size; side > 0; side >>= 1)
     {
-        std::vector<uint32_t> texels(layout->levels[level].size(), kPackedMaskOpaque);
-        for (int slot = 0; slot < kWaveFoamMaskSlots; ++slot)
+        std::vector<uint32_t> texels(static_cast<size_t>(side) * side, 0u);
+        std::vector<uint8_t> coverage;
+        int32_t held = kWaterNoIndex;
+        for (int slot = 0; slot < kPackedFoamMasks; ++slot)
         {
-            if (!sources[slot])
+            if (!packed.present[slot])
                 continue;
-            const std::vector<uint8_t>& source = sources[slot]->levels[level];
-            for (size_t i = 0; i < texels.size(); ++i)
-                texels[i] |= static_cast<uint32_t>(source[i]) << kPackedMaskChannelShift[slot];
+            if (held != indices[slot])
+                coverage = CoverageLevel(masks[indices[slot]], side);
+            held = indices[slot];
+            for (size_t texel = 0; texel < texels.size(); ++texel)
+                texels[texel] |= static_cast<uint32_t>(coverage[texel]) << kPackedMaskChannelShift[slot];
         }
         packed.levels.push_back(std::move(texels));
     }
     return packed;
-}
+}

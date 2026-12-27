@@ -1,6 +1,8 @@
 // See water_driver.h.
 // Copyright (C) 2026 WarcraftXL (GPLv3, see LICENSE)
 
+#include "water_flow.h"
+#include "water_regions.h"
 #include "water_driver.h"
 
 #include "bridge.h"
@@ -472,6 +474,11 @@ bool Start(const WxlApi* api)
     GlobalConfig().Load(dir + "wxl-modern-water.ini");
     if (g_fogEnabled)
         GlobalFogData().Load(dir + "fogdata.bin"); // without it the layers are derived from the client's lighting
+    if (g_waterAllowed)
+    {
+        GlobalWaterFlow().Load(dir + "waterflow.bin");    // optional: without it the rivers stay still
+        GlobalWaterRegions().Load(dir + "watertypes.bin");    // optional: one lake and one river type without it
+    }
     if (g_waterAllowed && !GlobalWaterData().Load(dir + "waterdata.bin"))
     {
         g_waterAllowed = false;

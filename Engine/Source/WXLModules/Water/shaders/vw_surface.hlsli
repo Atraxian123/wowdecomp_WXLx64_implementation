@@ -9,6 +9,26 @@ static const float kMinRayRise = 1e-4;
 static const float kRippleSlopeScale = 3;
 static const float kRippleFullDetailTexels = 2;
 static const float kRippleDetailFadeTexels = 2;
+static const float kFlowTileTexels = 256;
+static const float kFlowWindowTexels = 768;
+static const float kFlowDecode = 1.9921875;
+static const float kFlowSpeedScale = 0.70710677;
+static const float kFlowTravelYards = 50;
+static const float kFlowReachYards = 533;
+static const float kFlowFadeYards = 133;
+static const float kFlowWaveBoost = 20;
+static const float kSlowestFlow = 0.001;
+static const float kRapidsOnset = 0.22;
+static const float kRapidsRise = 3.030303;
+static const float kRapidsSecondTapShift = 0.1;
+
+struct WaterFlow
+{
+    float2 firstTap;
+    float2 secondTap;
+    float secondWeight;
+    float speed;
+};
 
 struct WaterPixel
 {
@@ -80,14 +100,46 @@ WaterPixel ReconstructWaterPixel(float2 pixel)
     return w;
 }
 
-float4 SampleTile(sampler2D tile, WaterPixel w, float inverseSize)
+float4 SampleTile(sampler2D tile, WaterPixel w, float2 position, float inverseSize)
 {
-    return tex2Dgrad(tile, w.position.xy * inverseSize, w.footprintX * inverseSize, w.footprintY * inverseSize);
+    return tex2Dgrad(tile, position * inverseSize, w.footprintX * inverseSize, w.footprintY * inverseSize);
 }
 
-float2 SampleFoamState(sampler2D state, WaterPixel w, float inverseSize)
+float2 SampleFoamState(sampler2D state, float2 position, float inverseSize)
 {
-    return tex2Dlod(state, float4(w.position.xy * inverseSize, 0, 0)).xy;
+    return tex2Dlod(state, float4(position * inverseSize, 0, 0)).xy;
+}
+
+float2 FlowVector(WaterPixel w)
+{
+    float2 tilePosition = (kAdtGridOrigin - w.position.yx) * kAdtTilesPerYard;
+    float2 tile = floor(tilePosition);
+    float2 texel = (tile - FlowWindowFirstTile()) * kFlowTileTexels + 0.5 +
+                   (tilePosition - tile) * (kFlowTileTexels - 1);
+    float2 redGreen = tex2Dlod(sFlow, float4(texel / kFlowWindowTexels, 0, 0)).ra;
+    return redGreen * kFlowDecode - 1;
+}
+
+WaterFlow FlowAt(WaterPixel w)
+{
+    WaterFlow flow;
+    flow.firstTap = w.position.xy;
+    flow.secondTap = w.position.xy;
+    flow.secondWeight = 0;
+    flow.speed = 0;
+    float2 away = abs(w.position.xy - CameraPositionWorld().xy);
+    float reach = FlowStrength() * saturate((kFlowReachYards - max(away.x, away.y)) / kFlowFadeYards);
+    [branch] if (reach > 0)
+    {
+        float2 vectorHere = FlowVector(w) * reach;
+        float speed = length(vectorHere) * kFlowSpeedScale;
+        float2 travel = float2(vectorHere.y, -vectorHere.x) * kFlowTravelYards;
+        flow.speed = speed > kSlowestFlow ? speed : 0;
+        flow.firstTap += travel * FlowPhase();
+        flow.secondTap += travel * frac(FlowPhase() + 0.5);
+        flow.secondWeight = 2 * abs(FlowPhase() - 0.5);
+    }
+    return flow;
 }
 
 float Tanh(float x)
@@ -133,33 +185,37 @@ RippleSample SampleRipples(WaterPixel w)
     return ripples;
 }
 
-WaveState SampleWaves(WaterPixel w, float2 rippleSlope)
+WaveState SampleWavesAt(WaterPixel w, float2 position, float4 weight)
+{
+    float4 inverseSize = cInverseTileSizes;
+    WaveState waves;
+    waves.moments = weight.x * SampleTile(sSurface0, w, position, inverseSize.x) +
+                    weight.y * SampleTile(sSurface1, w, position, inverseSize.y) +
+                    weight.z * SampleTile(sSurface2, w, position, inverseSize.z) +
+                    weight.w * SampleTile(sSurface3, w, position, inverseSize.w);
+    waves.foam = weight.x * SampleFoamState(sFoamState0, position, inverseSize.x) +
+                 weight.y * SampleFoamState(sFoamState1, position, inverseSize.y) +
+                 weight.z * SampleFoamState(sFoamState2, position, inverseSize.z) +
+                 weight.w * SampleFoamState(sFoamState3, position, inverseSize.w);
+    return waves;
+}
+
+WaveState SampleWaves(WaterPixel w, WaterFlow flow, float2 rippleSlope)
 {
     float4 inverseSize = cInverseTileSizes;
     float4 weight = float4(ShallowTileWeight(inverseSize.x, w.columnDepth),
                            ShallowTileWeight(inverseSize.y, w.columnDepth),
                            ShallowTileWeight(inverseSize.z, w.columnDepth),
                            ShallowTileWeight(inverseSize.w, w.columnDepth));
-    WaveState waves = (WaveState)0;
-    [branch] if (weight.x > 0)
+    WaveState waves = SampleWavesAt(w, flow.firstTap, weight);
+    [branch] if (flow.speed > 0)
     {
-        waves.moments += weight.x * SampleTile(sSurface0, w, inverseSize.x);
-        waves.foam += weight.x * SampleFoamState(sFoamState0, w, inverseSize.x);
-    }
-    [branch] if (weight.y > 0)
-    {
-        waves.moments += weight.y * SampleTile(sSurface1, w, inverseSize.y);
-        waves.foam += weight.y * SampleFoamState(sFoamState1, w, inverseSize.y);
-    }
-    [branch] if (weight.z > 0)
-    {
-        waves.moments += weight.z * SampleTile(sSurface2, w, inverseSize.z);
-        waves.foam += weight.z * SampleFoamState(sFoamState2, w, inverseSize.z);
-    }
-    [branch] if (weight.w > 0)
-    {
-        waves.moments += weight.w * SampleTile(sSurface3, w, inverseSize.w);
-        waves.foam += weight.w * SampleFoamState(sFoamState3, w, inverseSize.w);
+        // two samples half a period apart, so each can jump back while the other is shown
+        WaveState second = SampleWavesAt(w, flow.secondTap, weight);
+        float boost = 1 + kFlowWaveBoost * flow.speed;
+        waves.moments = lerp(waves.moments, second.moments, flow.secondWeight) *
+                        float4(boost, boost, boost * boost, boost * boost);
+        waves.foam = lerp(waves.foam, second.foam, flow.secondWeight) * boost;
     }
     waves.moments.xy += rippleSlope;
     return waves;
@@ -190,7 +246,10 @@ float4 TintedFoam(int slot, float maskCoverage)
 
 float4 FoamLayer(sampler2D mask, int slot, float2 uv, float2 dx, float2 dy)
 {
-    return TintedFoam(slot, tex2Dgrad(mask, uv, dx, dy).r);
+    float4 texel = tex2Dgrad(mask, uv, dx, dy);
+    float ownColours = MaskHoldsColours(slot);
+    float4 tinted = TintedFoam(slot, lerp(texel.r, texel.a, ownColours));
+    return float4(lerp(tinted.rgb, GammaToLinear(texel.rgb), ownColours), tinted.a);
 }
 
 float FoamFade(float distance, float fadeDistance)
@@ -214,7 +273,21 @@ float4 WaveFoam(float2 adtUv, float2 dx, float2 dy, float f)
     return saturate(low * rootF + mid * f * rootF + high * pow(f, 4.5)) * WaveFoamIntensity();
 }
 
-float4 FoamAlbedo(WaterPixel w, WaveState waves)
+float4 RapidsTap(WaterPixel w, float2 position, float shift)
+{
+    float scale = RapidsFoamScale();
+    float coverage = tex2Dgrad(sWaveFoamMasks, position * scale + RapidsFoamScroll() + shift, w.footprintX * scale,
+                               w.footprintY * scale).a;
+    return float4(lerp(cRapidsTintLow.rgb, cRapidsTintHigh.rgb, coverage), coverage);
+}
+
+float RapidsAmount(float speed)
+{
+    float t = saturate((sqrt(speed) - kRapidsOnset) * kRapidsRise);
+    return t * t * (3 - 2 * t) * RapidsFoamIntensity();
+}
+
+float4 FoamAlbedo(WaterPixel w, WaterFlow flow, WaveState waves)
 {
     float2 adtUv = AdtUv(w.position, waves.moments.xy);
     float2 dx = -w.footprintX.yx * kAdtTilesPerYard;
@@ -231,5 +304,9 @@ float4 FoamAlbedo(WaterPixel w, WaveState waves)
     [branch] if (depthWeight > 0)
         foam += depthWeight * FoamLayer(sDepthFoamMask, kDepthFoamSlot, adtUv * cDepthFadeFoam.y + cDepthFoamScroll.xy,
                                         dx * cDepthFadeFoam.y, dy * cDepthFadeFoam.y);
+    float rapids = RapidsAmount(flow.speed);
+    [branch] if (rapids > 0)
+        foam += rapids * lerp(RapidsTap(w, flow.firstTap, 0), RapidsTap(w, flow.secondTap, kRapidsSecondTapShift),
+                              flow.secondWeight);
     return saturate(foam);
 }

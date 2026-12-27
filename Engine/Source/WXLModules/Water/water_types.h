@@ -13,7 +13,7 @@ enum class WaterClass : uint8_t
 
 constexpr int kWaterClassCount = 5;
 constexpr int kWaterPresetTiles = 4;
-constexpr int kWaterMaxTiles = 8;
+constexpr int kWaterMaxTiles = 12;
 constexpr int kWaterMaskSlots = 6;
 constexpr int32_t kWaterNoIndex = -1;
 
@@ -87,4 +87,10 @@ inline uint32_t ForeverLiquidOf(WaterClass waterClass)
     default:
         return 0;
     }
+}
+
+// The class a regional water type is shaded as: river chunks as rivers, every other type as a lake.
+inline WaterClass ClassOfRegionalLiquid(uint32_t foreverLiquidId)
+{
+    return foreverLiquidId == kForeverGenericRiver ? WaterClass::River : WaterClass::Lake;
 }

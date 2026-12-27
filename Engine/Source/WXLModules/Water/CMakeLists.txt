@@ -117,6 +117,7 @@ volfog_shader(ps_vw_fft_mip_pair vw_fft_mip.hlsl ps_3_0 /DPAIRED=1)
 
 volfog_shader(ps_vw_depth vw_linear_depth.hlsl ps_3_0 /DPACKED_DEPTH=0)
 volfog_shader(ps_vw_depth_packed vw_linear_depth.hlsl ps_3_0 /DPACKED_DEPTH=1)
+volfog_shader(ps_vw_region_tag vw_region_tag.hlsl ps_3_0)
 volfog_shader(ps_vw_shade_low vw_water.hlsl ps_3_0 /DSSR_STEPS=0)
 volfog_shader(ps_vw_shade_mid vw_water.hlsl ps_3_0 /DSSR_STEPS=8)
 volfog_shader(ps_vw_shade_high vw_water.hlsl ps_3_0 /DSSR_STEPS=16)
@@ -165,4 +166,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/fogdata.bin")
     add_custom_command(TARGET wxl_water POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/fogdata.bin"
                 "${WXL_WATER_MODULE_DIR}/wxl_water/fogdata.bin")
+endif()
+
+# River flow (optional): data/waterflow.bin, from Luxvelum's data folder.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/waterflow.bin")
+    add_custom_command(TARGET wxl_water POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/waterflow.bin"
+                "${WXL_WATER_MODULE_DIR}/wxl_water/waterflow.bin")
+endif()
+
+# Water types by region (optional): data/watertypes.bin, from Luxvelum's data folder.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/watertypes.bin")
+    add_custom_command(TARGET wxl_water POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/watertypes.bin"
+                "${WXL_WATER_MODULE_DIR}/wxl_water/watertypes.bin")
 endif()

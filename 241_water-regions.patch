@@ -1,0 +1,1981 @@
+diff --git a/Engine/Source/WXLModules/Water/CMakeLists.txt b/Engine/Source/WXLModules/Water/CMakeLists.txt
+index ec4c2ee..c3bbf86 100644
+--- a/Engine/Source/WXLModules/Water/CMakeLists.txt
++++ b/Engine/Source/WXLModules/Water/CMakeLists.txt
+@@ -117,6 +117,7 @@ volfog_shader(ps_vw_fft_mip_pair vw_fft_mip.hlsl ps_3_0 /DPAIRED=1)
+ 
+ volfog_shader(ps_vw_depth vw_linear_depth.hlsl ps_3_0 /DPACKED_DEPTH=0)
+ volfog_shader(ps_vw_depth_packed vw_linear_depth.hlsl ps_3_0 /DPACKED_DEPTH=1)
++volfog_shader(ps_vw_region_tag vw_region_tag.hlsl ps_3_0)
+ volfog_shader(ps_vw_shade_low vw_water.hlsl ps_3_0 /DSSR_STEPS=0)
+ volfog_shader(ps_vw_shade_mid vw_water.hlsl ps_3_0 /DSSR_STEPS=8)
+ volfog_shader(ps_vw_shade_high vw_water.hlsl ps_3_0 /DSSR_STEPS=16)
+@@ -173,3 +174,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/waterflow.bin")
+         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/waterflow.bin"
+                 "${WXL_WATER_MODULE_DIR}/wxl_water/waterflow.bin")
+ endif()
++
++# Water types by region (optional): data/watertypes.bin, from Luxvelum's data folder.
++if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/watertypes.bin")
++    add_custom_command(TARGET wxl_water POST_BUILD
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/watertypes.bin"
++                "${WXL_WATER_MODULE_DIR}/wxl_water/watertypes.bin")
++endif()
+diff --git a/Engine/Source/WXLModules/Water/shaders/vw_constants.hlsli b/Engine/Source/WXLModules/Water/shaders/vw_constants.hlsli
+index 790a53b..ad6354c 100644
+--- a/Engine/Source/WXLModules/Water/shaders/vw_constants.hlsli
++++ b/Engine/Source/WXLModules/Water/shaders/vw_constants.hlsli
+@@ -30,6 +30,9 @@ float4 cRippleWindow : register(c65);
+ float4 cRippleShape : register(c66);
+ float4 cRippleFade : register(c67);
+ float4 cFlowWindow : register(c68);
++float4 cRapidsTintLow : register(c69);
++float4 cRapidsTintHigh : register(c70);
++float4 cRapidsFoam : register(c71);
+ 
+ sampler2D sSceneColour : register(s0);
+ sampler2D sSceneDepth : register(s1);
+@@ -269,3 +272,23 @@ float FlowPhase()
+ {
+     return cFlowWindow.w;
+ }
++
++float MaskHoldsColours(int slot)
++{
++    return cMaskTints[slot * 2 + 1].w;
++}
++
++float RapidsFoamIntensity()
++{
++    return cRapidsFoam.x;
++}
++
++float RapidsFoamScale()
++{
++    return cRapidsFoam.y;
++}
++
++float2 RapidsFoamScroll()
++{
++    return cRapidsFoam.zw;
++}
+diff --git a/Engine/Source/WXLModules/Water/shaders/vw_region_tag.hlsl b/Engine/Source/WXLModules/Water/shaders/vw_region_tag.hlsl
+new file mode 100644
+index 0000000..37b50e1
+--- /dev/null
++++ b/Engine/Source/WXLModules/Water/shaders/vw_region_tag.hlsl
+@@ -0,0 +1,32 @@
++#include "vf_common.hlsli"
++
++static const float kMapGridOrigin = 17066.666;
++static const float kMapGridsPerYard = 1.0 / 34133.333;
++static const float kRegionByteMax = 255;
++
++float4 cRegionDepthDecode : register(c9);
++float4 cRegionWanted : register(c10);
++
++sampler2D sWaterRegions : register(s0);
++sampler2D sTaggedWaterDepth : register(s1);
++
++float TaggedWaterViewDepth(float2 pixel)
++{
++    float2 uv = (pixel - ViewportOrigin()) / ViewportSize();
++    return dot(tex2Dlod(sTaggedWaterDepth, float4(uv, 0, 0)).rgb, cRegionDepthDecode.rgb);
++}
++
++float RegionAt(float2 worldXy)
++{
++    float2 gridUv = (kMapGridOrigin - worldXy.yx) * kMapGridsPerYard;
++    return tex2Dlod(sWaterRegions, float4(gridUv, 0, 0)).r * kRegionByteMax;
++}
++
++float4 main(float2 pixelIndex : VPOS) : COLOR0
++{
++    float2 pixel = pixelIndex + 0.5;
++    float3 worldRay = ViewToWorldDirection(ViewRayAtUnitDepth(pixel));
++    float3 position = CameraPositionWorld() + worldRay * TaggedWaterViewDepth(pixel);
++    clip(0.5 - abs(RegionAt(position.xy) - cRegionWanted.x));
++    return 0;
++}
+diff --git a/Engine/Source/WXLModules/Water/shaders/vw_surface.hlsli b/Engine/Source/WXLModules/Water/shaders/vw_surface.hlsli
+index 6d505cd..a6ff6f1 100644
+--- a/Engine/Source/WXLModules/Water/shaders/vw_surface.hlsli
++++ b/Engine/Source/WXLModules/Water/shaders/vw_surface.hlsli
+@@ -18,6 +18,9 @@ static const float kFlowReachYards = 533;
+ static const float kFlowFadeYards = 133;
+ static const float kFlowWaveBoost = 20;
+ static const float kSlowestFlow = 0.001;
++static const float kRapidsOnset = 0.22;
++static const float kRapidsRise = 3.030303;
++static const float kRapidsSecondTapShift = 0.1;
+ 
+ struct WaterFlow
+ {
+@@ -243,7 +246,10 @@ float4 TintedFoam(int slot, float maskCoverage)
+ 
+ float4 FoamLayer(sampler2D mask, int slot, float2 uv, float2 dx, float2 dy)
+ {
+-    return TintedFoam(slot, tex2Dgrad(mask, uv, dx, dy).r);
++    float4 texel = tex2Dgrad(mask, uv, dx, dy);
++    float ownColours = MaskHoldsColours(slot);
++    float4 tinted = TintedFoam(slot, lerp(texel.r, texel.a, ownColours));
++    return float4(lerp(tinted.rgb, GammaToLinear(texel.rgb), ownColours), tinted.a);
+ }
+ 
+ float FoamFade(float distance, float fadeDistance)
+@@ -267,7 +273,21 @@ float4 WaveFoam(float2 adtUv, float2 dx, float2 dy, float f)
+     return saturate(low * rootF + mid * f * rootF + high * pow(f, 4.5)) * WaveFoamIntensity();
+ }
+ 
+-float4 FoamAlbedo(WaterPixel w, WaveState waves)
++float4 RapidsTap(WaterPixel w, float2 position, float shift)
++{
++    float scale = RapidsFoamScale();
++    float coverage = tex2Dgrad(sWaveFoamMasks, position * scale + RapidsFoamScroll() + shift, w.footprintX * scale,
++                               w.footprintY * scale).a;
++    return float4(lerp(cRapidsTintLow.rgb, cRapidsTintHigh.rgb, coverage), coverage);
++}
++
++float RapidsAmount(float speed)
++{
++    float t = saturate((sqrt(speed) - kRapidsOnset) * kRapidsRise);
++    return t * t * (3 - 2 * t) * RapidsFoamIntensity();
++}
++
++float4 FoamAlbedo(WaterPixel w, WaterFlow flow, WaveState waves)
+ {
+     float2 adtUv = AdtUv(w.position, waves.moments.xy);
+     float2 dx = -w.footprintX.yx * kAdtTilesPerYard;
+@@ -284,5 +304,9 @@ float4 FoamAlbedo(WaterPixel w, WaveState waves)
+     [branch] if (depthWeight > 0)
+         foam += depthWeight * FoamLayer(sDepthFoamMask, kDepthFoamSlot, adtUv * cDepthFadeFoam.y + cDepthFoamScroll.xy,
+                                         dx * cDepthFadeFoam.y, dy * cDepthFadeFoam.y);
++    float rapids = RapidsAmount(flow.speed);
++    [branch] if (rapids > 0)
++        foam += rapids * lerp(RapidsTap(w, flow.firstTap, 0), RapidsTap(w, flow.secondTap, kRapidsSecondTapShift),
++                              flow.secondWeight);
+     return saturate(foam);
+ }
+diff --git a/Engine/Source/WXLModules/Water/shaders/vw_water.hlsl b/Engine/Source/WXLModules/Water/shaders/vw_water.hlsl
+index 27e851f..f2d4360 100644
+--- a/Engine/Source/WXLModules/Water/shaders/vw_water.hlsl
++++ b/Engine/Source/WXLModules/Water/shaders/vw_water.hlsl
+@@ -14,6 +14,8 @@ static const float kDebugRippleWindowShade = 0.25;
+ 
+ float3 ClassColour(float waterClass)
+ {
++    [branch] if (waterClass > 7.5)    // a region's own water type
++        return frac((waterClass - 8) * float3(0.61, 0.37, 0.83) + float3(0.9, 0.5, 0.2));
+     float3 primaries = saturate(1 - abs(waterClass - float3(1, 2, 3)));
+     return primaries + saturate(1 - abs(waterClass - 4)) * float3(1, 1, 0);
+ }
+@@ -52,8 +54,9 @@ float4 main(float2 pixelIndex : VPOS) : COLOR0
+         return float4(frac(z * 0.05).xxx, 1);
+     }
+     RippleSample ripples = SampleRipples(w);
+-    WaveState waves = SampleWaves(w, FlowAt(w), ripples.slope);
+-    float4 foamAlbedo = FoamAlbedo(w, waves);
++    WaterFlow flow = FlowAt(w);
++    WaveState waves = SampleWaves(w, flow, ripples.slope);
++    float4 foamAlbedo = FoamAlbedo(w, flow, waves);
+ 
+     float3 N = normalize(float3(-waves.moments.xy, 1));
+     float3 V = w.toCamera;
+diff --git a/Engine/Source/WXLModules/Water/water_data.cpp b/Engine/Source/WXLModules/Water/water_data.cpp
+index edc73ea..d8bfc01 100644
+--- a/Engine/Source/WXLModules/Water/water_data.cpp
++++ b/Engine/Source/WXLModules/Water/water_data.cpp
+@@ -1,396 +1,455 @@
+-#include "water_data.h"
+-
+-#include "log.h"
+-
+-#include <algorithm>
+-#include <cstdio>
+-#include <cstring>
+-
+-namespace
+-{
+-constexpr char kFileMagic[4] = {'V', 'W', 'D', '1'};
+-constexpr uint32_t kFormatVersion = 1;
+-constexpr uint32_t kMaxMaskSide = 8192;
+-constexpr long kMaxFileBytes = 64L * 1024 * 1024;
+-constexpr uint32_t kFloatExponentBits = 0x7F800000u;
+-
+-struct Section
+-{
+-    uint32_t offset;
+-    uint32_t count;
+-    uint32_t recordSize;
+-};
+-
+-struct Header
+-{
+-    char magic[4];
+-    uint32_t version;
+-    uint32_t fileSize;
+-    Section presets;
+-    Section tiles;
+-    Section masks;
+-    uint32_t mipDataOffset;
+-    uint32_t mipDataSize;
+-};
+-
+-struct MaskRecord
+-{
+-    WaterMask info;
+-    uint32_t mipDataOffset;
+-    uint32_t mipDataSize;
+-};
+-
+-static_assert(sizeof(Header) == 56 && sizeof(WaterPreset) == 204 && sizeof(WaterFftTile) == 44 &&
+-                  sizeof(MaskRecord) == 44,
+-              "records match the struct formats of tools/convert_forever_water.py");
+-
+-struct ByteRange
+-{
+-    uint64_t begin;
+-    uint64_t end;
+-};
+-
+-struct WaterFile
+-{
+-    std::vector<WaterPreset> presets;
+-    std::vector<WaterFftTile> tiles;
+-    std::vector<MaskRecord> masks;
+-    const uint8_t* mipData = nullptr;
+-};
+-
+-uint32_t MipSize(uint32_t size, uint32_t level)
+-{
+-    uint32_t s = size >> level;
+-    return s ? s : 1;
+-}
+-
+-uint32_t FullMipCount(uint32_t size)
+-{
+-    uint32_t count = 1;
+-    for (; size > 1; size >>= 1)
+-        ++count;
+-    return count;
+-}
+-
+-bool MaskGeometryValid(const WaterMask& info)
+-{
+-    return info.size > 0 && info.size <= kMaxMaskSide && info.mipCount > 0 && info.mipCount <= FullMipCount(info.size);
+-}
+-
+-uint64_t MipChainBytes(const WaterMask& info)
+-{
+-    uint64_t bytes = 0;
+-    for (uint32_t level = 0; level < info.mipCount; ++level)
+-    {
+-        const uint64_t side = MipSize(info.size, level);
+-        bytes += side * side;
+-    }
+-    return bytes;
+-}
+-
+-bool IndexInRange(int32_t index, size_t count)
+-{
+-    return index == kWaterNoIndex || (index >= 0 && static_cast<size_t>(index) < count);
+-}
+-
+-bool IsFinite(float value)
+-{
+-    uint32_t bits = 0;
+-    std::memcpy(&bits, &value, sizeof(bits));
+-    return (bits & kFloatExponentBits) != kFloatExponentBits;
+-}
+-
+-template <size_t N>
+-bool AllFinite(const float (&values)[N])
+-{
+-    return std::all_of(values, values + N, IsFinite);
+-}
+-
+-bool AllFinite(const WaterPreset& p)
+-{
+-    return AllFinite(p.absorption) && AllFinite(p.scatteringIntensities) && AllFinite(p.scatteringTop) &&
+-           AllFinite(p.scatteringBottom) && AllFinite(p.depthFadeFoam) && AllFinite(p.shoreFoam) &&
+-           AllFinite(p.waveFoam) && AllFinite(p.waveFoamScaling) && AllFinite(p.flow) && AllFinite(p.roughness);
+-}
+-
+-bool AllFinite(const WaterFftTile& t)
+-{
+-    return IsFinite(t.size) && IsFinite(t.amplitude) && IsFinite(t.windMultiplier) && IsFinite(t.windAlignment) &&
+-           AllFinite(t.foam) && AllFinite(t.oxygen);
+-}
+-
+-bool AllFinite(const WaterMask& m)
+-{
+-    return AllFinite(m.tintLow) && AllFinite(m.tintHigh);
+-}
+-
+-ByteRange SectionRange(const Section& section)
+-{
+-    return {section.offset, section.offset + static_cast<uint64_t>(section.count) * section.recordSize};
+-}
+-
+-bool RangesFitApart(std::vector<ByteRange> ranges, uint64_t limit)
+-{
+-    for (const ByteRange& range : ranges)
+-        if (range.end > limit)
+-            return false;
+-    ranges.erase(std::remove_if(ranges.begin(), ranges.end(), [](const ByteRange& r) { return r.begin == r.end; }),
+-                 ranges.end());
+-    std::sort(ranges.begin(), ranges.end(), [](const ByteRange& a, const ByteRange& b) { return a.begin < b.begin; });
+-    for (size_t i = 1; i < ranges.size(); ++i)
+-        if (ranges[i - 1].end > ranges[i].begin)
+-            return false;
+-    return true;
+-}
+-
+-template <typename T>
+-std::vector<T> ReadRecords(const uint8_t* bytes, const Section& section)
+-{
+-    std::vector<T> records(section.count);
+-    if (section.count)
+-        std::memcpy(records.data(), bytes + section.offset, static_cast<size_t>(section.count) * sizeof(T));
+-    return records;
+-}
+-
+-const char* ParseWaterFile(const uint8_t* bytes, size_t size, WaterFile& out)
+-{
+-    if (!bytes || size < sizeof(Header))
+-        return "shorter than its header";
+-    Header header;
+-    std::memcpy(&header, bytes, sizeof(header));
+-    if (std::memcmp(header.magic, kFileMagic, sizeof(kFileMagic)) != 0)
+-        return "not a water data file";
+-    if (header.version != kFormatVersion)
+-        return "unsupported format version";
+-    if (header.fileSize != size)
+-        return "truncated or padded";
+-    if (header.presets.recordSize != sizeof(WaterPreset) || header.tiles.recordSize != sizeof(WaterFftTile) ||
+-        header.masks.recordSize != sizeof(MaskRecord))
+-        return "record sizes differ from this build";
+-    if (header.tiles.count > static_cast<uint32_t>(kWaterMaxTiles))
+-        return "more FFT tiles than the simulation holds";
+-    const ByteRange mipData = {header.mipDataOffset, static_cast<uint64_t>(header.mipDataOffset) + header.mipDataSize};
+-    if (!RangesFitApart({{0, sizeof(Header)}, SectionRange(header.presets), SectionRange(header.tiles),
+-                         SectionRange(header.masks), mipData},
+-                        size))
+-        return "sections overlap or leave the file";
+-    out.presets = ReadRecords<WaterPreset>(bytes, header.presets);
+-    out.tiles = ReadRecords<WaterFftTile>(bytes, header.tiles);
+-    out.masks = ReadRecords<MaskRecord>(bytes, header.masks);
+-    std::vector<ByteRange> chains;
+-    for (const MaskRecord& mask : out.masks)
+-    {
+-        if (!MaskGeometryValid(mask.info) || mask.mipDataSize != MipChainBytes(mask.info))
+-            return "a mask's mip chain does not match its size";
+-        chains.push_back({mask.mipDataOffset, static_cast<uint64_t>(mask.mipDataOffset) + mask.mipDataSize});
+-    }
+-    if (!RangesFitApart(chains, header.mipDataSize))
+-        return "mask mip chains overlap or leave the mip data";
+-    out.mipData = bytes + header.mipDataOffset;
+-    return nullptr;
+-}
+-
+-std::vector<const uint8_t*> MipLevels(const MaskRecord& mask, const uint8_t* mipData)
+-{
+-    std::vector<const uint8_t*> levels;
+-    const uint8_t* texels = mipData + mask.mipDataOffset;
+-    for (uint32_t level = 0; level < mask.info.mipCount; ++level)
+-    {
+-        levels.push_back(texels);
+-        const size_t side = MipSize(mask.info.size, level);
+-        texels += side * side;
+-    }
+-    return levels;
+-}
+-
+-bool ReadWholeFile(std::FILE* f, std::vector<uint8_t>& bytes)
+-{
+-    if (std::fseek(f, 0, SEEK_END) != 0)
+-        return false;
+-    const long size = std::ftell(f);
+-    if (size < 0 || size > kMaxFileBytes || std::fseek(f, 0, SEEK_SET) != 0)
+-        return false;
+-    bytes.resize(static_cast<size_t>(size));
+-    return bytes.empty() || std::fread(bytes.data(), 1, bytes.size(), f) == bytes.size();
+-}
+-}
+-
+-bool WaterData::Load(const std::string& path)
+-{
+-    std::FILE* f = std::fopen(path.c_str(), "rb");
+-    if (!f)
+-    {
+-        Clear();
+-        VF_LOG_INFO("no Forever water data at %s; native water only", path.c_str());
+-        return false;
+-    }
+-    std::vector<uint8_t> bytes;
+-    const bool read = ReadWholeFile(f, bytes);
+-    std::fclose(f);
+-    if (read && LoadFromMemory(bytes.data(), bytes.size()))
+-        return true;
+-    Clear();
+-    VF_LOG_ERROR("Forever water data %s is invalid; native water only", path.c_str());
+-    return false;
+-}
+-
+-bool WaterData::LoadFromMemory(const uint8_t* bytes, size_t size)
+-{
+-    WaterFile file;
+-    if (const char* problem = ParseWaterFile(bytes, size, file))
+-    {
+-        Clear();
+-        VF_LOG_ERROR("Forever water data rejected: %s", problem);
+-        return false;
+-    }
+-    std::vector<std::vector<const uint8_t*>> levels;
+-    std::vector<WaterMaskView> views;
+-    levels.reserve(file.masks.size());
+-    for (const MaskRecord& mask : file.masks)
+-    {
+-        levels.push_back(MipLevels(mask, file.mipData));
+-        views.push_back({mask.info, levels.back().data()});
+-    }
+-    if (!Assign(file.presets.data(), static_cast<int>(file.presets.size()), file.tiles.data(),
+-                static_cast<int>(file.tiles.size()), views.data(), static_cast<int>(views.size())))
+-    {
+-        VF_LOG_ERROR("Forever water data rejected: an index is out of range, a value is not finite or a tile is empty");
+-        return false;
+-    }
+-    VF_LOG_INFO("Forever water data: %u presets, %u FFT tiles, %u foam masks, %u bytes",
+-                static_cast<unsigned>(m_presets.size()), static_cast<unsigned>(m_tiles.size()),
+-                static_cast<unsigned>(m_masks.size()), static_cast<unsigned>(size));
+-    return true;
+-}
+-
+-bool WaterData::Assign(const WaterPreset* presets, int presetCount, const WaterFftTile* tiles, int tileCount,
+-                       const WaterMaskView* masks, int maskCount)
+-{
+-    Clear();
+-    if (presetCount < 0 || tileCount < 0 || maskCount < 0 || tileCount > kWaterMaxTiles)
+-        return false;
+-    m_presets.assign(presets, presets + presetCount);
+-    m_tiles.assign(tiles, tiles + tileCount);
+-    for (int m = 0; m < maskCount; ++m)
+-    {
+-        if (!MaskGeometryValid(masks[m].info) || !masks[m].levels)
+-        {
+-            Clear();
+-            return false;
+-        }
+-        WaterMaskLevels levels;
+-        levels.info = masks[m].info;
+-        for (uint32_t level = 0; level < masks[m].info.mipCount; ++level)
+-        {
+-            const size_t side = MipSize(masks[m].info.size, level);
+-            const uint8_t* texels = masks[m].levels[level];
+-            if (!texels)
+-            {
+-                Clear();
+-                return false;
+-            }
+-            levels.levels.emplace_back(texels, texels + side * side);
+-        }
+-        m_masks.push_back(std::move(levels));
+-    }
+-    if (!Validate())
+-    {
+-        Clear();
+-        return false;
+-    }
+-    m_loaded = true;
+-    ++m_revision;
+-    return true;
+-}
+-
+-void WaterData::Clear()
+-{
+-    m_loaded = false;
+-    m_presets.clear();
+-    m_tiles.clear();
+-    m_masks.clear();
+-}
+-
+-const WaterPreset* WaterData::Preset(WaterClass waterClass) const
+-{
+-    const uint32_t id = ForeverLiquidOf(waterClass);
+-    for (const WaterPreset& preset : m_presets)
+-        if (id && preset.foreverLiquidId == id)
+-            return &preset;
+-    return nullptr;
+-}
+-
+-bool WaterData::Validate() const
+-{
+-    for (const WaterPreset& preset : m_presets)
+-    {
+-        if (!AllFinite(preset))
+-            return false;
+-        for (int32_t tile : preset.tiles)
+-            if (!IndexInRange(tile, m_tiles.size()))
+-                return false;
+-        for (int32_t mask : preset.masks)
+-            if (!IndexInRange(mask, m_masks.size()))
+-                return false;
+-    }
+-    for (const WaterMaskLevels& mask : m_masks)
+-    {
+-        if (!MaskGeometryValid(mask.info) || !AllFinite(mask.info) || mask.levels.size() != mask.info.mipCount ||
+-            mask.levels.empty())
+-            return false;
+-        for (uint32_t level = 0; level < mask.info.mipCount; ++level)
+-        {
+-            const uint32_t side = MipSize(mask.info.size, level);
+-            if (mask.levels[level].size() != static_cast<size_t>(side) * side)
+-                return false;
+-        }
+-    }
+-    for (const WaterFftTile& tile : m_tiles)
+-        if (!AllFinite(tile) || !(tile.size > 0.0f))
+-            return false;
+-    return true;
+-}
+-
+-WaterData& GlobalWaterData()
+-{
+-    static WaterData data;
+-    return data;
+-}
+-
+-WaterPackedMask PackWaveFoamMasks(const std::vector<WaterMaskLevels>& masks,
+-                                  const int32_t (&indices)[kWaveFoamMaskSlots])
+-{
+-    WaterPackedMask packed;
+-    const WaterMaskLevels* sources[kWaveFoamMaskSlots] = {};
+-    const WaterMaskLevels* layout = nullptr;
+-    for (int slot = 0; slot < kWaveFoamMaskSlots; ++slot)
+-    {
+-        const int32_t index = indices[slot];
+-        if (index < 0 || static_cast<size_t>(index) >= masks.size())
+-            continue;
+-        const WaterMaskLevels& mask = masks[index];
+-        if (!layout)
+-            layout = &mask;
+-        if (mask.info.size != layout->info.size || mask.levels.size() != layout->levels.size())
+-            continue;
+-        sources[slot] = &mask;
+-        packed.present[slot] = true;
+-    }
+-    if (!layout)
+-        return packed;
+-    packed.size = layout->info.size;
+-    for (size_t level = 0; level < layout->levels.size(); ++level)
+-    {
+-        std::vector<uint32_t> texels(layout->levels[level].size(), kPackedMaskOpaque);
+-        for (int slot = 0; slot < kWaveFoamMaskSlots; ++slot)
+-        {
+-            if (!sources[slot])
+-                continue;
+-            const std::vector<uint8_t>& source = sources[slot]->levels[level];
+-            for (size_t i = 0; i < texels.size(); ++i)
+-                texels[i] |= static_cast<uint32_t>(source[i]) << kPackedMaskChannelShift[slot];
+-        }
+-        packed.levels.push_back(std::move(texels));
+-    }
+-    return packed;
+-}
+\ No newline at end of file
++#include "water_data.h"
++
++#include "log.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++
++namespace
++{
++constexpr char kFileMagic[4] = {'V', 'W', 'D', '1'};
++constexpr uint32_t kFormatVersion = 1;
++constexpr uint32_t kMaxMaskSide = 8192;
++constexpr long kMaxFileBytes = 64L * 1024 * 1024;
++constexpr uint32_t kFloatExponentBits = 0x7F800000u;
++
++struct Section
++{
++    uint32_t offset;
++    uint32_t count;
++    uint32_t recordSize;
++};
++
++struct Header
++{
++    char magic[4];
++    uint32_t version;
++    uint32_t fileSize;
++    Section presets;
++    Section tiles;
++    Section masks;
++    uint32_t mipDataOffset;
++    uint32_t mipDataSize;
++};
++
++struct MaskRecord
++{
++    WaterMask info;
++    uint32_t mipDataOffset;
++    uint32_t mipDataSize;
++};
++
++static_assert(sizeof(Header) == 56 && sizeof(WaterPreset) == 204 && sizeof(WaterFftTile) == 44 &&
++                  sizeof(MaskRecord) == 44,
++              "records match the struct formats of tools/convert_forever_water.py");
++
++struct ByteRange
++{
++    uint64_t begin;
++    uint64_t end;
++};
++
++struct WaterFile
++{
++    std::vector<WaterPreset> presets;
++    std::vector<WaterFftTile> tiles;
++    std::vector<MaskRecord> masks;
++    const uint8_t* mipData = nullptr;
++};
++
++uint32_t MipSize(uint32_t size, uint32_t level)
++{
++    uint32_t s = size >> level;
++    return s ? s : 1;
++}
++
++uint32_t FullMipCount(uint32_t size)
++{
++    uint32_t count = 1;
++    for (; size > 1; size >>= 1)
++        ++count;
++    return count;
++}
++
++bool MaskGeometryValid(const WaterMask& info)
++{
++    return info.size > 0 && info.size <= kMaxMaskSide && info.mipCount > 0 && info.mipCount <= FullMipCount(info.size);
++}
++
++uint64_t MipChainBytes(const WaterMask& info)
++{
++    uint64_t bytes = 0;
++    for (uint32_t level = 0; level < info.mipCount; ++level)
++    {
++        const uint64_t side = MipSize(info.size, level);
++        bytes += side * side;
++    }
++    return bytes;
++}
++
++bool HoldsCoverage(const MaskRecord& mask)
++{
++    return mask.mipDataSize == MipChainBytes(mask.info) * kCoverageTexelBytes;
++}
++
++bool HoldsColours(const MaskRecord& mask)
++{
++    return mask.mipDataSize == MipChainBytes(mask.info) * kColouredTexelBytes;
++}
++
++bool IndexInRange(int32_t index, size_t count)
++{
++    return index == kWaterNoIndex || (index >= 0 && static_cast<size_t>(index) < count);
++}
++
++bool IsFinite(float value)
++{
++    uint32_t bits = 0;
++    std::memcpy(&bits, &value, sizeof(bits));
++    return (bits & kFloatExponentBits) != kFloatExponentBits;
++}
++
++template <size_t N>
++bool AllFinite(const float (&values)[N])
++{
++    return std::all_of(values, values + N, IsFinite);
++}
++
++bool AllFinite(const WaterPreset& p)
++{
++    return AllFinite(p.absorption) && AllFinite(p.scatteringIntensities) && AllFinite(p.scatteringTop) &&
++           AllFinite(p.scatteringBottom) && AllFinite(p.depthFadeFoam) && AllFinite(p.shoreFoam) &&
++           AllFinite(p.waveFoam) && AllFinite(p.waveFoamScaling) && AllFinite(p.flow) && AllFinite(p.roughness);
++}
++
++bool AllFinite(const WaterFftTile& t)
++{
++    return IsFinite(t.size) && IsFinite(t.amplitude) && IsFinite(t.windMultiplier) && IsFinite(t.windAlignment) &&
++           AllFinite(t.foam) && AllFinite(t.oxygen);
++}
++
++bool WholeYards(float size)
++{
++    return size >= 1.0f && std::floor(size) == size;
++}
++
++bool AllFinite(const WaterMask& m)
++{
++    return AllFinite(m.tintLow) && AllFinite(m.tintHigh);
++}
++
++ByteRange SectionRange(const Section& section)
++{
++    return {section.offset, section.offset + static_cast<uint64_t>(section.count) * section.recordSize};
++}
++
++bool RangesFitApart(std::vector<ByteRange> ranges, uint64_t limit)
++{
++    for (const ByteRange& range : ranges)
++        if (range.end > limit)
++            return false;
++    ranges.erase(std::remove_if(ranges.begin(), ranges.end(), [](const ByteRange& r) { return r.begin == r.end; }),
++                 ranges.end());
++    std::sort(ranges.begin(), ranges.end(), [](const ByteRange& a, const ByteRange& b) { return a.begin < b.begin; });
++    for (size_t i = 1; i < ranges.size(); ++i)
++        if (ranges[i - 1].end > ranges[i].begin)
++            return false;
++    return true;
++}
++
++template <typename T>
++std::vector<T> ReadRecords(const uint8_t* bytes, const Section& section)
++{
++    std::vector<T> records(section.count);
++    if (section.count)
++        std::memcpy(records.data(), bytes + section.offset, static_cast<size_t>(section.count) * sizeof(T));
++    return records;
++}
++
++const char* ParseWaterFile(const uint8_t* bytes, size_t size, WaterFile& out)
++{
++    if (!bytes || size < sizeof(Header))
++        return "shorter than its header";
++    Header header;
++    std::memcpy(&header, bytes, sizeof(header));
++    if (std::memcmp(header.magic, kFileMagic, sizeof(kFileMagic)) != 0)
++        return "not a water data file";
++    if (header.version != kFormatVersion)
++        return "unsupported format version";
++    if (header.fileSize != size)
++        return "truncated or padded";
++    if (header.presets.recordSize != sizeof(WaterPreset) || header.tiles.recordSize != sizeof(WaterFftTile) ||
++        header.masks.recordSize != sizeof(MaskRecord))
++        return "record sizes differ from this build";
++    if (header.tiles.count > static_cast<uint32_t>(kWaterMaxTiles))
++        return "more FFT tiles than the simulation holds";
++    const ByteRange mipData = {header.mipDataOffset, static_cast<uint64_t>(header.mipDataOffset) + header.mipDataSize};
++    if (!RangesFitApart({{0, sizeof(Header)}, SectionRange(header.presets), SectionRange(header.tiles),
++                         SectionRange(header.masks), mipData},
++                        size))
++        return "sections overlap or leave the file";
++    out.presets = ReadRecords<WaterPreset>(bytes, header.presets);
++    out.tiles = ReadRecords<WaterFftTile>(bytes, header.tiles);
++    out.masks = ReadRecords<MaskRecord>(bytes, header.masks);
++    std::vector<ByteRange> chains;
++    for (const MaskRecord& mask : out.masks)
++    {
++        if (!MaskGeometryValid(mask.info) || !(HoldsCoverage(mask) || HoldsColours(mask)))
++            return "a mask's mip chain does not match its size";
++        chains.push_back({mask.mipDataOffset, static_cast<uint64_t>(mask.mipDataOffset) + mask.mipDataSize});
++    }
++    if (!RangesFitApart(chains, header.mipDataSize))
++        return "mask mip chains overlap or leave the mip data";
++    out.mipData = bytes + header.mipDataOffset;
++    return nullptr;
++}
++
++std::vector<const uint8_t*> MipLevels(const MaskRecord& mask, const uint8_t* mipData)
++{
++    std::vector<const uint8_t*> levels;
++    const uint8_t* texels = mipData + mask.mipDataOffset;
++    const size_t texelBytes = HoldsColours(mask) ? kColouredTexelBytes : kCoverageTexelBytes;
++    for (uint32_t level = 0; level < mask.info.mipCount; ++level)
++    {
++        levels.push_back(texels);
++        const size_t side = MipSize(mask.info.size, level);
++        texels += side * side * texelBytes;
++    }
++    return levels;
++}
++
++bool ReadWholeFile(std::FILE* f, std::vector<uint8_t>& bytes)
++{
++    if (std::fseek(f, 0, SEEK_END) != 0)
++        return false;
++    const long size = std::ftell(f);
++    if (size < 0 || size > kMaxFileBytes || std::fseek(f, 0, SEEK_SET) != 0)
++        return false;
++    bytes.resize(static_cast<size_t>(size));
++    return bytes.empty() || std::fread(bytes.data(), 1, bytes.size(), f) == bytes.size();
++}
++}
++
++bool WaterData::Load(const std::string& path)
++{
++    std::FILE* f = std::fopen(path.c_str(), "rb");
++    if (!f)
++    {
++        Clear();
++        VF_LOG_INFO("no Forever water data at %s; native water only", path.c_str());
++        return false;
++    }
++    std::vector<uint8_t> bytes;
++    const bool read = ReadWholeFile(f, bytes);
++    std::fclose(f);
++    if (read && LoadFromMemory(bytes.data(), bytes.size()))
++        return true;
++    Clear();
++    VF_LOG_ERROR("Forever water data %s is invalid; native water only", path.c_str());
++    return false;
++}
++
++bool WaterData::LoadFromMemory(const uint8_t* bytes, size_t size)
++{
++    WaterFile file;
++    if (const char* problem = ParseWaterFile(bytes, size, file))
++    {
++        Clear();
++        VF_LOG_ERROR("Forever water data rejected: %s", problem);
++        return false;
++    }
++    std::vector<std::vector<const uint8_t*>> levels;
++    std::vector<WaterMaskView> views;
++    levels.reserve(file.masks.size());
++    for (const MaskRecord& mask : file.masks)
++    {
++        levels.push_back(MipLevels(mask, file.mipData));
++        views.push_back({mask.info, levels.back().data(), HoldsColours(mask)});
++    }
++    if (!Assign(file.presets.data(), static_cast<int>(file.presets.size()), file.tiles.data(),
++                static_cast<int>(file.tiles.size()), views.data(), static_cast<int>(views.size())))
++    {
++        VF_LOG_ERROR("Forever water data rejected: an index is out of range, a value is not finite or a tile is empty");
++        return false;
++    }
++    VF_LOG_INFO("Forever water data: %u presets, %u FFT tiles, %u foam masks, %u bytes",
++                static_cast<unsigned>(m_presets.size()), static_cast<unsigned>(m_tiles.size()),
++                static_cast<unsigned>(m_masks.size()), static_cast<unsigned>(size));
++    return true;
++}
++
++bool WaterData::Assign(const WaterPreset* presets, int presetCount, const WaterFftTile* tiles, int tileCount,
++                       const WaterMaskView* masks, int maskCount)
++{
++    Clear();
++    if (presetCount < 0 || tileCount < 0 || maskCount < 0 || tileCount > kWaterMaxTiles)
++        return false;
++    m_presets.assign(presets, presets + presetCount);
++    m_tiles.assign(tiles, tiles + tileCount);
++    for (int m = 0; m < maskCount; ++m)
++    {
++        if (!MaskGeometryValid(masks[m].info) || !masks[m].levels)
++        {
++            Clear();
++            return false;
++        }
++        WaterMaskLevels levels;
++        levels.info = masks[m].info;
++        levels.coloured = masks[m].coloured;
++        for (uint32_t level = 0; level < masks[m].info.mipCount; ++level)
++        {
++            const size_t side = MipSize(masks[m].info.size, level);
++            const uint8_t* texels = masks[m].levels[level];
++            if (!texels)
++            {
++                Clear();
++                return false;
++            }
++            levels.levels.emplace_back(texels, texels + side * side * levels.TexelBytes());
++        }
++        m_masks.push_back(std::move(levels));
++    }
++    if (!Validate())
++    {
++        Clear();
++        return false;
++    }
++    m_loaded = true;
++    ++m_revision;
++    return true;
++}
++
++void WaterData::Clear()
++{
++    m_loaded = false;
++    m_presets.clear();
++    m_tiles.clear();
++    m_masks.clear();
++}
++
++const WaterPreset* WaterData::Preset(WaterClass waterClass) const
++{
++    const int index = PresetIndexOf(ForeverLiquidOf(waterClass));
++    return index >= 0 ? &m_presets[static_cast<size_t>(index)] : nullptr;
++}
++
++int WaterData::PresetIndexOf(uint32_t foreverLiquidId) const
++{
++    for (size_t i = 0; i < m_presets.size(); ++i)
++        if (foreverLiquidId && m_presets[i].foreverLiquidId == foreverLiquidId)
++            return static_cast<int>(i);
++    return kWaterNoIndex;
++}
++
++bool WaterData::Validate() const
++{
++    for (const WaterPreset& preset : m_presets)
++    {
++        if (!AllFinite(preset))
++            return false;
++        for (int32_t tile : preset.tiles)
++            if (!IndexInRange(tile, m_tiles.size()))
++                return false;
++        for (int32_t mask : preset.masks)
++            if (!IndexInRange(mask, m_masks.size()))
++                return false;
++    }
++    for (const WaterMaskLevels& mask : m_masks)
++    {
++        if (!MaskGeometryValid(mask.info) || !AllFinite(mask.info) || mask.levels.size() != mask.info.mipCount ||
++            mask.levels.empty())
++            return false;
++        for (uint32_t level = 0; level < mask.info.mipCount; ++level)
++        {
++            const uint32_t side = MipSize(mask.info.size, level);
++            if (mask.levels[level].size() != static_cast<size_t>(side) * side * mask.TexelBytes())
++                return false;
++        }
++    }
++    for (const WaterFftTile& tile : m_tiles)
++        if (!AllFinite(tile) || !WholeYards(tile.size))
++            return false;
++    return true;
++}
++
++WaterData& GlobalWaterData()
++{
++    static WaterData data;
++    return data;
++}
++
++namespace
++{
++bool HoldsWholeChain(const WaterMaskLevels& mask)
++{
++    return (mask.info.size & (mask.info.size - 1)) == 0 && mask.levels.size() == FullMipCount(mask.info.size);
++}
++
++std::vector<uint8_t> CoverageLevel(const WaterMaskLevels& mask, uint32_t side)
++{
++    const uint32_t stored = std::min(side, mask.info.size);
++    const size_t level = mask.levels.size() - FullMipCount(stored);
++    std::vector<uint8_t> coverage(static_cast<size_t>(side) * side);
++    if (stored == side)
++    {
++        for (size_t texel = 0; texel < coverage.size(); ++texel)
++            coverage[texel] = mask.Coverage(level, texel);
++        return coverage;
++    }
++    const float storedPerTexel = static_cast<float>(stored) / static_cast<float>(side);
++    const uint32_t wrap = stored - 1;
++    for (uint32_t y = 0; y < side; ++y)
++    {
++        const float v = (static_cast<float>(y) + 0.5f) * storedPerTexel - 0.5f + static_cast<float>(stored);
++        const uint32_t row = static_cast<uint32_t>(v);
++        const float down = v - static_cast<float>(row);
++        for (uint32_t x = 0; x < side; ++x)
++        {
++            const float u = (static_cast<float>(x) + 0.5f) * storedPerTexel - 0.5f + static_cast<float>(stored);
++            const uint32_t column = static_cast<uint32_t>(u);
++            const float across = u - static_cast<float>(column);
++            auto at = [&](uint32_t r, uint32_t c) {
++                return static_cast<float>(mask.Coverage(level, static_cast<size_t>(r & wrap) * stored + (c & wrap)));
++            };
++            const float upper = at(row, column) * (1.0f - across) + at(row, column + 1) * across;
++            const float lower = at(row + 1, column) * (1.0f - across) + at(row + 1, column + 1) * across;
++            coverage[static_cast<size_t>(y) * side + x] =
++                static_cast<uint8_t>(upper * (1.0f - down) + lower * down + 0.5f);
++        }
++    }
++    return coverage;
++}
++}
++
++WaterPackedMask PackFoamMasks(const std::vector<WaterMaskLevels>& masks, const int32_t (&indices)[kPackedFoamMasks])
++{
++    WaterPackedMask packed;
++    for (int slot = 0; slot < kPackedFoamMasks; ++slot)
++    {
++        const int32_t index = indices[slot];
++        packed.present[slot] =
++            index >= 0 && static_cast<size_t>(index) < masks.size() && HoldsWholeChain(masks[index]);
++        if (packed.present[slot])
++            packed.size = std::max(packed.size, masks[index].info.size);
++    }
++    for (uint32_t side = packed.size; side > 0; side >>= 1)
++    {
++        std::vector<uint32_t> texels(static_cast<size_t>(side) * side, 0u);
++        std::vector<uint8_t> coverage;
++        int32_t held = kWaterNoIndex;
++        for (int slot = 0; slot < kPackedFoamMasks; ++slot)
++        {
++            if (!packed.present[slot])
++                continue;
++            if (held != indices[slot])
++                coverage = CoverageLevel(masks[indices[slot]], side);
++            held = indices[slot];
++            for (size_t texel = 0; texel < texels.size(); ++texel)
++                texels[texel] |= static_cast<uint32_t>(coverage[texel]) << kPackedMaskChannelShift[slot];
++        }
++        packed.levels.push_back(std::move(texels));
++    }
++    return packed;
++}
+diff --git a/Engine/Source/WXLModules/Water/water_data.h b/Engine/Source/WXLModules/Water/water_data.h
+index 85a7911..34b00b6 100644
+--- a/Engine/Source/WXLModules/Water/water_data.h
++++ b/Engine/Source/WXLModules/Water/water_data.h
+@@ -7,31 +7,45 @@
+ #include <string>
+ #include <vector>
+ 
++constexpr uint32_t kCoverageTexelBytes = 1;
++constexpr uint32_t kColouredTexelBytes = 4;
++constexpr uint32_t kColouredTexelAlpha = 3;
++
+ struct WaterMaskLevels
+ {
+     WaterMask info;
+     std::vector<std::vector<uint8_t>> levels;
++    bool coloured = false;
++
++    uint32_t TexelBytes() const { return coloured ? kColouredTexelBytes : kCoverageTexelBytes; }
++    uint8_t Coverage(size_t level, size_t texel) const
++    {
++        return levels[level][coloured ? texel * kColouredTexelBytes + kColouredTexelAlpha : texel];
++    }
+ };
+ 
+ struct WaterMaskView
+ {
+     WaterMask info;
+     const uint8_t* const* levels;
++    bool coloured = false;
+ };
+ 
+ constexpr int kWaveFoamMaskSlots = 3;
+-constexpr uint32_t kPackedMaskOpaque = 0xFF000000u;
+-constexpr int kPackedMaskChannelShift[kWaveFoamMaskSlots] = {16, 8, 0};
++constexpr int kPackedFoamMasks = 4;
++constexpr int kPackedRapidsMask = 3;
++constexpr WaterMaskSlot kPackedFoamMaskSlot[kPackedFoamMasks] = {WaterMaskSlot::HighFoam, WaterMaskSlot::MidFoam,
++                                                                 WaterMaskSlot::LowFoam, WaterMaskSlot::RiverFoam};
++constexpr int kPackedMaskChannelShift[kPackedFoamMasks] = {16, 8, 0, 24};
+ 
+ struct WaterPackedMask
+ {
+     uint32_t size = 0;
+     std::vector<std::vector<uint32_t>> levels;
+-    bool present[kWaveFoamMaskSlots] = {};
++    bool present[kPackedFoamMasks] = {};
+ };
+ 
+-WaterPackedMask PackWaveFoamMasks(const std::vector<WaterMaskLevels>& masks,
+-                                  const int32_t (&indices)[kWaveFoamMaskSlots]);
++WaterPackedMask PackFoamMasks(const std::vector<WaterMaskLevels>& masks, const int32_t (&indices)[kPackedFoamMasks]);
+ 
+ class WaterData
+ {
+@@ -45,6 +59,7 @@ public:
+     bool Loaded() const { return m_loaded; }
+     uint32_t Revision() const { return m_revision; }
+     const WaterPreset* Preset(WaterClass waterClass) const;
++    int PresetIndexOf(uint32_t foreverLiquidId) const;
+     const std::vector<WaterPreset>& Presets() const { return m_presets; }
+     const std::vector<WaterFftTile>& Tiles() const { return m_tiles; }
+     const std::vector<WaterMaskLevels>& Masks() const { return m_masks; }
+diff --git a/Engine/Source/WXLModules/Water/water_driver.cpp b/Engine/Source/WXLModules/Water/water_driver.cpp
+index 3d81a95..796f4a5 100644
+--- a/Engine/Source/WXLModules/Water/water_driver.cpp
++++ b/Engine/Source/WXLModules/Water/water_driver.cpp
+@@ -2,6 +2,7 @@
+ // Copyright (C) 2026 WarcraftXL (GPLv3, see LICENSE)
+ 
+ #include "water_flow.h"
++#include "water_regions.h"
+ #include "water_driver.h"
+ 
+ #include "bridge.h"
+@@ -474,7 +475,10 @@ bool Start(const WxlApi* api)
+     if (g_fogEnabled)
+         GlobalFogData().Load(dir + "fogdata.bin"); // without it the layers are derived from the client's lighting
+     if (g_waterAllowed)
++    {
+         GlobalWaterFlow().Load(dir + "waterflow.bin");    // optional: without it the rivers stay still
++        GlobalWaterRegions().Load(dir + "watertypes.bin");    // optional: one lake and one river type without it
++    }
+     if (g_waterAllowed && !GlobalWaterData().Load(dir + "waterdata.bin"))
+     {
+         g_waterAllowed = false;
+diff --git a/Engine/Source/WXLModules/Water/water_regions.cpp b/Engine/Source/WXLModules/Water/water_regions.cpp
+new file mode 100644
+index 0000000..5607c35
+--- /dev/null
++++ b/Engine/Source/WXLModules/Water/water_regions.cpp
+@@ -0,0 +1,149 @@
++#include "water_regions.h"
++
++#include "log.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++
++namespace
++{
++constexpr char kFileMagic[4] = {'V', 'W', 'T', '1'};
++constexpr uint32_t kFormatVersion = 1;
++constexpr uint32_t kMapShift = 20;
++constexpr uint32_t kTileRowShift = 14;
++constexpr uint32_t kTileColumnShift = 8;
++constexpr uint32_t kTileMask = kMapGridTiles - 1;
++constexpr uint32_t kChunkMask = kChunksPerTile * kChunksPerTile - 1;
++constexpr int kMaxMapId = 1 << 12;
++constexpr long kMaxFileBytes = 8L * 1024 * 1024;
++
++struct Header
++{
++    char magic[4];
++    uint32_t version;
++    uint32_t fileSize;
++    uint32_t recordCount;
++};
++
++static_assert(sizeof(Header) == 16, "layout of tools/convert_forever_water_types.py");
++
++uint32_t KeyOf(int mapId, MapChunkPlace place)
++{
++    const uint32_t tileRow = static_cast<uint32_t>(place.row / kChunksPerTile);
++    const uint32_t tileColumn = static_cast<uint32_t>(place.column / kChunksPerTile);
++    const uint32_t chunk = static_cast<uint32_t>(place.row % kChunksPerTile * kChunksPerTile +
++                                                 place.column % kChunksPerTile);
++    return static_cast<uint32_t>(mapId) << kMapShift | tileRow << kTileRowShift | tileColumn << kTileColumnShift |
++           chunk;
++}
++
++MapChunkPlace PlaceOfKey(uint32_t key)
++{
++    const int chunk = static_cast<int>(key & kChunkMask);
++    return {static_cast<int>(key >> kTileColumnShift & kTileMask) * kChunksPerTile + chunk % kChunksPerTile,
++            static_cast<int>(key >> kTileRowShift & kTileMask) * kChunksPerTile + chunk / kChunksPerTile};
++}
++
++bool OnTheMapGrid(MapChunkPlace place)
++{
++    return place.column >= 0 && place.column < kMapGridChunks && place.row >= 0 && place.row < kMapGridChunks;
++}
++}
++
++MapChunkPlace MapChunkOf(const float* worldPosition)
++{
++    return {static_cast<int>(std::floor((kMapGridOriginYards - worldPosition[1]) / kMapChunkYards)),
++            static_cast<int>(std::floor((kMapGridOriginYards - worldPosition[0]) / kMapChunkYards))};
++}
++
++void MapChunkCentre(const WaterRegionChunk& chunk, float* worldXy)
++{
++    worldXy[0] = kMapGridOriginYards - (static_cast<float>(chunk.row) + 0.5f) * kMapChunkYards;
++    worldXy[1] = kMapGridOriginYards - (static_cast<float>(chunk.column) + 0.5f) * kMapChunkYards;
++}
++
++const char* WaterRegions::Parse(const uint8_t* bytes, size_t size)
++{
++    static_assert(sizeof(Record) == 8, "record of tools/convert_forever_water_types.py");
++    Header header;
++    if (!bytes || size < sizeof(header))
++        return "shorter than its header";
++    std::memcpy(&header, bytes, sizeof(header));
++    if (std::memcmp(header.magic, kFileMagic, sizeof(kFileMagic)) != 0)
++        return "not a water region file";
++    if (header.version != kFormatVersion)
++        return "unsupported format version";
++    if (header.fileSize != size || header.recordCount == 0 ||
++        sizeof(Header) + uint64_t{header.recordCount} * sizeof(Record) != size)
++        return "truncated or padded";
++    m_records.resize(header.recordCount);
++    std::memcpy(m_records.data(), bytes + sizeof(Header), m_records.size() * sizeof(Record));
++    for (size_t i = 1; i < m_records.size(); ++i)
++        if (m_records[i - 1].key >= m_records[i].key)
++            return "its chunks are out of order";
++    return nullptr;
++}
++
++bool WaterRegions::LoadFromMemory(const uint8_t* bytes, size_t size)
++{
++    ++m_revision;
++    if (const char* problem = Parse(bytes, size))
++    {
++        Clear();
++        VF_LOG_ERROR("water region data rejected: %s; one lake and one river type everywhere", problem);
++        return false;
++    }
++    VF_LOG_INFO("water region data: %d chunks, %u bytes", ChunkCount(), static_cast<unsigned>(size));
++    return true;
++}
++
++bool WaterRegions::Load(const std::string& path)
++{
++    std::FILE* file = std::fopen(path.c_str(), "rb");
++    if (!file)
++    {
++        Clear();
++        VF_LOG_INFO("no water region data at %s; one lake and one river type everywhere", path.c_str());
++        return false;
++    }
++    std::vector<uint8_t> bytes;
++    std::fseek(file, 0, SEEK_END);
++    const long size = std::ftell(file);
++    std::fseek(file, 0, SEEK_SET);
++    if (size > 0 && size <= kMaxFileBytes)
++        bytes.resize(static_cast<size_t>(size));
++    const size_t read = bytes.empty() ? 0 : std::fread(bytes.data(), 1, bytes.size(), file);
++    std::fclose(file);
++    return LoadFromMemory(bytes.data(), read);
++}
++
++std::vector<WaterRegionChunk> WaterRegions::ChunksOf(int mapId) const
++{
++    std::vector<WaterRegionChunk> chunks;
++    for (const Record& record : m_records)
++        if (static_cast<int>(record.key >> kMapShift) == mapId)
++        {
++            const MapChunkPlace place = PlaceOfKey(record.key);
++            chunks.push_back({place.column, place.row, record.foreverLiquidId});
++        }
++    return chunks;
++}
++
++uint32_t WaterRegions::LiquidAt(int mapId, const float* worldPosition) const
++{
++    const MapChunkPlace place = MapChunkOf(worldPosition);
++    if (mapId < 0 || mapId >= kMaxMapId || !OnTheMapGrid(place))
++        return 0;
++    const uint32_t key = KeyOf(mapId, place);
++    const auto found = std::lower_bound(m_records.begin(), m_records.end(), key,
++                                        [](const Record& record, uint32_t wanted) { return record.key < wanted; });
++    return found != m_records.end() && found->key == key ? found->foreverLiquidId : 0;
++}
++
++WaterRegions& GlobalWaterRegions()
++{
++    static WaterRegions regions;
++    return regions;
++}
+diff --git a/Engine/Source/WXLModules/Water/water_regions.h b/Engine/Source/WXLModules/Water/water_regions.h
+new file mode 100644
+index 0000000..eba301d
+--- /dev/null
++++ b/Engine/Source/WXLModules/Water/water_regions.h
+@@ -0,0 +1,56 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++constexpr int kMapGridTiles = 64;
++constexpr int kChunksPerTile = 16;
++constexpr int kMapGridChunks = kMapGridTiles * kChunksPerTile;
++constexpr float kMapGridOriginYards = 17066.666f;
++constexpr float kMapChunkYards = 33.333333f;
++
++struct WaterRegionChunk
++{
++    int column;
++    int row;
++    uint32_t foreverLiquidId;
++};
++
++struct MapChunkPlace
++{
++    int column;
++    int row;
++};
++
++MapChunkPlace MapChunkOf(const float* worldPosition);
++void MapChunkCentre(const WaterRegionChunk& chunk, float* worldXy);
++
++class WaterRegions
++{
++public:
++    bool Load(const std::string& path);
++    bool LoadFromMemory(const uint8_t* bytes, size_t size);
++    void Clear() { m_records.clear(); }
++
++    bool Loaded() const { return !m_records.empty(); }
++    uint32_t Revision() const { return m_revision; }
++    int ChunkCount() const { return static_cast<int>(m_records.size()); }
++    std::vector<WaterRegionChunk> ChunksOf(int mapId) const;
++    uint32_t LiquidAt(int mapId, const float* worldPosition) const;
++
++private:
++    struct Record
++    {
++        uint32_t key;
++        uint32_t foreverLiquidId;
++    };
++
++    const char* Parse(const uint8_t* bytes, size_t size);
++
++    uint32_t m_revision = 0;
++    std::vector<Record> m_records;
++};
++
++WaterRegions& GlobalWaterRegions();
+diff --git a/Engine/Source/WXLModules/Water/water_renderer.cpp b/Engine/Source/WXLModules/Water/water_renderer.cpp
+index 3696169..d9dfff3 100644
+--- a/Engine/Source/WXLModules/Water/water_renderer.cpp
++++ b/Engine/Source/WXLModules/Water/water_renderer.cpp
+@@ -9,6 +9,7 @@
+ #include "ps_vw_depth.h"
+ #include "ps_vw_depth_packed.h"
+ #include "ps_vw_shade_high.h"
++#include "ps_vw_region_tag.h"
+ #include "ps_vw_shade_low.h"
+ #include "ps_vw_shade_mid.h"
+ #include "vs_fullscreen.h"
+@@ -41,6 +42,19 @@ constexpr double kRippleGapSeconds = 1.0;
+ constexpr float kRippleEdgeRampPerExtent = 1.0f / 16.0f;
+ constexpr float kRippleFadeYards = 4.0f;
+ constexpr DWORD kStencilAllBits = 0xFF;
++// stencil: the water class in the low three bits, the region's water type (1-based) above them
++constexpr DWORD kStencilClassBits = 0x07;
++constexpr DWORD kStencilRegionBits = 0xF8;
++constexpr int kStencilRegionShift = 3;
++constexpr int kMaxRegionPresets = 31;
++constexpr int kNoRegion = -1;
++constexpr DWORD kRegionMapStage = 0;
++constexpr DWORD kTaggedWaterDepthStage = 1;
++constexpr UINT kRegionConstants = 2;
++constexpr float kRegionBehindCameraYards = 60.0f;
++constexpr float kMinHorizontalView = 0.5f;
++constexpr float kRegionDebugBase = 8.0f;
++constexpr float kSunGlintRoughness = 0.03f;
+ constexpr DWORD kColourWriteRgb = D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE;
+ constexpr DWORD kColourWriteAll = kColourWriteRgb | D3DCOLORWRITEENABLE_ALPHA;
+ constexpr float kWaterMaxViewDepth = 65536.0f;
+@@ -294,7 +308,7 @@ uint32_t MipSide(uint32_t size, uint32_t level)
+     return side ? side : 1;
+ }
+ 
+-bool FillMaskLevel(IDirect3DTexture9* texture, UINT level, const std::vector<uint8_t>& texels, uint32_t side,
++bool FillMaskLevel(IDirect3DTexture9* texture, UINT level, const WaterMaskLevels& mask, uint32_t side,
+                    bool luminance)
+ {
+     D3DLOCKED_RECT locked = {};
+@@ -302,11 +316,12 @@ bool FillMaskLevel(IDirect3DTexture9* texture, UINT level, const std::vector<uin
+         return false;
+     for (uint32_t y = 0; y < side; ++y)
+     {
+-        const uint8_t* source = texels.data() + static_cast<size_t>(y) * side;
++        const size_t rowBytes = static_cast<size_t>(side) * mask.TexelBytes();
++        const uint8_t* source = mask.levels[level].data() + y * rowBytes;
+         auto* row = static_cast<uint8_t*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch;
+-        if (luminance)
++        if (luminance || mask.coloured)
+         {
+-            std::memcpy(row, source, side);
++            std::memcpy(row, source, rowBytes);
+             continue;
+         }
+         auto* argb = reinterpret_cast<DWORD*>(row);
+@@ -324,7 +339,7 @@ IDirect3DTexture9* CreateMaskStaging(IDirect3DDevice9* dev, const WaterMaskLevel
+     if (FAILED(dev->CreateTexture(size, size, levels, 0, format, D3DPOOL_SYSTEMMEM, &staging, nullptr)))
+         return nullptr;
+     for (UINT level = 0; level < levels; ++level)
+-        if (!FillMaskLevel(staging, level, mask.levels[level], MipSide(size, level), format == D3DFMT_L8))
++        if (!FillMaskLevel(staging, level, mask, MipSide(size, level), format == D3DFMT_L8))
+         {
+             staging->Release();
+             return nullptr;
+@@ -384,6 +399,8 @@ IDirect3DTexture9* CreateMaskTexture(IDirect3DDevice9* dev, const WaterMaskLevel
+     const UINT size = mask.info.size;
+     for (D3DFORMAT format : {D3DFMT_L8, D3DFMT_A8R8G8B8})
+     {
++        if (mask.coloured && format == D3DFMT_L8)    // algae and lily pads keep their colours
++            continue;
+         IDirect3DTexture9* texture = nullptr;
+         if (FAILED(dev->CreateTexture(size, size, levels, 0, format, D3DPOOL_DEFAULT, &texture, nullptr)))
+             continue;
+@@ -398,6 +415,24 @@ IDirect3DTexture9* CreateMaskTexture(IDirect3DDevice9* dev, const WaterMaskLevel
+     return nullptr;
+ }
+ 
++struct PackedFoamSources
++{
++    int32_t masks[kPackedFoamMasks];
++};
++
++PackedFoamSources PackedSourcesOf(const WaterPreset& preset)
++{
++    PackedFoamSources sources = {};
++    for (int mask = 0; mask < kPackedFoamMasks; ++mask)
++        sources.masks[mask] = preset.masks[static_cast<int>(kPackedFoamMaskSlot[mask])];
++    return sources;
++}
++
++DWORD RegionStencil(int region)
++{
++    return static_cast<DWORD>(region + 1) << kStencilRegionShift;
++}
++
+ int QualityIndex(const Config& cfg)
+ {
+     return std::clamp(cfg.waterQuality, 1, kWaterQualityLevels) - 1;
+@@ -488,6 +523,12 @@ void WaterRenderer::ReleaseAll()
+     SafeRelease(m_packedDepthCopy);
+     for (auto*& shader : m_shade)
+         SafeRelease(shader);
++    SafeRelease(m_regionTag);
++    SafeRelease(m_regionMap);
++    m_regionChunks.clear();
++    m_regionMapId = -1;
++    m_regionFailed = false;
++    m_regionPresets = 0;
+     SafeRelease(m_flow);
+     m_flowWindow = {};
+     m_flowFailed = false;
+@@ -527,6 +568,7 @@ bool WaterRenderer::EnsureShaders(IDirect3DDevice9* dev)
+     const PixelShaderRequest pixels[] = {
+         {"ps_vw_depth", g_ps_vw_depth, &m_depthCopy},
+         {"ps_vw_depth_packed", g_ps_vw_depth_packed, &m_packedDepthCopy},
++        {"ps_vw_region_tag", g_ps_vw_region_tag, &m_regionTag},
+         {"ps_vw_shade_low", g_ps_vw_shade_low, &m_shade[0]},
+         {"ps_vw_shade_mid", g_ps_vw_shade_mid, &m_shade[1]},
+         {"ps_vw_shade_high", g_ps_vw_shade_high, &m_shade[2]},
+@@ -663,23 +705,22 @@ bool WaterRenderer::EnsureFlatTexture(IDirect3DDevice9* dev)
+ void WaterRenderer::PlanFoamMasks(const WaterData& data)
+ {
+     ReleaseMasks();
+-    auto plan = [this](const int32_t (&sources)[kWaveFoamMaskSlots], bool packed) {
++    auto plan = [this](const int32_t (&sources)[kPackedFoamMasks], bool packed) {
+         for (const FoamMaskTexture& mask : m_foamMasks)
+             if (mask.packed == packed && std::equal(std::begin(sources), std::end(sources), mask.sources))
+                 return;
+-        FoamMaskTexture mask = {{sources[0], sources[1], sources[2]}, packed, {}, nullptr};
++        FoamMaskTexture mask = {{sources[0], sources[1], sources[2], sources[3]}, packed, {}, nullptr, false};
+         m_foamMasks.push_back(mask);
+     };
+     for (const WaterPreset& preset : data.Presets())
+     {
+-        const int32_t wave[kWaveFoamMaskSlots] = {preset.masks[static_cast<int>(WaterMaskSlot::HighFoam)],
+-                                                   preset.masks[static_cast<int>(WaterMaskSlot::MidFoam)],
+-                                                   preset.masks[static_cast<int>(WaterMaskSlot::LowFoam)]};
+-        if (std::any_of(std::begin(wave), std::end(wave), [](int32_t index) { return index >= 0; }))
+-            plan(wave, true);
++        const PackedFoamSources sources = PackedSourcesOf(preset);
++        if (std::any_of(std::begin(sources.masks), std::end(sources.masks), [](int32_t index) { return index >= 0; }))
++            plan(sources.masks, true);
+         for (int slot : {kShoreFoamSlot, kDepthFoamSlot})
+         {
+-            const int32_t single[kWaveFoamMaskSlots] = {preset.masks[slot], kWaterNoIndex, kWaterNoIndex};
++            const int32_t single[kPackedFoamMasks] = {preset.masks[slot], kWaterNoIndex, kWaterNoIndex,
++                                                      kWaterNoIndex};
+             if (single[0] >= 0)
+                 plan(single, false);
+         }
+@@ -687,6 +728,38 @@ void WaterRenderer::PlanFoamMasks(const WaterData& data)
+     m_masksPlanned = true;
+ }
+ 
++void WaterRenderer::RequireMasksOf(const WaterPreset& preset)
++{
++    const PackedFoamSources sources = PackedSourcesOf(preset);
++    for (FoamMaskTexture& mask : m_foamMasks)
++    {
++        const bool used = mask.packed
++                              ? std::equal(std::begin(sources.masks), std::end(sources.masks), mask.sources)
++                              : mask.sources[0] == preset.masks[kShoreFoamSlot] ||
++                                    mask.sources[0] == preset.masks[kDepthFoamSlot];
++        if (!used || mask.drawn)
++            continue;
++        mask.drawn = true;
++        m_masksUploaded = false;
++    }
++}
++
++void WaterRenderer::RequireDrawnMasks(const WaterData& data)
++{
++    for (int index = 1; index < kWaterClassCount; ++index)
++        if (const WaterPreset* preset = m_draws[index] ? data.Preset(static_cast<WaterClass>(index)) : nullptr)
++            RequireMasksOf(*preset);
++    for (size_t index = 0; index < data.Presets().size() && index < kMaxRegionPresets; ++index)
++        if (m_regionPresets & (1u << index))
++            RequireMasksOf(data.Presets()[index]);
++}
++
++int WaterRenderer::RequiredMasks() const
++{
++    return static_cast<int>(std::count_if(m_foamMasks.begin(), m_foamMasks.end(),
++                                          [](const FoamMaskTexture& mask) { return mask.drawn; }));
++}
++
+ void WaterRenderer::EnsureMasks(IDirect3DDevice9* dev)
+ {
+     const WaterData& data = GlobalWaterData();
+@@ -695,6 +768,7 @@ void WaterRenderer::EnsureMasks(IDirect3DDevice9* dev)
+         PlanFoamMasks(data);
+         m_maskRevision = data.Revision();
+     }
++    RequireDrawnMasks(data);
+     if (m_masksUploaded)
+         return;
+     if (m_maskRetryPasses > 0)
+@@ -705,9 +779,11 @@ void WaterRenderer::EnsureMasks(IDirect3DDevice9* dev)
+     int uploaded = 0;
+     for (FoamMaskTexture& mask : m_foamMasks)
+     {
++        if (!mask.drawn)
++            continue;
+         if (!mask.texture && mask.packed)
+         {
+-            const WaterPackedMask packed = PackWaveFoamMasks(data.Masks(), mask.sources);
++            const WaterPackedMask packed = PackFoamMasks(data.Masks(), mask.sources);
+             mask.texture = CreatePackedMaskTexture(dev, packed);
+             std::copy(std::begin(packed.present), std::end(packed.present), mask.present);
+         }
+@@ -765,10 +841,12 @@ const WaterRenderer::FoamMaskTexture* WaterRenderer::SingleMask(int32_t index) c
+     return nullptr;
+ }
+ 
+-const WaterRenderer::FoamMaskTexture* WaterRenderer::WaveFoamMasks(const WaterPreset& preset) const
++const WaterRenderer::FoamMaskTexture* WaterRenderer::PackedMasks(const WaterPreset& preset) const
+ {
++    const PackedFoamSources sources = PackedSourcesOf(preset);
+     for (const FoamMaskTexture& mask : m_foamMasks)
+-        if (mask.packed && mask.texture && std::equal(mask.sources, mask.sources + kWaveFoamMaskSlots, preset.masks))
++        if (mask.packed && mask.texture &&
++            std::equal(std::begin(sources.masks), std::end(sources.masks), mask.sources))
+             return &mask;
+     return nullptr;
+ }
+@@ -783,7 +861,7 @@ bool WaterRenderer::MaskPresent(const WaterPreset& preset, int slot) const
+ {
+     if (slot >= kWaveFoamMaskSlots)
+         return MaskTexture(preset.masks[slot]) != nullptr;
+-    const FoamMaskTexture* wave = WaveFoamMasks(preset);
++    const FoamMaskTexture* wave = PackedMasks(preset);
+     return wave && wave->present[slot];
+ }
+ 
+@@ -1042,7 +1120,6 @@ bool WaterRenderer::Begin(IDirect3DDevice9* dev, const SceneDepth& depth, const
+         ReleaseTargets();
+         return Skip("view matrix not invertible");
+     }
+-    EnsureMasks(dev);
+ 
+     if (LogEnabled(LogLevel::Info))
+         m_gpuTimer.Begin(dev);
+@@ -1115,6 +1192,15 @@ bool WaterRenderer::AnyClassDrawn() const
+     return false;
+ }
+ 
++uint32_t WaterRenderer::TilesOf(const WaterPreset& preset)
++{
++    uint32_t mask = 0;
++    for (int32_t tile : preset.tiles)
++        if (tile >= 0 && tile < kWaterMaxTiles && static_cast<size_t>(tile) < GlobalWaterData().Tiles().size())
++            mask |= 1u << tile;
++    return mask;
++}
++
+ uint32_t WaterRenderer::DrawnTileMask() const
+ {
+     const WaterData& data = GlobalWaterData();
+@@ -1122,12 +1208,12 @@ uint32_t WaterRenderer::DrawnTileMask() const
+     for (int index = 1; index < kWaterClassCount; ++index)
+     {
+         const WaterPreset* preset = m_draws[index] ? data.Preset(static_cast<WaterClass>(index)) : nullptr;
+-        if (!preset)
+-            continue;
+-        for (int32_t tile : preset->tiles)
+-            if (tile >= 0 && tile < kWaterMaxTiles && static_cast<size_t>(tile) < data.Tiles().size())
+-                mask |= 1u << tile;
++        if (preset)
++            mask |= TilesOf(*preset);
+     }
++    for (size_t index = 0; index < data.Presets().size() && index < kMaxRegionPresets; ++index)
++        if (m_regionPresets & (1u << index))
++            mask |= TilesOf(data.Presets()[index]);
+     return mask;
+ }
+ 
+@@ -1318,7 +1404,7 @@ void WaterRenderer::FillClassConstants(ShadingConstants& c, const WaterPreset& p
+                    kShoreDistancePerDepth};
+     c.waveFoam = {std::max(preset.waveFoam[0], 0.0f) * foam, std::max(m_cfg.waterReflectionRange, 0.0f), 0.0f, 0.0f};
+     c.waveFoamScaling = {preset.waveFoamScaling[0], preset.waveFoamScaling[1], preset.waveFoamScaling[2], 0.0f};
+-    c.surfaceResponse = {preset.roughness[0], preset.roughness[1], preset.roughness[2] * m_cfg.waterReflections,
++    c.surfaceResponse = {kSunGlintRoughness, preset.roughness[1], preset.roughness[2] * m_cfg.waterReflections,
+                          m_cfg.waterSpecular};
+ 
+     float inverse[kWaterPresetTiles] = {};
+@@ -1339,15 +1425,26 @@ void WaterRenderer::FillClassConstants(ShadingConstants& c, const WaterPreset& p
+     c.depthFoamScroll = {ScrollOffset(seconds, 0, preset.depthFadeFoam[3]),
+                          ScrollOffset(seconds, 1, preset.depthFadeFoam[3]), 0.0f, 0.0f};
+     c.reflectionFog = m_reflectionFog;
+-    const float packedUnit = kWaterMaxViewDepth / kPackedDepthLevels * kByteMax;
+-    c.depthDecode = m_packedDepth ? Float4{packedUnit * kHighByteWeight, packedUnit * kMidByteWeight, packedUnit, 0.0f}
+-                                  : Float4{1.0f, 0.0f, 0.0f, 0.0f};
++    c.depthDecode = DepthDecode();
+     c.rippleWindow = m_rippleWindow;
+     c.rippleShape = m_rippleShape;
+     c.rippleFade = m_rippleFade;
+     const bool flows = m_flow && m_flowWindow.anyFlow && waterClass != WaterClass::Interior;    // indoor water is still
+     c.flowWindow = {static_cast<float>(m_flowWindow.first.x), static_cast<float>(m_flowWindow.first.y),
+                     flows ? m_cfg.waterFlow : 0.0f, static_cast<float>(seconds - std::floor(seconds))};
++    const FoamMaskTexture* packed = PackedMasks(preset);
++    if (flows && packed && packed->present[kPackedRapidsMask])
++    {
++        const WaterMask& info = data.Masks()[packed->sources[kPackedRapidsMask]].info;
++        float low[3];
++        float high[3];
++        ClampedTint(info.tintLow, low);
++        ClampedTint(info.tintHigh, high);
++        c.rapidsTintLow = {low[0], low[1], low[2], 0.0f};
++        c.rapidsTintHigh = {high[0], high[1], high[2], 0.0f};
++        c.rapidsFoam = {std::max(preset.flow[0], 0.0f) * foam, preset.flow[1],
++                        ScrollOffset(seconds, 0, preset.flow[2]), ScrollOffset(seconds, 1, preset.flow[2])};
++    }
+     for (int slot = 0; slot < kWaterShadedMaskSlots; ++slot)
+     {
+         const int32_t mask = preset.masks[slot];
+@@ -1359,7 +1456,8 @@ void WaterRenderer::FillClassConstants(ShadingConstants& c, const WaterPreset& p
+         ClampedTint(info.tintLow, low);
+         ClampedTint(info.tintHigh, high);
+         c.maskTints[slot * 2] = {low[0], low[1], low[2], 1.0f};
+-        c.maskTints[slot * 2 + 1] = {high[0], high[1], high[2], 0.0f};
++        const bool ownColours = slot >= kWaveFoamMaskSlots && data.Masks()[mask].coloured;
++        c.maskTints[slot * 2 + 1] = {high[0], high[1], high[2], ownColours ? 1.0f : 0.0f};
+     }
+ }
+ 
+@@ -1445,6 +1543,136 @@ void WaterRenderer::EnsureFlowWindow(IDirect3DDevice9* dev)
+                 window.first.y, window.first.x + kFlowWindowTiles - 1, window.first.y + kFlowWindowTiles - 1);
+ }
+ 
++bool WaterRenderer::FillRegionMap(const std::vector<WaterRegionChunk>& chunks)
++{
++    D3DLOCKED_RECT locked = {};
++    if (FAILED(m_regionMap->LockRect(0, &locked, nullptr, 0)))
++        return false;
++    auto* texels = static_cast<uint8_t*>(locked.pBits);
++    for (int row = 0; row < kMapGridChunks; ++row)
++        std::memset(texels + row * locked.Pitch, 0, kMapGridChunks);
++    for (const WaterRegionChunk& chunk : chunks)
++    {
++        const int preset = GlobalWaterData().PresetIndexOf(chunk.foreverLiquidId);
++        if (preset < 0 || preset >= kMaxRegionPresets)
++            continue;
++        texels[chunk.row * locked.Pitch + chunk.column] = static_cast<uint8_t>(preset + 1);
++        RegionChunk placed = {{}, preset};
++        MapChunkCentre(chunk, placed.centre);
++        m_regionChunks.push_back(placed);
++    }
++    m_regionMap->UnlockRect(0);
++    return true;
++}
++
++void WaterRenderer::EnsureRegionMap(IDirect3DDevice9* dev)
++{
++    const WaterRegions& regions = GlobalWaterRegions();
++    const uint32_t waterRevision = GlobalWaterData().Revision();
++    if (m_regionFailed || (m_regionMapId == m_in.mapId && m_regionRevision == regions.Revision() &&
++                           m_regionWaterRevision == waterRevision))
++        return;
++    m_regionMapId = m_in.mapId;
++    m_regionRevision = regions.Revision();
++    m_regionWaterRevision = waterRevision;
++    m_regionChunks.clear();
++    const std::vector<WaterRegionChunk> chunks = regions.ChunksOf(m_in.mapId);
++    if (chunks.empty())
++        return;
++    if (!m_regionMap && FAILED(dev->CreateTexture(kMapGridChunks, kMapGridChunks, 1, 0, D3DFMT_L8, D3DPOOL_MANAGED,
++                                                  &m_regionMap, nullptr)))
++        m_regionMap = nullptr;
++    if (!m_regionMap || !FillRegionMap(chunks))
++    {
++        m_regionFailed = true;
++        m_regionChunks.clear();
++        VF_LOG_ERROR("water region texture failed; one lake and one river type until the device is reset");
++        return;
++    }
++    VF_LOG_INFO("water regions: map %d, %u chunks with their own water type", m_in.mapId,
++                static_cast<unsigned>(m_regionChunks.size()));
++}
++
++uint32_t WaterRenderer::RegionPresetsInView() const
++{
++    if (!m_draws[static_cast<int>(WaterClass::Lake)] && !m_draws[static_cast<int>(WaterClass::River)])
++        return 0;
++    const float forward[3] = {m_in.camTarget[0] - m_in.camPos[0], m_in.camTarget[1] - m_in.camPos[1],
++                              m_in.camTarget[2] - m_in.camPos[2]};
++    const float length = std::sqrt(forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]);
++    const float horizontal = std::sqrt(forward[0] * forward[0] + forward[1] * forward[1]);
++    const bool facesAway = length > 0.0f && horizontal > kMinHorizontalView * length;
++    const float reach = m_in.farClip + kMapChunkYards;
++    uint32_t presets = 0;
++    for (const RegionChunk& chunk : m_regionChunks)
++    {
++        const float x = chunk.centre[0] - m_in.camPos[0];
++        const float y = chunk.centre[1] - m_in.camPos[1];
++        if (x * x + y * y > reach * reach)
++            continue;
++        if (facesAway && x * forward[0] + y * forward[1] < -kRegionBehindCameraYards * horizontal)
++            continue;
++        presets |= 1u << chunk.preset;
++    }
++    return presets;
++}
++
++void WaterRenderer::TagRegions(IDirect3DDevice9* dev)
++{
++    if (!m_regionPresets)
++        return;
++    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
++    dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
++    dev->SetRenderState(D3DRS_STENCILMASK, kStencilClassBits);
++    dev->SetRenderState(D3DRS_STENCILWRITEMASK, kStencilRegionBits);
++    dev->SetPixelShader(m_regionTag);
++    dev->SetPixelShaderConstantF(0, &m_common[0][0], kCommonConstants);
++    BindPointSampler(dev, kRegionMapStage, m_regionMap, D3DTADDRESS_CLAMP);
++    BindPointSampler(dev, kTaggedWaterDepthStage, m_waterDepth, D3DTADDRESS_CLAMP);
++    for (int region = 0; region < kMaxRegionPresets; ++region)
++    {
++        if (!(m_regionPresets & (1u << region)))
++            continue;
++        const Float4 constants[kRegionConstants] = {DepthDecode(), {static_cast<float>(region + 1), 0.0f, 0.0f, 0.0f}};
++        dev->SetPixelShaderConstantF(kShadingFirstConstant, &constants[0].x, kRegionConstants);
++        for (WaterClass waterClass : {WaterClass::Lake, WaterClass::River})
++        {
++            if (!m_draws[static_cast<int>(waterClass)])
++                continue;
++            dev->SetRenderState(D3DRS_STENCILREF, RegionStencil(region) | static_cast<DWORD>(waterClass));
++            DrawFullscreenTriangle(dev);
++        }
++    }
++    dev->SetRenderState(D3DRS_COLORWRITEENABLE, kColourWriteRgb);
++    dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
++    dev->SetRenderState(D3DRS_STENCILMASK, kStencilAllBits);
++    dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
++}
++
++WaterRenderer::Float4 WaterRenderer::DepthDecode() const
++{
++    const float packedUnit = kWaterMaxViewDepth / kPackedDepthLevels * kByteMax;
++    return m_packedDepth ? Float4{packedUnit * kHighByteWeight, packedUnit * kMidByteWeight, packedUnit, 0.0f}
++                         : Float4{1.0f, 0.0f, 0.0f, 0.0f};
++}
++
++void WaterRenderer::ShadeTagged(IDirect3DDevice9* dev, const WaterPreset& preset, WaterClass waterClass, int region,
++                                double seconds)
++{
++    static_assert(sizeof(ShadingConstants) % sizeof(Float4) == 0, "water constants are whole registers");
++    static_assert(kShadingFirstConstant + sizeof(ShadingConstants) / sizeof(Float4) <= kWaterPixelConstants,
++                  "the water state block restores every constant the shading pass sets");
++    ShadingConstants constants;
++    FillClassConstants(constants, preset, waterClass, seconds);
++    if (region != kNoRegion && m_cfg.waterDebugView == 5)    // debug view 5: a colour per region type
++        constants.waveControl.z = kRegionDebugBase + static_cast<float>(region);
++    dev->SetPixelShaderConstantF(kShadingFirstConstant, &constants.light.x, sizeof(constants) / sizeof(Float4));
++    BindClassTextures(dev, preset);
++    DrawFullscreenTriangle(dev);
++    ++m_shadedClasses;
++    m_shadedClassMask |= 1u << static_cast<int>(waterClass);
++}
++
+ void WaterRenderer::BindClassTextures(IDirect3DDevice9* dev, const WaterPreset& preset)
+ {
+     for (int k = 0; k < kWaterPresetTiles; ++k)
+@@ -1457,7 +1685,7 @@ void WaterRenderer::BindClassTextures(IDirect3DDevice9* dev, const WaterPreset&
+         BindSampler(dev, kFirstFoamStateStage + k, foam ? foam : m_flat, D3DTADDRESS_WRAP, D3DTEXF_LINEAR,
+                     D3DTEXF_NONE);
+     }
+-    const FoamMaskTexture* wave = WaveFoamMasks(preset);
++    const FoamMaskTexture* wave = PackedMasks(preset);
+     IDirect3DTexture9* shore = MaskTexture(preset.masks[kShoreFoamSlot]);
+     IDirect3DTexture9* depth = MaskTexture(preset.masks[kDepthFoamSlot]);
+     BindSampler(dev, kWaveFoamMaskStage, wave ? wave->texture : m_flat, D3DTADDRESS_WRAP, D3DTEXF_LINEAR,
+@@ -1484,6 +1712,7 @@ void WaterRenderer::ShadeClasses(IDirect3DDevice9* dev, IDirect3DSurface9* targe
+     dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+     dev->SetRenderState(D3DRS_STENCILMASK, kStencilAllBits);
+     dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
++    TagRegions(dev);    // uses stages 0 and 1, which are bound again below
+     m_shadingVariant = g_forcedShadingVariant >= 0 && g_forcedShadingVariant < kWaterQualityLevels
+                            ? g_forcedShadingVariant
+                            : ShadingVariant(m_cfg);
+@@ -1507,15 +1736,17 @@ void WaterRenderer::ShadeClasses(IDirect3DDevice9* dev, IDirect3DSurface9* targe
+         const WaterPreset* preset = m_draws[index] ? data.Preset(waterClass) : nullptr;
+         if (!preset)
+             continue;
+-        ShadingConstants constants;
+-        FillClassConstants(constants, *preset, waterClass, seconds);
+-        dev->SetPixelShaderConstantF(kShadingFirstConstant, &constants.light.x,
+-                                     sizeof(constants) / sizeof(Float4));
+-        BindClassTextures(dev, *preset);
+         dev->SetRenderState(D3DRS_STENCILREF, static_cast<DWORD>(index));
+-        DrawFullscreenTriangle(dev);
+-        ++m_shadedClasses;
+-        m_shadedClassMask |= 1u << index;
++        ShadeTagged(dev, *preset, waterClass, kNoRegion, seconds);
++    }
++    dev->SetRenderState(D3DRS_STENCILMASK, kStencilRegionBits);
++    for (int region = 0; region < kMaxRegionPresets; ++region)
++    {
++        if (!(m_regionPresets & (1u << region)))
++            continue;
++        const WaterPreset& preset = data.Presets()[static_cast<size_t>(region)];
++        dev->SetRenderState(D3DRS_STENCILREF, RegionStencil(region));
++        ShadeTagged(dev, preset, ClassOfRegionalLiquid(preset.foreverLiquidId), region, seconds);
+     }
+ }
+ 
+@@ -1616,6 +1847,10 @@ bool WaterRenderer::ShadeTaggedWater(IDirect3DDevice9* dev, const SceneDepth& de
+     m_lastFrameSeconds = seconds;
+     const bool waveDue = !m_wavesValid || m_lastWaveSeconds < 0.0 ||
+                          seconds - m_lastWaveSeconds + frameStep >= kWaveUpdateSeconds;
++    // which region types are in view decides the textures and wave tiles this frame needs
++    EnsureRegionMap(dev);
++    m_regionPresets = RegionPresetsInView();
++    EnsureMasks(dev);
+     const bool wavesPrepared = waveDue && PrepareWaves(dev);
+     BuildReflectionFog();
+     if (!CaptureClientState())
+diff --git a/Engine/Source/WXLModules/Water/water_renderer.h b/Engine/Source/WXLModules/Water/water_renderer.h
+index 73b3dff..3e44c97 100644
+--- a/Engine/Source/WXLModules/Water/water_renderer.h
++++ b/Engine/Source/WXLModules/Water/water_renderer.h
+@@ -9,6 +9,7 @@
+ #include "water_data.h"
+ #include "water_fft.h"
+ #include "water_flow.h"
++#include "water_regions.h"
+ #include "water_ripples.h"
+ #include "water_types.h"
+ 
+@@ -67,7 +68,7 @@ public:
+     unsigned HeldResources() const;
+     int FoamMaskPool() const;
+     int UploadedMasks() const;
+-    int RequiredMasks() const { return static_cast<int>(m_foamMasks.size()); }
++    int RequiredMasks() const;
+     WaterRippleStats RippleStats() const;
+     WaterRippleShading RippleShading() const;
+     bool RipplesAvailable() const { return m_ripplesAvailable; }
+@@ -124,14 +125,24 @@ private:
+         Float4 rippleShape;
+         Float4 rippleFade;
+         Float4 flowWindow;
++        Float4 rapidsTintLow;
++        Float4 rapidsTintHigh;
++        Float4 rapidsFoam;
+     };
+ 
+     struct FoamMaskTexture
+     {
+-        int32_t sources[kWaveFoamMaskSlots];
++        int32_t sources[kPackedFoamMasks];
+         bool packed;
+-        bool present[kWaveFoamMaskSlots];
++        bool present[kPackedFoamMasks];
+         IDirect3DTexture9* texture;
++        bool drawn;    // uploaded only once a water that needs it has been drawn
++    };
++
++    struct RegionChunk
++    {
++        float centre[2];
++        int preset;
+     };
+ 
+     // What the client had bound, and whether the device really said so (see wxl_d3d9_guard.hpp): a binding the device did
+@@ -158,7 +169,17 @@ private:
+     void EnsureMasks(IDirect3DDevice9* dev);
+     void ReleaseMasks();
+     const FoamMaskTexture* SingleMask(int32_t index) const;
+-    const FoamMaskTexture* WaveFoamMasks(const WaterPreset& preset) const;
++    const FoamMaskTexture* PackedMasks(const WaterPreset& preset) const;
++    void RequireMasksOf(const WaterPreset& preset);
++    void RequireDrawnMasks(const WaterData& data);
++    static uint32_t TilesOf(const WaterPreset& preset);
++    void EnsureRegionMap(IDirect3DDevice9* dev);
++    bool FillRegionMap(const std::vector<WaterRegionChunk>& chunks);
++    uint32_t RegionPresetsInView() const;
++    void TagRegions(IDirect3DDevice9* dev);
++    void ShadeTagged(IDirect3DDevice9* dev, const WaterPreset& preset, WaterClass waterClass, int region,
++                     double seconds);
++    Float4 DepthDecode() const;
+     IDirect3DTexture9* MaskTexture(int32_t index) const;
+     bool MaskPresent(const WaterPreset& preset, int slot) const;
+     bool UsableTargets(IDirect3DSurface9* depthSurface, const D3DVIEWPORT9& vp, D3DSURFACE_DESC& depthDesc);
+@@ -210,6 +231,14 @@ private:
+     FlowWindow m_flowWindow;
+     uint32_t m_flowRevision = 0;
+     bool m_flowFailed = false;
++    IDirect3DPixelShader9* m_regionTag = nullptr;
++    IDirect3DTexture9* m_regionMap = nullptr;    // one texel per map chunk: its water type
++    std::vector<RegionChunk> m_regionChunks;
++    int m_regionMapId = -1;
++    uint32_t m_regionRevision = 0;
++    uint32_t m_regionWaterRevision = 0;
++    bool m_regionFailed = false;
++    uint32_t m_regionPresets = 0;    // region types in view this frame
+     std::vector<FoamMaskTexture> m_foamMasks;
+     bool m_masksPlanned = false;
+     bool m_masksUploaded = false;
+diff --git a/Engine/Source/WXLModules/Water/water_types.h b/Engine/Source/WXLModules/Water/water_types.h
+index f727b5e..1ae01fb 100644
+--- a/Engine/Source/WXLModules/Water/water_types.h
++++ b/Engine/Source/WXLModules/Water/water_types.h
+@@ -13,7 +13,7 @@ enum class WaterClass : uint8_t
+ 
+ constexpr int kWaterClassCount = 5;
+ constexpr int kWaterPresetTiles = 4;
+-constexpr int kWaterMaxTiles = 8;
++constexpr int kWaterMaxTiles = 12;
+ constexpr int kWaterMaskSlots = 6;
+ constexpr int32_t kWaterNoIndex = -1;
+ 
+@@ -88,3 +88,9 @@ inline uint32_t ForeverLiquidOf(WaterClass waterClass)
+         return 0;
+     }
+ }
++
++// The class a regional water type is shaded as: river chunks as rivers, every other type as a lake.
++inline WaterClass ClassOfRegionalLiquid(uint32_t foreverLiquidId)
++{
++    return foreverLiquidId == kForeverGenericRiver ? WaterClass::River : WaterClass::Lake;
++}
+diff --git a/Engine/Source/WXLModules/Water/wxl-modern-water.ini b/Engine/Source/WXLModules/Water/wxl-modern-water.ini
+index ba528bc..b4c235e 100644
+--- a/Engine/Source/WXLModules/Water/wxl-modern-water.ini
++++ b/Engine/Source/WXLModules/Water/wxl-modern-water.ini
+@@ -63,3 +63,10 @@ WaterDebugView=0
+ 
+ ; 0 = errors, 1 = info, 2 = debug
+ LogLevel=1
++
++; Volumetric fog strength
++ClassicExposure=0.5
++SunScatter=0.25
++InteriorDensity=0
++Density=0.5
++FarFog=1

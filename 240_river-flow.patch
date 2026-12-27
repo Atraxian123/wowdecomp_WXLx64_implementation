@@ -1,0 +1,647 @@
+diff --git a/Engine/Source/WXLModules/Water/CMakeLists.txt b/Engine/Source/WXLModules/Water/CMakeLists.txt
+index deaf692..ec4c2ee 100644
+--- a/Engine/Source/WXLModules/Water/CMakeLists.txt
++++ b/Engine/Source/WXLModules/Water/CMakeLists.txt
+@@ -166,3 +166,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/fogdata.bin")
+         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/fogdata.bin"
+                 "${WXL_WATER_MODULE_DIR}/wxl_water/fogdata.bin")
+ endif()
++
++# River flow (optional): data/waterflow.bin, from Luxvelum's data folder.
++if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/waterflow.bin")
++    add_custom_command(TARGET wxl_water POST_BUILD
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/waterflow.bin"
++                "${WXL_WATER_MODULE_DIR}/wxl_water/waterflow.bin")
++endif()
+diff --git a/Engine/Source/WXLModules/Water/config.cpp b/Engine/Source/WXLModules/Water/config.cpp
+index 488cf22..bb5566d 100644
+--- a/Engine/Source/WXLModules/Water/config.cpp
++++ b/Engine/Source/WXLModules/Water/config.cpp
+@@ -88,6 +88,7 @@ const FloatSetting kWaterFloatSettings[] = {
+     {"WaterClarity", &Config::waterClarity, 0.25f, 4.0f},
+     {"WaterZoneColors", &Config::waterZoneColors, 0.0f, 1.0f},
+     {"WaterRipples", &Config::waterRipples, 0.0f, 2.0f},
++    {"WaterFlow", &Config::waterFlow, 0.0f, 2.0f},
+ };
+ 
+ const BoolSetting kBoolSettings[] = {
+diff --git a/Engine/Source/WXLModules/Water/config.h b/Engine/Source/WXLModules/Water/config.h
+index 00908c6..1fc86e6 100644
+--- a/Engine/Source/WXLModules/Water/config.h
++++ b/Engine/Source/WXLModules/Water/config.h
+@@ -73,6 +73,7 @@ struct Config
+     float waterSpecular = 1.0f;
+     float waterClarity = 0.7f;
+     float waterZoneColors = 0.7f;
++    float waterFlow = 1.0f;
+     float waterRipples = 0.5f;
+     bool waterClientSplashes = false;
+     int waterDebugView = 0;
+diff --git a/Engine/Source/WXLModules/Water/shaders/vw_constants.hlsli b/Engine/Source/WXLModules/Water/shaders/vw_constants.hlsli
+index d07f7a0..790a53b 100644
+--- a/Engine/Source/WXLModules/Water/shaders/vw_constants.hlsli
++++ b/Engine/Source/WXLModules/Water/shaders/vw_constants.hlsli
+@@ -29,6 +29,7 @@ float4 cReflectionFogRange : register(c64);
+ float4 cRippleWindow : register(c65);
+ float4 cRippleShape : register(c66);
+ float4 cRippleFade : register(c67);
++float4 cFlowWindow : register(c68);
+ 
+ sampler2D sSceneColour : register(s0);
+ sampler2D sSceneDepth : register(s1);
+@@ -43,6 +44,7 @@ sampler2D sFoamState2 : register(s9);
+ sampler2D sFoamState3 : register(s10);
+ sampler2D sWaveFoamMasks : register(s11);
+ sampler2D sRipples : register(s12);
++sampler2D sFlow : register(s13);
+ sampler2D sShoreFoamMask : register(s14);
+ sampler2D sDepthFoamMask : register(s15);
+ 
+@@ -252,3 +254,18 @@ float RippleTexelYards()
+ {
+     return cRippleFade.z;
+ }
++
++float2 FlowWindowFirstTile()
++{
++    return cFlowWindow.xy;
++}
++
++float FlowStrength()
++{
++    return cFlowWindow.z;
++}
++
++float FlowPhase()
++{
++    return cFlowWindow.w;
++}
+diff --git a/Engine/Source/WXLModules/Water/shaders/vw_surface.hlsli b/Engine/Source/WXLModules/Water/shaders/vw_surface.hlsli
+index b9aeb8b..6d505cd 100644
+--- a/Engine/Source/WXLModules/Water/shaders/vw_surface.hlsli
++++ b/Engine/Source/WXLModules/Water/shaders/vw_surface.hlsli
+@@ -9,6 +9,23 @@ static const float kMinRayRise = 1e-4;
+ static const float kRippleSlopeScale = 3;
+ static const float kRippleFullDetailTexels = 2;
+ static const float kRippleDetailFadeTexels = 2;
++static const float kFlowTileTexels = 256;
++static const float kFlowWindowTexels = 768;
++static const float kFlowDecode = 1.9921875;
++static const float kFlowSpeedScale = 0.70710677;
++static const float kFlowTravelYards = 50;
++static const float kFlowReachYards = 533;
++static const float kFlowFadeYards = 133;
++static const float kFlowWaveBoost = 20;
++static const float kSlowestFlow = 0.001;
++
++struct WaterFlow
++{
++    float2 firstTap;
++    float2 secondTap;
++    float secondWeight;
++    float speed;
++};
+ 
+ struct WaterPixel
+ {
+@@ -80,14 +97,46 @@ WaterPixel ReconstructWaterPixel(float2 pixel)
+     return w;
+ }
+ 
+-float4 SampleTile(sampler2D tile, WaterPixel w, float inverseSize)
++float4 SampleTile(sampler2D tile, WaterPixel w, float2 position, float inverseSize)
++{
++    return tex2Dgrad(tile, position * inverseSize, w.footprintX * inverseSize, w.footprintY * inverseSize);
++}
++
++float2 SampleFoamState(sampler2D state, float2 position, float inverseSize)
+ {
+-    return tex2Dgrad(tile, w.position.xy * inverseSize, w.footprintX * inverseSize, w.footprintY * inverseSize);
++    return tex2Dlod(state, float4(position * inverseSize, 0, 0)).xy;
+ }
+ 
+-float2 SampleFoamState(sampler2D state, WaterPixel w, float inverseSize)
++float2 FlowVector(WaterPixel w)
+ {
+-    return tex2Dlod(state, float4(w.position.xy * inverseSize, 0, 0)).xy;
++    float2 tilePosition = (kAdtGridOrigin - w.position.yx) * kAdtTilesPerYard;
++    float2 tile = floor(tilePosition);
++    float2 texel = (tile - FlowWindowFirstTile()) * kFlowTileTexels + 0.5 +
++                   (tilePosition - tile) * (kFlowTileTexels - 1);
++    float2 redGreen = tex2Dlod(sFlow, float4(texel / kFlowWindowTexels, 0, 0)).ra;
++    return redGreen * kFlowDecode - 1;
++}
++
++WaterFlow FlowAt(WaterPixel w)
++{
++    WaterFlow flow;
++    flow.firstTap = w.position.xy;
++    flow.secondTap = w.position.xy;
++    flow.secondWeight = 0;
++    flow.speed = 0;
++    float2 away = abs(w.position.xy - CameraPositionWorld().xy);
++    float reach = FlowStrength() * saturate((kFlowReachYards - max(away.x, away.y)) / kFlowFadeYards);
++    [branch] if (reach > 0)
++    {
++        float2 vectorHere = FlowVector(w) * reach;
++        float speed = length(vectorHere) * kFlowSpeedScale;
++        float2 travel = float2(vectorHere.y, -vectorHere.x) * kFlowTravelYards;
++        flow.speed = speed > kSlowestFlow ? speed : 0;
++        flow.firstTap += travel * FlowPhase();
++        flow.secondTap += travel * frac(FlowPhase() + 0.5);
++        flow.secondWeight = 2 * abs(FlowPhase() - 0.5);
++    }
++    return flow;
+ }
+ 
+ float Tanh(float x)
+@@ -133,33 +182,37 @@ RippleSample SampleRipples(WaterPixel w)
+     return ripples;
+ }
+ 
+-WaveState SampleWaves(WaterPixel w, float2 rippleSlope)
++WaveState SampleWavesAt(WaterPixel w, float2 position, float4 weight)
++{
++    float4 inverseSize = cInverseTileSizes;
++    WaveState waves;
++    waves.moments = weight.x * SampleTile(sSurface0, w, position, inverseSize.x) +
++                    weight.y * SampleTile(sSurface1, w, position, inverseSize.y) +
++                    weight.z * SampleTile(sSurface2, w, position, inverseSize.z) +
++                    weight.w * SampleTile(sSurface3, w, position, inverseSize.w);
++    waves.foam = weight.x * SampleFoamState(sFoamState0, position, inverseSize.x) +
++                 weight.y * SampleFoamState(sFoamState1, position, inverseSize.y) +
++                 weight.z * SampleFoamState(sFoamState2, position, inverseSize.z) +
++                 weight.w * SampleFoamState(sFoamState3, position, inverseSize.w);
++    return waves;
++}
++
++WaveState SampleWaves(WaterPixel w, WaterFlow flow, float2 rippleSlope)
+ {
+     float4 inverseSize = cInverseTileSizes;
+     float4 weight = float4(ShallowTileWeight(inverseSize.x, w.columnDepth),
+                            ShallowTileWeight(inverseSize.y, w.columnDepth),
+                            ShallowTileWeight(inverseSize.z, w.columnDepth),
+                            ShallowTileWeight(inverseSize.w, w.columnDepth));
+-    WaveState waves = (WaveState)0;
+-    [branch] if (weight.x > 0)
+-    {
+-        waves.moments += weight.x * SampleTile(sSurface0, w, inverseSize.x);
+-        waves.foam += weight.x * SampleFoamState(sFoamState0, w, inverseSize.x);
+-    }
+-    [branch] if (weight.y > 0)
+-    {
+-        waves.moments += weight.y * SampleTile(sSurface1, w, inverseSize.y);
+-        waves.foam += weight.y * SampleFoamState(sFoamState1, w, inverseSize.y);
+-    }
+-    [branch] if (weight.z > 0)
+-    {
+-        waves.moments += weight.z * SampleTile(sSurface2, w, inverseSize.z);
+-        waves.foam += weight.z * SampleFoamState(sFoamState2, w, inverseSize.z);
+-    }
+-    [branch] if (weight.w > 0)
++    WaveState waves = SampleWavesAt(w, flow.firstTap, weight);
++    [branch] if (flow.speed > 0)
+     {
+-        waves.moments += weight.w * SampleTile(sSurface3, w, inverseSize.w);
+-        waves.foam += weight.w * SampleFoamState(sFoamState3, w, inverseSize.w);
++        // two samples half a period apart, so each can jump back while the other is shown
++        WaveState second = SampleWavesAt(w, flow.secondTap, weight);
++        float boost = 1 + kFlowWaveBoost * flow.speed;
++        waves.moments = lerp(waves.moments, second.moments, flow.secondWeight) *
++                        float4(boost, boost, boost * boost, boost * boost);
++        waves.foam = lerp(waves.foam, second.foam, flow.secondWeight) * boost;
+     }
+     waves.moments.xy += rippleSlope;
+     return waves;
+diff --git a/Engine/Source/WXLModules/Water/shaders/vw_water.hlsl b/Engine/Source/WXLModules/Water/shaders/vw_water.hlsl
+index 70b0bf5..27e851f 100644
+--- a/Engine/Source/WXLModules/Water/shaders/vw_water.hlsl
++++ b/Engine/Source/WXLModules/Water/shaders/vw_water.hlsl
+@@ -52,7 +52,7 @@ float4 main(float2 pixelIndex : VPOS) : COLOR0
+         return float4(frac(z * 0.05).xxx, 1);
+     }
+     RippleSample ripples = SampleRipples(w);
+-    WaveState waves = SampleWaves(w, ripples.slope);
++    WaveState waves = SampleWaves(w, FlowAt(w), ripples.slope);
+     float4 foamAlbedo = FoamAlbedo(w, waves);
+ 
+     float3 N = normalize(float3(-waves.moments.xy, 1));
+diff --git a/Engine/Source/WXLModules/Water/water_driver.cpp b/Engine/Source/WXLModules/Water/water_driver.cpp
+index 8120617..3d81a95 100644
+--- a/Engine/Source/WXLModules/Water/water_driver.cpp
++++ b/Engine/Source/WXLModules/Water/water_driver.cpp
+@@ -1,6 +1,7 @@
+ // See water_driver.h.
+ // Copyright (C) 2026 WarcraftXL (GPLv3, see LICENSE)
+ 
++#include "water_flow.h"
+ #include "water_driver.h"
+ 
+ #include "bridge.h"
+@@ -472,6 +473,8 @@ bool Start(const WxlApi* api)
+     GlobalConfig().Load(dir + "wxl-modern-water.ini");
+     if (g_fogEnabled)
+         GlobalFogData().Load(dir + "fogdata.bin"); // without it the layers are derived from the client's lighting
++    if (g_waterAllowed)
++        GlobalWaterFlow().Load(dir + "waterflow.bin");    // optional: without it the rivers stay still
+     if (g_waterAllowed && !GlobalWaterData().Load(dir + "waterdata.bin"))
+     {
+         g_waterAllowed = false;
+diff --git a/Engine/Source/WXLModules/Water/water_flow.cpp b/Engine/Source/WXLModules/Water/water_flow.cpp
+new file mode 100644
+index 0000000..a07ef4e
+--- /dev/null
++++ b/Engine/Source/WXLModules/Water/water_flow.cpp
+@@ -0,0 +1,169 @@
++#include "water_flow.h"
++
++#include "log.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++
++namespace
++{
++constexpr char kFileMagic[4] = {'V', 'W', 'R', '1'};
++constexpr uint32_t kFormatVersion = 1;
++constexpr uint32_t kBlockSide = 16;
++constexpr uint32_t kBlocksPerSide = kFlowTileTexels / kBlockSide;
++constexpr uint32_t kBlocksPerTile = kBlocksPerSide * kBlocksPerSide;
++constexpr uint32_t kBlockTexels = kBlockSide * kBlockSide;
++constexpr int32_t kMapGridSide = 64;
++constexpr long kMaxFileBytes = 32L * 1024 * 1024;
++
++struct Header
++{
++    char magic[4];
++    uint32_t version;
++    uint32_t fileSize;
++    uint32_t tileCount;
++    uint32_t blockCount;
++    uint32_t blockSide;
++};
++
++static_assert(sizeof(Header) == 24 && sizeof(FlowTexel) == 2, "layout of tools/convert_forever_flow.py");
++
++bool BlockMoves(const uint8_t* movingBlocks, uint32_t block)
++{
++    return (movingBlocks[block / 8] >> (block % 8)) & 1u;
++}
++
++uint32_t MovingBlockCount(const uint8_t* movingBlocks)
++{
++    uint32_t count = 0;
++    for (uint32_t block = 0; block < kBlocksPerTile; ++block)
++        count += BlockMoves(movingBlocks, block) ? 1u : 0u;
++    return count;
++}
++}
++
++FlowTilePlace FlowTileOf(const float* worldPosition)
++{
++    return {static_cast<int>(std::floor((kAdtGridOriginYards - worldPosition[1]) / kAdtTileYards)),
++            static_cast<int>(std::floor((kAdtGridOriginYards - worldPosition[0]) / kAdtTileYards))};
++}
++
++const char* WaterFlowData::Parse(const uint8_t* bytes, size_t size)
++{
++    static_assert(sizeof(Tile) == 48, "tile record of tools/convert_forever_flow.py");
++    Header header;
++    if (!bytes || size < sizeof(header))
++        return "shorter than its header";
++    std::memcpy(&header, bytes, sizeof(header));
++    if (std::memcmp(header.magic, kFileMagic, sizeof(kFileMagic)) != 0)
++        return "not a water flow file";
++    if (header.version != kFormatVersion || header.blockSide != kBlockSide)
++        return "unsupported format version";
++    const uint64_t expected = sizeof(Header) + uint64_t{header.tileCount} * sizeof(Tile) +
++                              uint64_t{header.blockCount} * kBlockTexels * sizeof(FlowTexel);
++    if (header.fileSize != size || expected != size || header.tileCount == 0)
++        return "truncated or padded";
++    m_tiles.resize(header.tileCount);
++    std::memcpy(m_tiles.data(), bytes + sizeof(Header), m_tiles.size() * sizeof(Tile));
++    uint32_t nextBlock = 0;
++    for (const Tile& tile : m_tiles)
++    {
++        if (tile.x < 0 || tile.x >= kMapGridSide || tile.y < 0 || tile.y >= kMapGridSide ||
++            tile.firstBlock != nextBlock)
++            return "a tile leaves the map grid or its blocks are out of order";
++        nextBlock += MovingBlockCount(tile.movingBlocks);
++    }
++    if (nextBlock != header.blockCount)
++        return "the tiles do not account for every block";
++    m_texels.resize(static_cast<size_t>(header.blockCount) * kBlockTexels);
++    if (!m_texels.empty())
++        std::memcpy(m_texels.data(), bytes + sizeof(Header) + m_tiles.size() * sizeof(Tile),
++                    m_texels.size() * sizeof(FlowTexel));
++    return nullptr;
++}
++
++bool WaterFlowData::LoadFromMemory(const uint8_t* bytes, size_t size)
++{
++    ++m_revision;
++    if (const char* problem = Parse(bytes, size))
++    {
++        Clear();
++        VF_LOG_ERROR("river flow data rejected: %s; rivers stay still", problem);
++        return false;
++    }
++    VF_LOG_INFO("river flow data: %d tiles, %u bytes", TileCount(), static_cast<unsigned>(size));
++    return true;
++}
++
++bool WaterFlowData::Load(const std::string& path)
++{
++    std::FILE* file = std::fopen(path.c_str(), "rb");
++    if (!file)
++    {
++        Clear();
++        VF_LOG_INFO("no river flow data at %s; rivers stay still", path.c_str());
++        return false;
++    }
++    std::vector<uint8_t> bytes;
++    std::fseek(file, 0, SEEK_END);
++    const long size = std::ftell(file);
++    std::fseek(file, 0, SEEK_SET);
++    if (size > 0 && size <= kMaxFileBytes)
++        bytes.resize(static_cast<size_t>(size));
++    const size_t read = bytes.empty() ? 0 : std::fread(bytes.data(), 1, bytes.size(), file);
++    std::fclose(file);
++    return LoadFromMemory(bytes.data(), read);
++}
++
++void WaterFlowData::Clear()
++{
++    m_tiles.clear();
++    m_texels.clear();
++}
++
++const WaterFlowData::Tile* WaterFlowData::FindTile(int mapId, int x, int y) const
++{
++    for (const Tile& tile : m_tiles)
++        if (tile.mapId == mapId && tile.x == x && tile.y == y)
++            return &tile;
++    return nullptr;
++}
++
++void WaterFlowData::CopyTile(int mapId, int x, int y, FlowTexel* texels, size_t texelsPerRow) const
++{
++    for (int row = 0; row < kFlowTileTexels; ++row)
++        std::fill_n(texels + row * texelsPerRow, kFlowTileTexels, FlowTexel{kStillFlow, kStillFlow});
++    const Tile* tile = FindTile(mapId, x, y);
++    if (!tile)
++        return;
++    const FlowTexel* source = m_texels.data() + static_cast<size_t>(tile->firstBlock) * kBlockTexels;
++    for (uint32_t block = 0; block < kBlocksPerTile; ++block)
++    {
++        if (!BlockMoves(tile->movingBlocks, block))
++            continue;
++        FlowTexel* corner = texels + (block / kBlocksPerSide) * kBlockSide * texelsPerRow +
++                            (block % kBlocksPerSide) * kBlockSide;
++        for (uint32_t row = 0; row < kBlockSide; ++row, source += kBlockSide)
++            std::copy_n(source, kBlockSide, corner + row * texelsPerRow);
++    }
++}
++
++FlowWindow WaterFlowData::WindowAround(int mapId, const float* cameraPosition) const
++{
++    const FlowTilePlace centre = FlowTileOf(cameraPosition);
++    FlowWindow window;
++    window.mapId = mapId;
++    window.first = {centre.x - kFlowWindowTiles / 2, centre.y - kFlowWindowTiles / 2};
++    for (int y = 0; y < kFlowWindowTiles; ++y)
++        for (int x = 0; x < kFlowWindowTiles; ++x)
++            window.anyFlow = window.anyFlow || HasTile(mapId, window.first.x + x, window.first.y + y);
++    return window;
++}
++
++WaterFlowData& GlobalWaterFlow()
++{
++    static WaterFlowData data;
++    return data;
++}
+diff --git a/Engine/Source/WXLModules/Water/water_flow.h b/Engine/Source/WXLModules/Water/water_flow.h
+new file mode 100644
+index 0000000..6746c3b
+--- /dev/null
++++ b/Engine/Source/WXLModules/Water/water_flow.h
+@@ -0,0 +1,73 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++constexpr int kFlowTileTexels = 256;
++constexpr int kFlowWindowTiles = 3;
++constexpr int kFlowWindowTexels = kFlowTileTexels * kFlowWindowTiles;
++constexpr uint8_t kStillFlow = 128;
++constexpr float kAdtGridOriginYards = 17066.666f;
++constexpr float kAdtTileYards = 533.33333f;
++
++struct FlowTexel
++{
++    uint8_t red;
++    uint8_t green;
++};
++
++struct FlowTilePlace
++{
++    int x;
++    int y;
++};
++
++struct FlowWindow
++{
++    int mapId = -1;
++    FlowTilePlace first = {};
++    bool anyFlow = false;
++
++    bool SamePlace(const FlowWindow& other) const
++    {
++        return mapId == other.mapId && first.x == other.first.x && first.y == other.first.y;
++    }
++};
++
++FlowTilePlace FlowTileOf(const float* worldPosition);
++
++class WaterFlowData
++{
++public:
++    bool Load(const std::string& path);
++    bool LoadFromMemory(const uint8_t* bytes, size_t size);
++    void Clear();
++
++    bool Loaded() const { return !m_tiles.empty(); }
++    uint32_t Revision() const { return m_revision; }
++    int TileCount() const { return static_cast<int>(m_tiles.size()); }
++    bool HasTile(int mapId, int x, int y) const { return FindTile(mapId, x, y) != nullptr; }
++    void CopyTile(int mapId, int x, int y, FlowTexel* texels, size_t texelsPerRow) const;
++    FlowWindow WindowAround(int mapId, const float* cameraPosition) const;
++
++private:
++    struct Tile
++    {
++        int32_t mapId;
++        int32_t x;
++        int32_t y;
++        uint32_t firstBlock;
++        uint8_t movingBlocks[32];
++    };
++
++    const Tile* FindTile(int mapId, int x, int y) const;
++    const char* Parse(const uint8_t* bytes, size_t size);
++
++    std::vector<Tile> m_tiles;
++    std::vector<FlowTexel> m_texels;
++    uint32_t m_revision = 0;
++};
++
++WaterFlowData& GlobalWaterFlow();
+diff --git a/Engine/Source/WXLModules/Water/water_renderer.cpp b/Engine/Source/WXLModules/Water/water_renderer.cpp
+index d96e748..3696169 100644
+--- a/Engine/Source/WXLModules/Water/water_renderer.cpp
++++ b/Engine/Source/WXLModules/Water/water_renderer.cpp
+@@ -32,6 +32,7 @@ constexpr DWORD kFirstSurfaceStage = 3;
+ constexpr DWORD kFirstFoamStateStage = 7;
+ constexpr DWORD kWaveFoamMaskStage = 11;
+ constexpr DWORD kRippleStage = 12;
++constexpr DWORD kFlowStage = 13;
+ constexpr DWORD kShoreFoamMaskStage = 14;
+ constexpr DWORD kDepthFoamMaskStage = 15;
+ constexpr int kShoreFoamSlot = static_cast<int>(WaterMaskSlot::ShoreFoam);
+@@ -487,6 +488,9 @@ void WaterRenderer::ReleaseAll()
+     SafeRelease(m_packedDepthCopy);
+     for (auto*& shader : m_shade)
+         SafeRelease(shader);
++    SafeRelease(m_flow);
++    m_flowWindow = {};
++    m_flowFailed = false;
+     SafeRelease(m_flat);
+     m_fft.ReleaseAll();
+     m_ripples.ReleaseAll();
+@@ -1341,6 +1345,9 @@ void WaterRenderer::FillClassConstants(ShadingConstants& c, const WaterPreset& p
+     c.rippleWindow = m_rippleWindow;
+     c.rippleShape = m_rippleShape;
+     c.rippleFade = m_rippleFade;
++    const bool flows = m_flow && m_flowWindow.anyFlow && waterClass != WaterClass::Interior;    // indoor water is still
++    c.flowWindow = {static_cast<float>(m_flowWindow.first.x), static_cast<float>(m_flowWindow.first.y),
++                    flows ? m_cfg.waterFlow : 0.0f, static_cast<float>(seconds - std::floor(seconds))};
+     for (int slot = 0; slot < kWaterShadedMaskSlots; ++slot)
+     {
+         const int32_t mask = preset.masks[slot];
+@@ -1395,6 +1402,49 @@ void WaterRenderer::BuildReflectionFog()
+     m_reflectionFog.range = {fog.maxDistance, fog.maxDistance, 0.0f, kReflectionFogActive};
+ }
+ 
++// Keeps the flow texture on the tiles around the camera. Without waterflow.bin, or on a map it has nothing for, the
++// rivers stay still.
++void WaterRenderer::EnsureFlowWindow(IDirect3DDevice9* dev)
++{
++    const WaterFlowData& data = GlobalWaterFlow();
++    if (!data.Loaded() || !(m_cfg.waterFlow > 0.0f) || m_flowFailed)
++    {
++        m_flowWindow = {};
++        return;
++    }
++    FlowWindow window = data.WindowAround(m_in.mapId, m_in.camPos);
++    const bool current = m_flow && window.SamePlace(m_flowWindow) && m_flowRevision == data.Revision();
++    if (current || !window.anyFlow)
++    {
++        m_flowWindow = window;
++        m_flowRevision = current ? m_flowRevision : 0;
++        return;
++    }
++    if (!m_flow && FAILED(dev->CreateTexture(kFlowWindowTexels, kFlowWindowTexels, 1, 0, D3DFMT_A8L8, D3DPOOL_MANAGED,
++                                             &m_flow, nullptr)))
++        m_flow = nullptr;
++    D3DLOCKED_RECT locked;
++    if (!m_flow || FAILED(m_flow->LockRect(0, &locked, nullptr, 0)))
++    {
++        m_flowFailed = true;
++        m_flowWindow = {};
++        VF_LOG_ERROR("river flow texture failed; rivers stay still until the device is reset");
++        return;
++    }
++    const size_t texelsPerRow = static_cast<size_t>(locked.Pitch) / sizeof(FlowTexel);
++    for (int y = 0; y < kFlowWindowTiles; ++y)
++        for (int x = 0; x < kFlowWindowTiles; ++x)
++            data.CopyTile(window.mapId, window.first.x + x, window.first.y + y,
++                          static_cast<FlowTexel*>(locked.pBits) +
++                              (static_cast<size_t>(y) * texelsPerRow + x) * kFlowTileTexels,
++                          texelsPerRow);
++    m_flow->UnlockRect(0);
++    m_flowWindow = window;
++    m_flowRevision = data.Revision();
++    VF_LOG_INFO("river flow: map %d, tiles %d_%d to %d_%d around the camera", window.mapId, window.first.x,
++                window.first.y, window.first.x + kFlowWindowTiles - 1, window.first.y + kFlowWindowTiles - 1);
++}
++
+ void WaterRenderer::BindClassTextures(IDirect3DDevice9* dev, const WaterPreset& preset)
+ {
+     for (int k = 0; k < kWaterPresetTiles; ++k)
+@@ -1444,6 +1494,9 @@ void WaterRenderer::ShadeClasses(IDirect3DDevice9* dev, IDirect3DSurface9* targe
+     BindPointSampler(dev, kWaterDepthStage, m_waterDepth, D3DTADDRESS_CLAMP);
+     BindSampler(dev, kRippleStage, m_ripplesShaded ? m_ripples.Map() : m_flat, D3DTADDRESS_CLAMP, D3DTEXF_LINEAR,
+                 D3DTEXF_NONE);
++    EnsureFlowWindow(dev);
++    BindSampler(dev, kFlowStage, m_flow && m_flowWindow.anyFlow ? m_flow : m_flat, D3DTADDRESS_CLAMP, D3DTEXF_LINEAR,
++                D3DTEXF_NONE);
+     const WaterData& data = GlobalWaterData();
+     static_assert(sizeof(ShadingConstants) % sizeof(Float4) == 0, "water constants are whole registers");
+     static_assert(kShadingFirstConstant + sizeof(ShadingConstants) / sizeof(Float4) <= kWaterPixelConstants,
+diff --git a/Engine/Source/WXLModules/Water/water_renderer.h b/Engine/Source/WXLModules/Water/water_renderer.h
+index 0231f4b..73b3dff 100644
+--- a/Engine/Source/WXLModules/Water/water_renderer.h
++++ b/Engine/Source/WXLModules/Water/water_renderer.h
+@@ -8,6 +8,7 @@
+ #include "water_contacts.h"
+ #include "water_data.h"
+ #include "water_fft.h"
++#include "water_flow.h"
+ #include "water_ripples.h"
+ #include "water_types.h"
+ 
+@@ -122,6 +123,7 @@ private:
+         Float4 rippleWindow;
+         Float4 rippleShape;
+         Float4 rippleFade;
++        Float4 flowWindow;
+     };
+ 
+     struct FoamMaskTexture
+@@ -149,6 +151,7 @@ private:
+     bool Skip(const char* reason);
+     bool EnsureShaders(IDirect3DDevice9* dev);
+     bool EnsureStateBlock(IDirect3DDevice9* dev);
++    void EnsureFlowWindow(IDirect3DDevice9* dev);
+     bool EnsureCopies(IDirect3DDevice9* dev, IDirect3DSurface9* target, UINT w, UINT h);
+     bool EnsureFlatTexture(IDirect3DDevice9* dev);
+     void PlanFoamMasks(const WaterData& data);
+@@ -203,6 +206,10 @@ private:
+     IDirect3DTexture9* m_sceneDepth = nullptr;
+     IDirect3DTexture9* m_waterDepth = nullptr;
+     IDirect3DTexture9* m_flat = nullptr;
++    IDirect3DTexture9* m_flow = nullptr;    // river flow of the 3x3 ADT tiles around the camera
++    FlowWindow m_flowWindow;
++    uint32_t m_flowRevision = 0;
++    bool m_flowFailed = false;
+     std::vector<FoamMaskTexture> m_foamMasks;
+     bool m_masksPlanned = false;
+     bool m_masksUploaded = false;
+diff --git a/Engine/Source/WXLModules/Water/wxl-modern-water.ini b/Engine/Source/WXLModules/Water/wxl-modern-water.ini
+index 548e528..ba528bc 100644
+--- a/Engine/Source/WXLModules/Water/wxl-modern-water.ini
++++ b/Engine/Source/WXLModules/Water/wxl-modern-water.ini
+@@ -56,6 +56,8 @@ WaterRipples=0.5
+ ; only about 24 yd around your character (10 yd at WaterQuality=1) and the 32 nearest units, and only on the
+ ; modern water, so a unit farther away or in a liquid the client draws itself leaves no wake while they are hidden
+ WaterClientSplashes=0
++; How fast rivers run downstream, 0..2; 0 = still. Needs waterflow.bin, which covers the Eastern Kingdoms and Kalimdor
++WaterFlow=1.0
+ ; 0 = off, 1 = wave normals, 2 = foam, 3 = transmittance, 4 = reflection, 5 = liquid class, 6 = ripples
+ WaterDebugView=0
+ 

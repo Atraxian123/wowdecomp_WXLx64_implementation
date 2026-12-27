@@ -29,6 +29,10 @@ float4 cReflectionFogRange : register(c64);
 float4 cRippleWindow : register(c65);
 float4 cRippleShape : register(c66);
 float4 cRippleFade : register(c67);
+float4 cFlowWindow : register(c68);
+float4 cRapidsTintLow : register(c69);
+float4 cRapidsTintHigh : register(c70);
+float4 cRapidsFoam : register(c71);
 
 sampler2D sSceneColour : register(s0);
 sampler2D sSceneDepth : register(s1);
@@ -43,6 +47,7 @@ sampler2D sFoamState2 : register(s9);
 sampler2D sFoamState3 : register(s10);
 sampler2D sWaveFoamMasks : register(s11);
 sampler2D sRipples : register(s12);
+sampler2D sFlow : register(s13);
 sampler2D sShoreFoamMask : register(s14);
 sampler2D sDepthFoamMask : register(s15);
 
@@ -251,4 +256,39 @@ float RippleInverseFadeWidth()
 float RippleTexelYards()
 {
     return cRippleFade.z;
+}
+
+float2 FlowWindowFirstTile()
+{
+    return cFlowWindow.xy;
+}
+
+float FlowStrength()
+{
+    return cFlowWindow.z;
+}
+
+float FlowPhase()
+{
+    return cFlowWindow.w;
+}
+
+float MaskHoldsColours(int slot)
+{
+    return cMaskTints[slot * 2 + 1].w;
+}
+
+float RapidsFoamIntensity()
+{
+    return cRapidsFoam.x;
+}
+
+float RapidsFoamScale()
+{
+    return cRapidsFoam.y;
+}
+
+float2 RapidsFoamScroll()
+{
+    return cRapidsFoam.zw;
 }
