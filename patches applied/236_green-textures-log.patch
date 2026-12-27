@@ -1,0 +1,133 @@
+diff --git a/Engine/Source/BlizzardCore/SFile2-Core.cpp b/Engine/Source/BlizzardCore/SFile2-Core.cpp
+index c1f8803..8226145 100644
+--- a/Engine/Source/BlizzardCore/SFile2-Core.cpp
++++ b/Engine/Source/BlizzardCore/SFile2-Core.cpp
+@@ -1031,14 +1031,17 @@ int32_t STORMAPI SFile::FileExistsEx(const char* name, uint32_t flags) {
+     return System_SFile2::FindFile(name, path, sizeof(path), flags, &type, nullptr);
+ }
+ 
+-// WXL: the paths of models and textures that could not be had, one per line and each once, in WXLMissingAssets.log.
+-// Started afresh by each session, on the first missing file.
+-static void WxlLogMissingAsset(const char* name) {
++// WXL: see SFile2-Core.h. The file is started afresh by each session, on the first line written.
++void WxlReportMissingAsset(const char* name, const char* reason) {
+     static std::mutex mutex;
+     static std::unordered_set<std::string> listed;
+     static FILE* out = nullptr;
+     static bool failed = false;
+ 
++    if (!name || !wxl::ini::GetBool("Log", "Assets", false) || !wxl::LogCategoryEnabled("ASSET")) {
++        return;
++    }
++
+     std::string key(name);
+ 
+     for (char& c : key) {
+@@ -1055,6 +1058,10 @@ static void WxlLogMissingAsset(const char* name) {
+         return;
+     }
+ 
++    if (reason) {
++        wxl::LogCat("ASSET", "'%s' is drawn green: %s", name, reason);
++    }
++
+     if (!out) {
+         out = std::fopen("WXLMissingAssets.log", "wb");
+ 
+@@ -1064,7 +1071,7 @@ static void WxlLogMissingAsset(const char* name) {
+         }
+     }
+ 
+-    std::fprintf(out, "%s\r\n", name);
++    std::fprintf(out, reason ? "%s  (%s)\r\n" : "%s\r\n", name, reason);
+     std::fflush(out);
+ }
+ 
+@@ -1093,7 +1100,7 @@ static void WxlLogAsset(const char* name, const char* source) {
+     }
+ 
+     if (!std::strcmp(source, "NOT FOUND") || !std::strcmp(source, "FAILED TO OPEN")) {
+-        WxlLogMissingAsset(name);
++        WxlReportMissingAsset(name, nullptr);
+     }
+ 
+     static std::mutex mutex;
+diff --git a/Engine/Source/BlizzardCore/SFile2-Core.h b/Engine/Source/BlizzardCore/SFile2-Core.h
+index a847697..cccfb22 100644
+--- a/Engine/Source/BlizzardCore/SFile2-Core.h
++++ b/Engine/Source/BlizzardCore/SFile2-Core.h
+@@ -198,6 +198,9 @@ int32_t STORMAPI SFileLoadFileEx(SArchive* archive, const char* name, void** dat
+ int32_t STORMAPI SFileOpenArchive(const char* path, int32_t priority, uint32_t flags, SArchive** archive);
+ int32_t STORMAPI SFileUnloadFile(void* data);
+ int32_t STORMAPI SFileOpenFile(const char* name, SFileImpl** result);
++
++// WXL: with [Log] Assets=1, adds name to WXLMissingAssets.log, once. reason is null for a file that could not be opened.
++void WxlReportMissingAsset(const char* name, const char* reason);
+ int32_t STORMAPI SFileReadFile(SFileImpl* file, void* buffer, uint32_t count, uint32_t* bytesRead, SOVERLAPPED* overlapped, uint32_t unused);
+ 
+ class MD5;
+diff --git a/Engine/Source/Services/Texture.cpp b/Engine/Source/Services/Texture.cpp
+index 3551cd2..177a520 100644
+--- a/Engine/Source/Services/Texture.cpp
++++ b/Engine/Source/Services/Texture.cpp
+@@ -2104,6 +2104,8 @@ void AsyncTextureSuccessCallback(CTexture* texture) {
+             SysMsgAdd(&texture->m_status);
+         }
+ 
++        // before the placeholder takes over the texture's name
++        WxlReportMissingAsset((std::string(texture->m_filename) + ".blp").c_str(), "file found but not usable");
+         FillInSolidTexture(*reinterpret_cast<const CImVector*>(&s_defaultColor), texture);
+     }
+ 
+@@ -2411,6 +2413,7 @@ CTexture* CreateBlpSync(const char* fileName, char* extension, uint32_t flags, C
+     }
+ 
+     if (!PumpBlpTextureAsync(texture, data, size)) {
++        WxlReportMissingAsset((std::string(texture->m_filename) + ".blp").c_str(), "file found but not usable");
+         FillInSolidTexture(*reinterpret_cast<const CImVector*>(&s_defaultColor), texture);
+     }
+ 
+@@ -2554,6 +2557,7 @@ static CTexture* WxlCreatePngTexture(const char* blpName, uint32_t flags, CGxTex
+     }
+ 
+     if (!PumpBlpTextureAsync(texture, blp.data(), blp.size())) {
++        WxlReportMissingAsset(pngName, "file found but not usable");
+         FillInSolidTexture(*reinterpret_cast<const CImVector*>(&s_defaultColor), texture);
+     }
+ 
+@@ -2746,6 +2750,7 @@ CTexture* CreateTgaTexture(const char* fileName, char* extension, int32_t flags,
+ 
+     if (width < 8 || height < 8) {
+         status->Add(STATUS_FATAL, "Error loading file \"%s\": Texture size must be at least %dx%d\n", fileName, 8, 8);
++        WxlReportMissingAsset(fileName, "smaller than 8x8");
+         return TextureCreateSolid(*reinterpret_cast<const CImVector*>(&s_defaultColor));
+     }
+ 
+@@ -2851,6 +2856,7 @@ CTexture* TextureCreate(const char* fileName, CGxTexFlags texFlags, CStatus* sta
+     }
+ 
+     TextureReportLoadError("texture", fileName, status);
++    WxlReportMissingAsset(fileName, "could not be loaded");
+ 
+     return TextureCreateSolid(*reinterpret_cast<const CImVector*>(&s_defaultColor));
+ }
+diff --git a/WoW/Source/WorldClient/MapObjRead.cpp b/WoW/Source/WorldClient/MapObjRead.cpp
+index c6750f5..749b6c9 100644
+--- a/WoW/Source/WorldClient/MapObjRead.cpp
++++ b/WoW/Source/WorldClient/MapObjRead.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ #include "MapObjRead.h"
+ #include "Engine/Source/Tempest/NTempest.h"
+ #include "Engine/Source/Tempest/C3Ray.h"
+@@ -168,6 +169,10 @@ void CMapObj::CreateMaterial(uint8_t texture) {
+     const char* texture2 = &this->m_textureNameList[material.m_texture2];
+ 
+     if (!*texture1) {
++        char what[400];
++        snprintf(what, sizeof(what), "%s, material %u", this->m_wmoName,
++                 static_cast<uint32_t>(&material - this->m_materialList));
++        WxlReportMissingAsset(what, "material has no texture name");
+         texture1 = "createcrappygreentexture.blp";
+     }
+ 

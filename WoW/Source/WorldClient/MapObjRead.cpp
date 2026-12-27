@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "MapObjRead.h"
 #include "Engine/Source/Tempest/NTempest.h"
 #include "Engine/Source/Tempest/C3Ray.h"
@@ -168,6 +169,10 @@ void CMapObj::CreateMaterial(uint8_t texture) {
     const char* texture2 = &this->m_textureNameList[material.m_texture2];
 
     if (!*texture1) {
+        char what[400];
+        snprintf(what, sizeof(what), "%s, material %u", this->m_wmoName,
+                 static_cast<uint32_t>(&material - this->m_materialList));
+        WxlReportMissingAsset(what, "material has no texture name");
         texture1 = "createcrappygreentexture.blp";
     }
 

@@ -198,6 +198,9 @@ int32_t STORMAPI SFileLoadFileEx(SArchive* archive, const char* name, void** dat
 int32_t STORMAPI SFileOpenArchive(const char* path, int32_t priority, uint32_t flags, SArchive** archive);
 int32_t STORMAPI SFileUnloadFile(void* data);
 int32_t STORMAPI SFileOpenFile(const char* name, SFileImpl** result);
+
+// WXL: with [Log] Assets=1, adds name to WXLMissingAssets.log, once. reason is null for a file that could not be opened.
+void WxlReportMissingAsset(const char* name, const char* reason);
 int32_t STORMAPI SFileReadFile(SFileImpl* file, void* buffer, uint32_t count, uint32_t* bytesRead, SOVERLAPPED* overlapped, uint32_t unused);
 
 class MD5;

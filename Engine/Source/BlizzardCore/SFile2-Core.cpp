@@ -1031,13 +1031,16 @@ int32_t STORMAPI SFile::FileExistsEx(const char* name, uint32_t flags) {
     return System_SFile2::FindFile(name, path, sizeof(path), flags, &type, nullptr);
 }
 
-// WXL: the paths of models and textures that could not be had, one per line and each once, in WXLMissingAssets.log.
-// Started afresh by each session, on the first missing file.
-static void WxlLogMissingAsset(const char* name) {
+// WXL: see SFile2-Core.h. The file is started afresh by each session, on the first line written.
+void WxlReportMissingAsset(const char* name, const char* reason) {
     static std::mutex mutex;
     static std::unordered_set<std::string> listed;
     static FILE* out = nullptr;
     static bool failed = false;
+
+    if (!name || !wxl::ini::GetBool("Log", "Assets", false) || !wxl::LogCategoryEnabled("ASSET")) {
+        return;
+    }
 
     std::string key(name);
 
@@ -1055,6 +1058,10 @@ static void WxlLogMissingAsset(const char* name) {
         return;
     }
 
+    if (reason) {
+        wxl::LogCat("ASSET", "'%s' is drawn green: %s", name, reason);
+    }
+
     if (!out) {
         out = std::fopen("WXLMissingAssets.log", "wb");
 
@@ -1064,7 +1071,7 @@ static void WxlLogMissingAsset(const char* name) {
         }
     }
 
-    std::fprintf(out, "%s\r\n", name);
+    std::fprintf(out, reason ? "%s  (%s)\r\n" : "%s\r\n", name, reason);
     std::fflush(out);
 }
 
@@ -1093,7 +1100,7 @@ static void WxlLogAsset(const char* name, const char* source) {
     }
 
     if (!std::strcmp(source, "NOT FOUND") || !std::strcmp(source, "FAILED TO OPEN")) {
-        WxlLogMissingAsset(name);
+        WxlReportMissingAsset(name, nullptr);
     }
 
     static std::mutex mutex;

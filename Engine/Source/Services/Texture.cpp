@@ -2104,6 +2104,8 @@ void AsyncTextureSuccessCallback(CTexture* texture) {
             SysMsgAdd(&texture->m_status);
         }
 
+        // before the placeholder takes over the texture's name
+        WxlReportMissingAsset((std::string(texture->m_filename) + ".blp").c_str(), "file found but not usable");
         FillInSolidTexture(*reinterpret_cast<const CImVector*>(&s_defaultColor), texture);
     }
 
@@ -2411,6 +2413,7 @@ CTexture* CreateBlpSync(const char* fileName, char* extension, uint32_t flags, C
     }
 
     if (!PumpBlpTextureAsync(texture, data, size)) {
+        WxlReportMissingAsset((std::string(texture->m_filename) + ".blp").c_str(), "file found but not usable");
         FillInSolidTexture(*reinterpret_cast<const CImVector*>(&s_defaultColor), texture);
     }
 
@@ -2554,6 +2557,7 @@ static CTexture* WxlCreatePngTexture(const char* blpName, uint32_t flags, CGxTex
     }
 
     if (!PumpBlpTextureAsync(texture, blp.data(), blp.size())) {
+        WxlReportMissingAsset(pngName, "file found but not usable");
         FillInSolidTexture(*reinterpret_cast<const CImVector*>(&s_defaultColor), texture);
     }
 
@@ -2746,6 +2750,7 @@ CTexture* CreateTgaTexture(const char* fileName, char* extension, int32_t flags,
 
     if (width < 8 || height < 8) {
         status->Add(STATUS_FATAL, "Error loading file \"%s\": Texture size must be at least %dx%d\n", fileName, 8, 8);
+        WxlReportMissingAsset(fileName, "smaller than 8x8");
         return TextureCreateSolid(*reinterpret_cast<const CImVector*>(&s_defaultColor));
     }
 
@@ -2851,6 +2856,7 @@ CTexture* TextureCreate(const char* fileName, CGxTexFlags texFlags, CStatus* sta
     }
 
     TextureReportLoadError("texture", fileName, status);
+    WxlReportMissingAsset(fileName, "could not be loaded");
 
     return TextureCreateSolid(*reinterpret_cast<const CImVector*>(&s_defaultColor));
 }
