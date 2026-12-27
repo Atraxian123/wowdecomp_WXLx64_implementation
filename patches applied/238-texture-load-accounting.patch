@@ -1,0 +1,17 @@
+--- a/Engine/Source/Services/Texture.cpp
++++ b/Engine/Source/Services/Texture.cpp
+@@ -2378,8 +2378,12 @@
+             void* buffer = this->m_asyncObject->m_buffer;
+ 
+             if (AsyncFile::Cancel(this->m_asyncObject, AsyncTextureDestroyedCallback)) {
+-                s_asyncLoadBufferUsed -= this->m_asyncObject->m_size;
+-                SMemFree(buffer, __FILE__, __LINE__, 0);
++                // WXL: a load still waiting for room has no buffer and was never counted. Subtracting it wraps the
++                // total around.
++                if (buffer) {
++                    s_asyncLoadBufferUsed -= this->m_asyncObject->m_size;
++                    SMemFree(buffer, __FILE__, __LINE__, 0);
++                }
+             }
+         }
+     }

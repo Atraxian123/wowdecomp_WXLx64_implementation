@@ -107,6 +107,20 @@ static int32_t s_gxTexCacheMaxSize;
 // STATIC: 0x00B49CA0
 static uint32_t s_asyncLoadBufferUsed;
 
+// WXL: bytes of texture files that may be in flight at once. Stock was 4 MB, which one 2048x2048 uncompressed or
+// 4096x4096 compressed texture does not fit into.
+static const uint32_t kAsyncLoadBudget = 32 * 1024 * 1024;
+
+static uint32_t AsyncLoadAvailable() {
+    // The total can pass the budget (a forced load in AsyncTextureWait, or an oversized file), so do not wrap around.
+    return s_asyncLoadBufferUsed < kAsyncLoadBudget ? kAsyncLoadBudget - s_asyncLoadBufferUsed : 0;
+}
+
+// A file larger than the whole budget is read when nothing else is in flight; it would otherwise wait for ever.
+static bool AsyncLoadFits(uint32_t size, uint32_t available) {
+    return size <= available || !s_asyncLoadBufferUsed;
+}
+
 // STATIC: 0x00B49CA4
 static TSHashTableReuse<CTexture, HASHKEY_TEXTUREFILE> s_textureCache;
 
@@ -1223,14 +1237,14 @@ void FillInSolidTexture(const CImVector& color, CTexture* texture) {
 // VERIFY: f77dd4dd manual
 // OFFSET: 0x004B69E0
 void AsyncTextureHandler() {
-    uint32_t available = 0x400000 - s_asyncLoadBufferUsed;
+    uint32_t available = AsyncLoadAvailable();
 
     for (CAsyncObject* object = s_asyncLoadList.Head(); !s_asyncLoadList.IsEnd(object); ) {
         CAsyncObject* next = s_asyncLoadList.RawNext(object);
 
-        if (available >= object->m_size) {
+        if (AsyncLoadFits(object->m_size, available)) {
             AsyncTextureProcess(object, 0);
-            available -= object->m_size;
+            available -= object->m_size < available ? object->m_size : available;
         }
 
         object = next;
@@ -1239,9 +1253,9 @@ void AsyncTextureHandler() {
     for (CAsyncObject* object = s_asyncTextureList.Head(); !s_asyncTextureList.IsEnd(object); ) {
         CAsyncObject* next = s_asyncTextureList.RawNext(object);
 
-        if (available >= object->m_size) {
+        if (AsyncLoadFits(object->m_size, available)) {
             AsyncTextureProcess(object, 0);
-            available -= object->m_size;
+            available -= object->m_size < available ? object->m_size : available;
         }
 
         object = next;
@@ -2060,7 +2074,7 @@ CGxTex* TextureGetGxTexOrReload(CTexture* texture) {
         : object->m_isProcessed ? "read, not handed over" : "queued for reading";
 
     wxl::LogCat("TEXTURE", "'%s' still not ready: %s; read buffer %u of %u bytes in use. Reading it directly (try %d)",
-                path, state, s_asyncLoadBufferUsed, 0x400000u, stuck.attempts);
+                path, state, s_asyncLoadBufferUsed, kAsyncLoadBudget, stuck.attempts);
 
     SFileImpl* file = nullptr;
 
@@ -2364,8 +2378,12 @@ CTexture::~CTexture() {
             void* buffer = this->m_asyncObject->m_buffer;
 
             if (AsyncFile::Cancel(this->m_asyncObject, AsyncTextureDestroyedCallback)) {
-                s_asyncLoadBufferUsed -= this->m_asyncObject->m_size;
-                SMemFree(buffer, __FILE__, __LINE__, 0);
+                // WXL: a load still waiting for room has no buffer and was never counted. Subtracting it wraps the
+                // total around.
+                if (buffer) {
+                    s_asyncLoadBufferUsed -= this->m_asyncObject->m_size;
+                    SMemFree(buffer, __FILE__, __LINE__, 0);
+                }
             }
         }
     }
@@ -2489,7 +2507,7 @@ CTexture* CreateBlpAsync(char* extension, const char* fileName, uint32_t flags, 
 
     CAsyncObject* object = texture->m_asyncObject;
 
-    if (0x400000 - s_asyncLoadBufferUsed < object->m_size) {
+    if (!AsyncLoadFits(object->m_size, AsyncLoadAvailable())) {
         s_asyncTextureList.LinkNode(object, 2, nullptr);
     } else {
         AsyncTextureProcess(object, 0);
