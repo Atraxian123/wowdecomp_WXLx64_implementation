@@ -160,7 +160,7 @@ LayerNoise AuthoredLayerNoise(const AuthoredNoise& authored, const Config& cfg, 
 }
 
 void AuthoredLayers(const AuthoredFog& fog, const Config& cfg, const FogParams& p, float sunScatter, FogLayer* out,
-                    LayerNoise* noise)
+                    LayerNoise* noise, bool lightIsMoon)
 {
     for (int i = 0; i < kSceneLayers; ++i)
     {
@@ -180,7 +180,9 @@ void AuthoredLayers(const AuthoredFog& fog, const Config& cfg, const FogParams& 
         l.isotropic = 0.0f;
         Scale(a.emissive, cfg.ambient, l.emissive);
         l.strength = a.strength;
-        Scale(a.diffuse, 1.0f, l.diffuse);
+        // Format 5 data: 0x10 marks a layer the sun and moon do not light, 0x40 one the sun alone does not.
+        const bool unlit = (a.flags & 0x10) || ((a.flags & 0x40) && !lightIsMoon);
+        Scale(a.diffuse, unlit ? 0.0f : 1.0f, l.diffuse);
         l.exponent = a.exponent > 0.0f ? a.exponent : 1.0f;
         l.upperHeight = a.upperHeight + heightBase;
         l.upperFalloff = a.upperDensity > 0.0f ? a.upperDensity * kClassicUnits : 0.0f;
@@ -362,7 +364,7 @@ FogParams BuildFogParams(const FrameInputs& in, const Config& cfg, const Authore
     if (p.authored)
     {
         p.directLightMatch = ClientToClassicDirectLight(*authored, p.lightColor, p.linear);
-        AuthoredLayers(*authored, cfg, p, cfg.sunScatter * p.directLightMatch, p.layers, p.noise);
+        AuthoredLayers(*authored, cfg, p, cfg.sunScatter * p.directLightMatch, p.layers, p.noise, in.lightIsMoon);
         HaloHue(*authored, p.rayColor);
         DistanceLayer(in, cfg, p, elevationFadedScatter, fogColor, distanceFog);
         const float thinness = ClassicFogThinness(p, *authored, in.camPos[2]);

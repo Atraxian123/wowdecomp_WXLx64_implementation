@@ -3,6 +3,7 @@
 // in Engine/Source/WXL/Sdk/wxl_water_api.h.
 // Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
 
+#include "WoW/Source/WorldClient/Atmosphere.h"
 #include "WaterHost.h"
 
 #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
@@ -266,6 +267,7 @@ const WxlWaterService kService = {
     &ForEachUnitInLiquid,
     &ClientRippleGate,
     &SetCallbacks,
+    &Atmosphere::VolumetricFogDrawn,
 };
 }
 

@@ -37,6 +37,8 @@ namespace {
         std::chrono::steady_clock::time_point nextLog{};
     } s;
 
+    int volumetricFrames = 0;   // counts down, so the client's fog returns when the module stops drawing
+
     void Read(const char* section) {
         for (int i = 0; i < kFogR; i++) {
             const Number& n = kNumbers[i];
@@ -131,9 +133,19 @@ void Atmosphere::Grade(DayNight::CurrentLight& bands, uint32_t zoneId, float del
 }
 
 void Atmosphere::Range(float& start, float& end) {
-    if (!s.active) return;
+    if (s.active) {
+        const float mul = end != 0.0f ? start / end : 0.0f;
+        end *= s.now[kFogDistance];
+        start = end * std::clamp(mul + s.now[kFogStart], -1.0f, 0.99f);
+    }
 
-    const float mul = end != 0.0f ? start / end : 0.0f;
-    end *= s.now[kFogDistance];
-    start = end * std::clamp(mul + s.now[kFogStart], -1.0f, 0.99f);
+    // The thin band left still hides geometry popping in at the far clip.
+    if (volumetricFrames > 0) {
+        volumetricFrames--;
+        start = end * 0.92f;
+    }
+}
+
+void Atmosphere::VolumetricFogDrawn() {
+    volumetricFrames = 3;
 }

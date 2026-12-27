@@ -8,6 +8,7 @@
 #include "config.h"
 #include "d3d9_wrap.h"
 #include "engine.h"
+#include "fog_data.h"
 #include "hooks.h"
 #include "log.h"
 #include "status_log.h"
@@ -33,6 +34,10 @@ constexpr DWORD kConfigReloadIntervalMs = 1000;
 constexpr DWORD kAdoptRetryIntervalMs = 2000;
 
 bool g_installed = false;
+bool g_waterAllowed = false;    // [Water] Enabled, and its data loaded
+bool g_fogEnabled = false;      // [VolumetricFog] Enabled
+bool g_fogDrawn = false;        // this frame
+const char* g_fogState = "";    // last one logged
 bool g_failed = false;
 bool g_faultLogged = false;
 
@@ -223,7 +228,7 @@ Arming ArmWaterPass(FogDevice* device, const Config& cfg, const char** reason)
         *reason = "the client's water colours are unavailable";
         return Arming::Failed;
     }
-    water.stockFogApplies = true; // the client's own fog is never pushed out of range in this build
+    water.stockFogApplies = !g_fogDrawn; // with volumetric fog drawn the water takes that instead
     water.contacts = {};
     if (cfg.waterRipples > 0.0f)
         engine::CaptureWaterContacts(in.camTarget, water.contacts);
@@ -256,7 +261,7 @@ void PassBeginUnsafe(const void* liquidRenderer)
     g_passDevice = nullptr;
     g_classesThisPass = 0;
     const Config& cfg = GlobalConfig().Get();
-    if (g_failed || !cfg.water)
+    if (g_failed || !g_waterAllowed || !cfg.water)
         return;
     if (!engine::TransparentLiquidsQueued(liquidRenderer))
     {
@@ -337,21 +342,52 @@ void OnUntagDraw()
         FailWater();
 }
 
+void DrawFog(FogDevice* device, const Config& cfg)
+{
+    const char* state = "drawn";
+    FrameInputs in = {};
+    if (!engine::BuildFrameInputs(in, false, {}))
+        state = "invalid frame inputs";
+    else if (in.inLiquid)
+        state = "camera under water";
+    else
+    {
+        const char* skip = "";
+        if (RenderFog(device, in, cfg, &skip))
+        {
+            g_fogDrawn = true;
+            waterbridge::Host()->volumetricFogDrawn(); // the client pulls its own fog back next frame
+        }
+        else
+            state = skip && *skip ? skip : "the fog pass failed";
+    }
+    if (std::strcmp(state, g_fogState) != 0)
+    {
+        g_fogState = state;
+        wxl::LogCat("WATER", "volumetric fog: %s", state);
+    }
+}
+
 void OnOpaqueDone()
 {
+    g_fogDrawn = false;
     const Config& cfg = GlobalConfig().Get();
-    if (g_failed || !cfg.water)
+    const bool water = g_waterAllowed && cfg.water;
+    if (g_failed || (!water && !g_fogEnabled))
         return;
     EnsureAdopted();
     FogDevice* device = GameFogDevice();
     if (!device)
         return;
-    Guarded("opaque capture", [&] { engine::CaptureOpaqueState(RealDevice(device)); });
+    if (!Guarded("opaque capture", [&] { engine::CaptureOpaqueState(RealDevice(device)); }))
+        return;
+    if (g_fogEnabled && !Guarded("volumetric fog", [&] { DrawFog(device, cfg); }))
+        FailWater();
 }
 
 bool RingsReplaceClientSprites(const Config& cfg)
 {
-    return !g_failed && cfg.water && cfg.waterRipples > 0.0f && !cfg.waterClientSplashes && g_ripplesAvailable &&
+    return !g_failed && g_waterAllowed && cfg.water && cfg.waterRipples > 0.0f && !cfg.waterClientSplashes && g_ripplesAvailable &&
            engine::WaterContactsSupported();
 }
 
@@ -414,9 +450,11 @@ bool Start(const WxlApi* api)
 {
     if (!api || !WXL_API_HAS(api, getService) || !WXL_API_HAS(api, iniGetInt) || !api->subscribe)
         return false;
-    if (api->iniGetInt("Water", "Enabled", 0) == 0)
+    g_waterAllowed = api->iniGetInt("Water", "Enabled", 0) != 0;
+    g_fogEnabled = api->iniGetInt("VolumetricFog", "Enabled", 0) != 0;
+    if (!g_waterAllowed && !g_fogEnabled)
     {
-        wxl::LogCat("WATER", "modern water off ([Water] Enabled is 0 or absent)");
+        wxl::LogCat("WATER", "modern water and volumetric fog off ([Water] and [VolumetricFog] Enabled are 0 or absent)");
         return false;
     }
 
@@ -432,11 +470,17 @@ bool Start(const WxlApi* api)
     const std::string dir = ModuleDirectory();
     LogOpen((dir + "wxl-modern-water.log").c_str());
     GlobalConfig().Load(dir + "wxl-modern-water.ini");
-    if (!GlobalWaterData().Load(dir + "waterdata.bin"))
+    if (g_fogEnabled)
+        GlobalFogData().Load(dir + "fogdata.bin"); // without it the layers are derived from the client's lighting
+    if (g_waterAllowed && !GlobalWaterData().Load(dir + "waterdata.bin"))
     {
+        g_waterAllowed = false;
         wxl::LogCat("WATER", "modern water off: %swaterdata.bin is missing or invalid", dir.c_str());
-        waterbridge::Bind(nullptr);
-        return false;
+        if (!g_fogEnabled)
+        {
+            waterbridge::Bind(nullptr);
+            return false;
+        }
     }
 
     if (api->subscribe("OnDeviceLost", &OnDeviceLost, nullptr) != 0 ||

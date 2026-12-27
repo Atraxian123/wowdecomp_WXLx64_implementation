@@ -1,0 +1,318 @@
+--- a/Engine/Source/WXL/Sdk/wxl_water_api.h
++++ b/Engine/Source/WXL/Sdk/wxl_water_api.h
+@@ -116,6 +116,9 @@
+ 
+     /* the module's moments; copied, so the struct need not outlive the call. NULL clears them. */
+     void    (*setCallbacks)(const WxlWaterCallbacks* callbacks);
++
++    /* called in each frame the module drew volumetric fog, so the client's distance fog does not stack on it */
++    void    (*volumetricFogDrawn)(void);
+ } WxlWaterService;
+ 
+ #ifdef __cplusplus
+--- a/Engine/Source/WXLApi/WaterHost.cpp
++++ b/Engine/Source/WXLApi/WaterHost.cpp
+@@ -3,6 +3,7 @@
+ // in Engine/Source/WXL/Sdk/wxl_water_api.h.
+ // Copyright (C) 2026 WarcraftXL (GPLv3, see Engine/Source/WXL/Event.h)
+ 
++#include "WoW/Source/WorldClient/Atmosphere.h"
+ #include "WaterHost.h"
+ 
+ #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
+@@ -266,6 +267,7 @@
+     &ForEachUnitInLiquid,
+     &ClientRippleGate,
+     &SetCallbacks,
++    &Atmosphere::VolumetricFogDrawn,
+ };
+ }
+ 
+--- a/Engine/Source/WXLModules/Water/CMakeLists.txt
++++ b/Engine/Source/WXLModules/Water/CMakeLists.txt
+@@ -159,3 +159,10 @@
+     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/wxl-modern-water.ini" "${WXL_WATER_MODULE_DIR}/wxl_water/wxl-modern-water.ini"
+     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/waterdata.bin" "${WXL_WATER_MODULE_DIR}/wxl_water/waterdata.bin"
+     COMMENT "Deploy wxl_water settings and data -> ${WXL_WATER_MODULE_DIR}/wxl_water")
++
++# Volumetric fog data (optional): data/fogdata.bin, from Luxvelum's data folder.
++if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/fogdata.bin")
++    add_custom_command(TARGET wxl_water POST_BUILD
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/fogdata.bin"
++                "${WXL_WATER_MODULE_DIR}/wxl_water/fogdata.bin")
++endif()
+--- a/Engine/Source/WXLModules/Water/fog_data.cpp
++++ b/Engine/Source/WXLModules/Water/fog_data.cpp
+@@ -12,6 +12,10 @@
+ {
+ constexpr char kFileMagic[4] = {'V', 'F', 'D', '1'};
+ constexpr uint32_t kFormatVersion = 4;
++// Format 5 adds one header count and a table of 12-byte "band probes" after everything else. The probes only tell
++// Luxvelum which client light tables the file was made from, so they are skipped here.
++constexpr uint32_t kFormatWithBandProbes = 5;
++constexpr uint64_t kBandProbeSize = 12;
+ constexpr float kHalfMinutesPerDay = 2880.0f;
+ constexpr uint32_t kMinimumOutlinePoints = 3;
+ constexpr uint32_t kClientSelectedLayerFlag = 0x8;
+@@ -40,13 +44,13 @@
+     return count == 0 || std::fread(out.data(), sizeof(T), count, f) == count;
+ }
+ 
+-bool FileHasSize(std::FILE* file, uint64_t expected)
++bool FileHasSize(std::FILE* file, uint64_t expected, size_t headerSize)
+ {
+     if (std::fseek(file, 0, SEEK_END) != 0)
+         return false;
+     const long size = std::ftell(file);
+     return size >= 0 && static_cast<uint64_t>(size) == expected &&
+-           std::fseek(file, sizeof(Header), SEEK_SET) == 0;
++           std::fseek(file, static_cast<long>(headerSize), SEEK_SET) == 0;
+ }
+ 
+ bool ContainsRange(size_t size, uint32_t first, uint32_t count)
+@@ -293,7 +297,10 @@
+     }
+     Header h = {};
+     bool ok = std::fread(&h, sizeof(h), 1, f) == 1 && std::memcmp(h.magic, kFileMagic, sizeof(kFileMagic)) == 0;
+-    if (ok && h.version != kFormatVersion)
++    uint32_t bandProbeCount = 0;
++    if (ok && h.version == kFormatWithBandProbes)
++        ok = std::fread(&bandProbeCount, sizeof(bandProbeCount), 1, f) == 1;
++    if (ok && h.version != kFormatVersion && h.version != kFormatWithBandProbes)
+     {
+         std::fclose(f);
+         VF_LOG_ERROR("Classic fog data %s is format %u, but this build reads format %u; regenerate it with "
+@@ -301,14 +308,15 @@
+                      path.c_str(), h.version, kFormatVersion);
+         return false;
+     }
+-    const uint64_t expectedSize = sizeof(Header) + static_cast<uint64_t>(h.lightCount) * sizeof(Light) +
++    const size_t headerSize = sizeof(Header) + (h.version == kFormatWithBandProbes ? sizeof(bandProbeCount) : 0);
++    const uint64_t expectedSize = headerSize + bandProbeCount * kBandProbeSize + static_cast<uint64_t>(h.lightCount) * sizeof(Light) +
+                                   static_cast<uint64_t>(h.paramsCount) * sizeof(Params) +
+                                   static_cast<uint64_t>(h.keyCount) * sizeof(Key) +
+                                   static_cast<uint64_t>(h.layerCount) * sizeof(Layer) +
+                                   static_cast<uint64_t>(h.zoneLightCount) * sizeof(ZoneLight) +
+                                   static_cast<uint64_t>(h.zonePointCount) * sizeof(ZonePoint) +
+                                   static_cast<uint64_t>(h.gradingCurveCount) * sizeof(GradingCurve);
+-    ok = ok && FileHasSize(f, expectedSize) && ReadArray(f, m_lights, h.lightCount) &&
++    ok = ok && FileHasSize(f, expectedSize, headerSize) && ReadArray(f, m_lights, h.lightCount) &&
+               ReadArray(f, m_params, h.paramsCount) && ReadArray(f, m_keys, h.keyCount) &&
+               ReadArray(f, m_layers, h.layerCount) && ReadArray(f, m_zoneLights, h.zoneLightCount) &&
+               ReadArray(f, m_zonePoints, h.zonePointCount) && ReadArray(f, m_gradingCurves, h.gradingCurveCount);
+--- a/Engine/Source/WXLModules/Water/fog_model.cpp
++++ b/Engine/Source/WXLModules/Water/fog_model.cpp
+@@ -160,7 +160,7 @@
+ }
+ 
+ void AuthoredLayers(const AuthoredFog& fog, const Config& cfg, const FogParams& p, float sunScatter, FogLayer* out,
+-                    LayerNoise* noise)
++                    LayerNoise* noise, bool lightIsMoon)
+ {
+     for (int i = 0; i < kSceneLayers; ++i)
+     {
+@@ -180,7 +180,9 @@
+         l.isotropic = 0.0f;
+         Scale(a.emissive, cfg.ambient, l.emissive);
+         l.strength = a.strength;
+-        Scale(a.diffuse, 1.0f, l.diffuse);
++        // Format 5 data: 0x10 marks a layer the sun and moon do not light, 0x40 one the sun alone does not.
++        const bool unlit = (a.flags & 0x10) || ((a.flags & 0x40) && !lightIsMoon);
++        Scale(a.diffuse, unlit ? 0.0f : 1.0f, l.diffuse);
+         l.exponent = a.exponent > 0.0f ? a.exponent : 1.0f;
+         l.upperHeight = a.upperHeight + heightBase;
+         l.upperFalloff = a.upperDensity > 0.0f ? a.upperDensity * kClassicUnits : 0.0f;
+@@ -362,7 +364,7 @@
+     if (p.authored)
+     {
+         p.directLightMatch = ClientToClassicDirectLight(*authored, p.lightColor, p.linear);
+-        AuthoredLayers(*authored, cfg, p, cfg.sunScatter * p.directLightMatch, p.layers, p.noise);
++        AuthoredLayers(*authored, cfg, p, cfg.sunScatter * p.directLightMatch, p.layers, p.noise, in.lightIsMoon);
+         HaloHue(*authored, p.rayColor);
+         DistanceLayer(in, cfg, p, elevationFadedScatter, fogColor, distanceFog);
+         const float thinness = ClassicFogThinness(p, *authored, in.camPos[2]);
+--- a/Engine/Source/WXLModules/Water/water_driver.cpp
++++ b/Engine/Source/WXLModules/Water/water_driver.cpp
+@@ -8,6 +8,7 @@
+ #include "config.h"
+ #include "d3d9_wrap.h"
+ #include "engine.h"
++#include "fog_data.h"
+ #include "hooks.h"
+ #include "log.h"
+ #include "status_log.h"
+@@ -33,6 +34,10 @@
+ constexpr DWORD kAdoptRetryIntervalMs = 2000;
+ 
+ bool g_installed = false;
++bool g_waterAllowed = false;    // [Water] Enabled, and its data loaded
++bool g_fogEnabled = false;      // [VolumetricFog] Enabled
++bool g_fogDrawn = false;        // this frame
++const char* g_fogState = "";    // last one logged
+ bool g_failed = false;
+ bool g_faultLogged = false;
+ 
+@@ -223,7 +228,7 @@
+         *reason = "the client's water colours are unavailable";
+         return Arming::Failed;
+     }
+-    water.stockFogApplies = true; // the client's own fog is never pushed out of range in this build
++    water.stockFogApplies = !g_fogDrawn; // with volumetric fog drawn the water takes that instead
+     water.contacts = {};
+     if (cfg.waterRipples > 0.0f)
+         engine::CaptureWaterContacts(in.camTarget, water.contacts);
+@@ -256,7 +261,7 @@
+     g_passDevice = nullptr;
+     g_classesThisPass = 0;
+     const Config& cfg = GlobalConfig().Get();
+-    if (g_failed || !cfg.water)
++    if (g_failed || !g_waterAllowed || !cfg.water)
+         return;
+     if (!engine::TransparentLiquidsQueued(liquidRenderer))
+     {
+@@ -337,21 +342,52 @@
+         FailWater();
+ }
+ 
++void DrawFog(FogDevice* device, const Config& cfg)
++{
++    const char* state = "drawn";
++    FrameInputs in = {};
++    if (!engine::BuildFrameInputs(in, false, {}))
++        state = "invalid frame inputs";
++    else if (in.inLiquid)
++        state = "camera under water";
++    else
++    {
++        const char* skip = "";
++        if (RenderFog(device, in, cfg, &skip))
++        {
++            g_fogDrawn = true;
++            waterbridge::Host()->volumetricFogDrawn(); // the client pulls its own fog back next frame
++        }
++        else
++            state = skip && *skip ? skip : "the fog pass failed";
++    }
++    if (std::strcmp(state, g_fogState) != 0)
++    {
++        g_fogState = state;
++        wxl::LogCat("WATER", "volumetric fog: %s", state);
++    }
++}
++
+ void OnOpaqueDone()
+ {
++    g_fogDrawn = false;
+     const Config& cfg = GlobalConfig().Get();
+-    if (g_failed || !cfg.water)
++    const bool water = g_waterAllowed && cfg.water;
++    if (g_failed || (!water && !g_fogEnabled))
+         return;
+     EnsureAdopted();
+     FogDevice* device = GameFogDevice();
+     if (!device)
+         return;
+-    Guarded("opaque capture", [&] { engine::CaptureOpaqueState(RealDevice(device)); });
++    if (!Guarded("opaque capture", [&] { engine::CaptureOpaqueState(RealDevice(device)); }))
++        return;
++    if (g_fogEnabled && !Guarded("volumetric fog", [&] { DrawFog(device, cfg); }))
++        FailWater();
+ }
+ 
+ bool RingsReplaceClientSprites(const Config& cfg)
+ {
+-    return !g_failed && cfg.water && cfg.waterRipples > 0.0f && !cfg.waterClientSplashes && g_ripplesAvailable &&
++    return !g_failed && g_waterAllowed && cfg.water && cfg.waterRipples > 0.0f && !cfg.waterClientSplashes && g_ripplesAvailable &&
+            engine::WaterContactsSupported();
+ }
+ 
+@@ -414,9 +450,11 @@
+ {
+     if (!api || !WXL_API_HAS(api, getService) || !WXL_API_HAS(api, iniGetInt) || !api->subscribe)
+         return false;
+-    if (api->iniGetInt("Water", "Enabled", 0) == 0)
++    g_waterAllowed = api->iniGetInt("Water", "Enabled", 0) != 0;
++    g_fogEnabled = api->iniGetInt("VolumetricFog", "Enabled", 0) != 0;
++    if (!g_waterAllowed && !g_fogEnabled)
+     {
+-        wxl::LogCat("WATER", "modern water off ([Water] Enabled is 0 or absent)");
++        wxl::LogCat("WATER", "modern water and volumetric fog off ([Water] and [VolumetricFog] Enabled are 0 or absent)");
+         return false;
+     }
+ 
+@@ -432,11 +470,17 @@
+     const std::string dir = ModuleDirectory();
+     LogOpen((dir + "wxl-modern-water.log").c_str());
+     GlobalConfig().Load(dir + "wxl-modern-water.ini");
+-    if (!GlobalWaterData().Load(dir + "waterdata.bin"))
++    if (g_fogEnabled)
++        GlobalFogData().Load(dir + "fogdata.bin"); // without it the layers are derived from the client's lighting
++    if (g_waterAllowed && !GlobalWaterData().Load(dir + "waterdata.bin"))
+     {
++        g_waterAllowed = false;
+         wxl::LogCat("WATER", "modern water off: %swaterdata.bin is missing or invalid", dir.c_str());
+-        waterbridge::Bind(nullptr);
+-        return false;
++        if (!g_fogEnabled)
++        {
++            waterbridge::Bind(nullptr);
++            return false;
++        }
+     }
+ 
+     if (api->subscribe("OnDeviceLost", &OnDeviceLost, nullptr) != 0 ||
+--- a/Example config files/WXLSetup.ini	
++++ b/Example config files/WXLSetup.ini	
+@@ -521,3 +521,6 @@
+ ; 1 = an MPQ editor may write to archives while the client is running (then type /reloadmpq). For development only.
+ ; Read when an archive is opened, so restart the client after changing it.
+ SharedWrite=0
++
++[VolumetricFog]
++Enabled=0
+--- a/WoW/Source/WorldClient/Atmosphere.cpp
++++ b/WoW/Source/WorldClient/Atmosphere.cpp
+@@ -37,6 +37,8 @@
+         std::chrono::steady_clock::time_point nextLog{};
+     } s;
+ 
++    int volumetricFrames = 0;   // counts down, so the client's fog returns when the module stops drawing
++
+     void Read(const char* section) {
+         for (int i = 0; i < kFogR; i++) {
+             const Number& n = kNumbers[i];
+@@ -131,9 +133,19 @@
+ }
+ 
+ void Atmosphere::Range(float& start, float& end) {
+-    if (!s.active) return;
++    if (s.active) {
++        const float mul = end != 0.0f ? start / end : 0.0f;
++        end *= s.now[kFogDistance];
++        start = end * std::clamp(mul + s.now[kFogStart], -1.0f, 0.99f);
++    }
++
++    // The thin band left still hides geometry popping in at the far clip.
++    if (volumetricFrames > 0) {
++        volumetricFrames--;
++        start = end * 0.92f;
++    }
++}
+ 
+-    const float mul = end != 0.0f ? start / end : 0.0f;
+-    end *= s.now[kFogDistance];
+-    start = end * std::clamp(mul + s.now[kFogStart], -1.0f, 0.99f);
++void Atmosphere::VolumetricFogDrawn() {
++    volumetricFrames = 3;
+ }
+--- a/WoW/Source/WorldClient/Atmosphere.h
++++ b/WoW/Source/WorldClient/Atmosphere.h
+@@ -12,6 +12,8 @@
+     void Grade(DayNight::CurrentLight& bands, uint32_t zoneId, float deltaSec);
+     // Call on the fog range worked out from those bands.
+     void Range(float& start, float& end);
++    // Volumetric fog was drawn this frame: the next ranges keep the client's fog only at their far edge.
++    void VolumetricFogDrawn();
+ }
+ 
+ #endif

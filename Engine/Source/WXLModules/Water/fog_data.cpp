@@ -12,6 +12,10 @@ namespace
 {
 constexpr char kFileMagic[4] = {'V', 'F', 'D', '1'};
 constexpr uint32_t kFormatVersion = 4;
+// Format 5 adds one header count and a table of 12-byte "band probes" after everything else. The probes only tell
+// Luxvelum which client light tables the file was made from, so they are skipped here.
+constexpr uint32_t kFormatWithBandProbes = 5;
+constexpr uint64_t kBandProbeSize = 12;
 constexpr float kHalfMinutesPerDay = 2880.0f;
 constexpr uint32_t kMinimumOutlinePoints = 3;
 constexpr uint32_t kClientSelectedLayerFlag = 0x8;
@@ -40,13 +44,13 @@ bool ReadArray(std::FILE* f, std::vector<T>& out, uint32_t count)
     return count == 0 || std::fread(out.data(), sizeof(T), count, f) == count;
 }
 
-bool FileHasSize(std::FILE* file, uint64_t expected)
+bool FileHasSize(std::FILE* file, uint64_t expected, size_t headerSize)
 {
     if (std::fseek(file, 0, SEEK_END) != 0)
         return false;
     const long size = std::ftell(file);
     return size >= 0 && static_cast<uint64_t>(size) == expected &&
-           std::fseek(file, sizeof(Header), SEEK_SET) == 0;
+           std::fseek(file, static_cast<long>(headerSize), SEEK_SET) == 0;
 }
 
 bool ContainsRange(size_t size, uint32_t first, uint32_t count)
@@ -293,7 +297,10 @@ bool FogData::Load(const std::string& path)
     }
     Header h = {};
     bool ok = std::fread(&h, sizeof(h), 1, f) == 1 && std::memcmp(h.magic, kFileMagic, sizeof(kFileMagic)) == 0;
-    if (ok && h.version != kFormatVersion)
+    uint32_t bandProbeCount = 0;
+    if (ok && h.version == kFormatWithBandProbes)
+        ok = std::fread(&bandProbeCount, sizeof(bandProbeCount), 1, f) == 1;
+    if (ok && h.version != kFormatVersion && h.version != kFormatWithBandProbes)
     {
         std::fclose(f);
         VF_LOG_ERROR("Classic fog data %s is format %u, but this build reads format %u; regenerate it with "
@@ -301,14 +308,15 @@ bool FogData::Load(const std::string& path)
                      path.c_str(), h.version, kFormatVersion);
         return false;
     }
-    const uint64_t expectedSize = sizeof(Header) + static_cast<uint64_t>(h.lightCount) * sizeof(Light) +
+    const size_t headerSize = sizeof(Header) + (h.version == kFormatWithBandProbes ? sizeof(bandProbeCount) : 0);
+    const uint64_t expectedSize = headerSize + bandProbeCount * kBandProbeSize + static_cast<uint64_t>(h.lightCount) * sizeof(Light) +
                                   static_cast<uint64_t>(h.paramsCount) * sizeof(Params) +
                                   static_cast<uint64_t>(h.keyCount) * sizeof(Key) +
                                   static_cast<uint64_t>(h.layerCount) * sizeof(Layer) +
                                   static_cast<uint64_t>(h.zoneLightCount) * sizeof(ZoneLight) +
                                   static_cast<uint64_t>(h.zonePointCount) * sizeof(ZonePoint) +
                                   static_cast<uint64_t>(h.gradingCurveCount) * sizeof(GradingCurve);
-    ok = ok && FileHasSize(f, expectedSize) && ReadArray(f, m_lights, h.lightCount) &&
+    ok = ok && FileHasSize(f, expectedSize, headerSize) && ReadArray(f, m_lights, h.lightCount) &&
               ReadArray(f, m_params, h.paramsCount) && ReadArray(f, m_keys, h.keyCount) &&
               ReadArray(f, m_layers, h.layerCount) && ReadArray(f, m_zoneLights, h.zoneLightCount) &&
               ReadArray(f, m_zonePoints, h.zonePointCount) && ReadArray(f, m_gradingCurves, h.gradingCurveCount);

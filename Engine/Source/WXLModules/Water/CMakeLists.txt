@@ -159,3 +159,10 @@ add_custom_command(TARGET wxl_water POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/wxl-modern-water.ini" "${WXL_WATER_MODULE_DIR}/wxl_water/wxl-modern-water.ini"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/waterdata.bin" "${WXL_WATER_MODULE_DIR}/wxl_water/waterdata.bin"
     COMMENT "Deploy wxl_water settings and data -> ${WXL_WATER_MODULE_DIR}/wxl_water")
+
+# Volumetric fog data (optional): data/fogdata.bin, from Luxvelum's data folder.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/fogdata.bin")
+    add_custom_command(TARGET wxl_water POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/data/fogdata.bin"
+                "${WXL_WATER_MODULE_DIR}/wxl_water/fogdata.bin")
+endif()

@@ -116,6 +116,9 @@ typedef struct WxlWaterService
 
     /* the module's moments; copied, so the struct need not outlive the call. NULL clears them. */
     void    (*setCallbacks)(const WxlWaterCallbacks* callbacks);
+
+    /* called in each frame the module drew volumetric fog, so the client's distance fog does not stack on it */
+    void    (*volumetricFogDrawn)(void);
 } WxlWaterService;
 
 #ifdef __cplusplus
