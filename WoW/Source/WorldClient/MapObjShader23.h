@@ -44,6 +44,9 @@ namespace wxl::shader23
     /// True when this root has a usable sidecar.
     bool HasData(const CMapObj* mapObj);
 
+    /// True when the sidecar lists this MOMT material as a shader 23 one.
+    bool IsLayered(const CMapObj* mapObj, uint32_t material);
+
     /// Drops the colours shader 23 cached from `group`'s vertex colours and frees its layer buffers, so the next draw reads
     /// the group's current CMapObjGroup::m_colorVertexList (WMO retail interior lighting rewrites it after the first draw
     /// when its sidecar arrives late). Does nothing when the root has no shader 23 data for the group.

@@ -217,10 +217,43 @@ CMapObjGroup* CMapObj::AttenTransVerts(CMapObjGroup* group) {
 
     uint32_t vertexEnd = group->m_batchList[group->m_transparencyBatchesCount - 1].m_vertexEnd;
 
+    // WXL: the fade below is only right for the two-pass interior/exterior mix. A transition batch that is drawn once
+    // (a material with a blend mode, or a shader 23 one) would show the faded colour as full-bright baked light, and the
+    // mix weight as its opacity. Those vertices keep their baked colour and are made opaque.
+    std::vector<bool> singlePass(vertexEnd + 1, false);
+
+    for (uint32_t b = 0; b < static_cast<uint32_t>(group->m_transparencyBatchesCount); b++) {
+        const SMOBatch& batch = group->m_batchList[b];
+
+        if (!this->m_materialList[batch.m_texture].m_blendMode && !wxl::shader23::IsLayered(this, batch.m_texture)) {
+            continue;
+        }
+
+        for (uint32_t i = batch.m_vertexStart; i <= batch.m_vertexEnd && i <= vertexEnd; i++) {
+            singlePass[i] = true;
+        }
+    }
+
+    // WXL: MOHD flag 0x1: the root asks for no portal fade, so its baked colours and mix weights stay as authored
+    if (this->m_header->m_flags & 0x1) {
+        for (uint32_t i = 0; i <= vertexEnd; i++) {
+            if (singlePass[i]) {
+                group->m_colorVertexList[i].a = 0xFF;
+            }
+        }
+
+        return group;
+    }
+
     for (uint32_t i = 0; i <= vertexEnd; i++) {
         C3Vector& vert = group->m_vertexList[i];
         CImVector& color = group->m_colorVertexList[i];
         float atten = 0.0f;
+
+        if (singlePass[i]) {
+            color.a = 0xFF;
+            continue;
+        }
 
         if (group->m_portalCount) {
             uint32_t p;

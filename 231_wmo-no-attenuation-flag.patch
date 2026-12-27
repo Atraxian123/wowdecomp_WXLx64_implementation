@@ -1,0 +1,20 @@
+--- a/WoW/Source/WorldClient/MapObjRead.cpp
++++ b/WoW/Source/WorldClient/MapObjRead.cpp
+@@ -234,6 +234,17 @@
+         }
+     }
+ 
++    // WXL: MOHD flag 0x1: the root asks for no portal fade, so its baked colours and mix weights stay as authored
++    if (this->m_header->m_flags & 0x1) {
++        for (uint32_t i = 0; i <= vertexEnd; i++) {
++            if (singlePass[i]) {
++                group->m_colorVertexList[i].a = 0xFF;
++            }
++        }
++
++        return group;
++    }
++
+     for (uint32_t i = 0; i <= vertexEnd; i++) {
+         C3Vector& vert = group->m_vertexList[i];
+         CImVector& color = group->m_colorVertexList[i];

@@ -20,6 +20,11 @@
 #include "Engine/Source/Storm/H/storm.h"
 #include "Engine/Source/Storm/Source/MD5.h"
 #include <vector>
+#include <mutex>
+#include <string>
+#include <unordered_set>
+#include "Engine/Source/WXL/Ini.h"
+#include "Engine/Source/WXL/Log.h"
 #include "Engine/Source/WXL/Storage.h"
 
 // STATIC: 0x00B32038
@@ -1026,6 +1031,66 @@ int32_t STORMAPI SFile::FileExistsEx(const char* name, uint32_t flags) {
     return System_SFile2::FindFile(name, path, sizeof(path), flags, &type, nullptr);
 }
 
+// WXL: WXLSetup.ini [Log] Assets=1: one line per model or texture file, saying where it was read from
+static void WxlLogAsset(const char* name, const char* source) {
+    if (!name || !wxl::ini::GetBool("Log", "Assets", false) || !wxl::LogCategoryEnabled("ASSET")) {
+        return;
+    }
+
+    const char* extension = std::strrchr(name, '.');
+
+    if (!extension) {
+        return;
+    }
+
+    std::string ext(extension);
+
+    for (char& c : ext) {
+        if (c >= 'A' && c <= 'Z') {
+            c += 'a' - 'A';
+        }
+    }
+
+    if (ext != ".wmo" && ext != ".m2" && ext != ".mdx" && ext != ".skin" && ext != ".anim" && ext != ".skel" && ext != ".phys" && ext != ".blp" && ext != ".tga") {
+        return;
+    }
+
+    static std::mutex mutex;
+    static std::unordered_set<std::string> seen;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+
+        if (!seen.insert(std::string(name) + '|' + source).second) {
+            return;
+        }
+    }
+
+    wxl::LogCat("ASSET", "'%s' <- %s", name, source);
+}
+
+// WXL: the archive (.MPQ) an opened file came from, or its path on disk (loose files and patch folders)
+static void WxlLogOpened(const char* name, SFileImpl* file) {
+    char source[260] = {};
+
+    if (file->m_type == SFILE_OLD_SFILE && file->m_file) {
+        System_SFile::ARCHIVEREC* archive = file->m_file->GetArchive();
+
+        if (archive) {
+            Blizzard::Mopaq::SFileGetArchiveName(archive, source, sizeof(source));
+        }
+
+        if (!source[0]) {
+            const char* path = file->m_file->GetPath();
+            Blizzard::String::Copy(source, path ? path : "unknown", sizeof(source));
+        }
+    } else {
+        Blizzard::String::Copy(source, file->m_name ? file->m_name : "unknown", sizeof(source));
+    }
+
+    WxlLogAsset(name, source);
+}
+
 // VERIFY: 8c71c618 manual
 // OFFSET: 0x00424B50
 int32_t STORMAPI SFile::OpenEx(SArchive* archive, const char* name, uint32_t flags, SFileImpl** result) {
@@ -1049,6 +1114,7 @@ int32_t STORMAPI SFile::OpenEx(SArchive* archive, const char* name, uint32_t fla
             }
 
             *result = file;
+            WxlLogAsset(name, "WXL virtual file (served from memory)");
             return 1;
         }
     }
@@ -1080,6 +1146,7 @@ int32_t STORMAPI SFile::OpenEx(SArchive* archive, const char* name, uint32_t fla
 
     if (!archive) {
         if (!System_SFile2::FindFile(name, path, sizeof(path), flags, &type, &handle)) {
+            WxlLogAsset(name, "NOT FOUND");
             SErrSetLastError(2);
             return 0;
         }
@@ -1128,6 +1195,10 @@ int32_t STORMAPI SFile::OpenEx(SArchive* archive, const char* name, uint32_t fla
         }
     }
 
+    if (opened) {
+        WxlLogOpened(name, *result);
+    }
+
     if (!(flags & 0x20000)) {
         return opened;
     }
@@ -1145,6 +1216,8 @@ int32_t STORMAPI SFile::OpenEx(SArchive* archive, const char* name, uint32_t fla
     return opened;
 
 fail:
+    WxlLogAsset(name, "FAILED TO OPEN");
+
     if (*result) {
         delete *result;
     }

@@ -1,0 +1,24 @@
+--- a/WoW/Source/WorldClient/MapObjRead.cpp
++++ b/WoW/Source/WorldClient/MapObjRead.cpp
+@@ -283,6 +283,21 @@
+         color.a = static_cast<uint8_t>(atten * 255.0f);
+     }
+ 
++    // WXL: the alpha set above is the weight of the two-pass interior/exterior mix, 0 away from exterior portals. A
++    // transition batch whose material has a blend mode is drawn once instead (see UnifiedRender), where that weight
++    // would act as the surface's opacity and hide it (AlphaKey: every texel fails the alpha test). Make it opaque.
++    for (uint32_t b = 0; b < static_cast<uint32_t>(group->m_transparencyBatchesCount); b++) {
++        const SMOBatch& batch = group->m_batchList[b];
++
++        if (!this->m_materialList[batch.m_texture].m_blendMode) {
++            continue;
++        }
++
++        for (uint32_t i = batch.m_vertexStart; i <= batch.m_vertexEnd; i++) {
++            group->m_colorVertexList[i].a = 0xFF;
++        }
++    }
++
+     return group;
+ }
+ 

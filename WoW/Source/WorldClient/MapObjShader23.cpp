@@ -1548,6 +1548,12 @@ namespace wxl::shader23
         return it != s_roots.end() && it->second->ready ? it->second.get() : nullptr;
     }
 
+    bool IsLayered(const CMapObj* mapObj, uint32_t material)
+    {
+        const Root* root = Find(mapObj);
+        return root && material < root->matRecord.size() && root->matRecord[material] >= 0;
+    }
+
     bool HasData(const CMapObj* mapObj)
     {
         return Find(mapObj) != nullptr;

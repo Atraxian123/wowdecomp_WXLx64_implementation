@@ -1,0 +1,85 @@
+--- a/WoW/Source/WorldClient/MapObjRead.cpp
++++ b/WoW/Source/WorldClient/MapObjRead.cpp
+@@ -217,11 +217,33 @@
+ 
+     uint32_t vertexEnd = group->m_batchList[group->m_transparencyBatchesCount - 1].m_vertexEnd;
+ 
++    // WXL: the fade below is only right for the two-pass interior/exterior mix. A transition batch that is drawn once
++    // (a material with a blend mode, or a shader 23 one) would show the faded colour as full-bright baked light, and the
++    // mix weight as its opacity. Those vertices keep their baked colour and are made opaque.
++    std::vector<bool> singlePass(vertexEnd + 1, false);
++
++    for (uint32_t b = 0; b < static_cast<uint32_t>(group->m_transparencyBatchesCount); b++) {
++        const SMOBatch& batch = group->m_batchList[b];
++
++        if (!this->m_materialList[batch.m_texture].m_blendMode && !wxl::shader23::IsLayered(this, batch.m_texture)) {
++            continue;
++        }
++
++        for (uint32_t i = batch.m_vertexStart; i <= batch.m_vertexEnd && i <= vertexEnd; i++) {
++            singlePass[i] = true;
++        }
++    }
++
+     for (uint32_t i = 0; i <= vertexEnd; i++) {
+         C3Vector& vert = group->m_vertexList[i];
+         CImVector& color = group->m_colorVertexList[i];
+         float atten = 0.0f;
+ 
++        if (singlePass[i]) {
++            color.a = 0xFF;
++            continue;
++        }
++
+         if (group->m_portalCount) {
+             uint32_t p;
+ 
+@@ -283,21 +305,6 @@
+         color.a = static_cast<uint8_t>(atten * 255.0f);
+     }
+ 
+-    // WXL: the alpha set above is the weight of the two-pass interior/exterior mix, 0 away from exterior portals. A
+-    // transition batch whose material has a blend mode is drawn once instead (see UnifiedRender), where that weight
+-    // would act as the surface's opacity and hide it (AlphaKey: every texel fails the alpha test). Make it opaque.
+-    for (uint32_t b = 0; b < static_cast<uint32_t>(group->m_transparencyBatchesCount); b++) {
+-        const SMOBatch& batch = group->m_batchList[b];
+-
+-        if (!this->m_materialList[batch.m_texture].m_blendMode) {
+-            continue;
+-        }
+-
+-        for (uint32_t i = batch.m_vertexStart; i <= batch.m_vertexEnd; i++) {
+-            group->m_colorVertexList[i].a = 0xFF;
+-        }
+-    }
+-
+     return group;
+ }
+ 
+--- a/WoW/Source/WorldClient/MapObjShader23.cpp
++++ b/WoW/Source/WorldClient/MapObjShader23.cpp
+@@ -1548,6 +1548,12 @@
+         return it != s_roots.end() && it->second->ready ? it->second.get() : nullptr;
+     }
+ 
++    bool IsLayered(const CMapObj* mapObj, uint32_t material)
++    {
++        const Root* root = Find(mapObj);
++        return root && material < root->matRecord.size() && root->matRecord[material] >= 0;
++    }
++
+     bool HasData(const CMapObj* mapObj)
+     {
+         return Find(mapObj) != nullptr;
+--- a/WoW/Source/WorldClient/MapObjShader23.h
++++ b/WoW/Source/WorldClient/MapObjShader23.h
+@@ -44,6 +44,9 @@
+     /// True when this root has a usable sidecar.
+     bool HasData(const CMapObj* mapObj);
+ 
++    /// True when the sidecar lists this MOMT material as a shader 23 one.
++    bool IsLayered(const CMapObj* mapObj, uint32_t material);
++
+     /// Drops the colours shader 23 cached from `group`'s vertex colours and frees its layer buffers, so the next draw reads
+     /// the group's current CMapObjGroup::m_colorVertexList (WMO retail interior lighting rewrites it after the first draw
+     /// when its sidecar arrives late). Does nothing when the root has no shader 23 data for the group.
