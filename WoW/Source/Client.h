@@ -76,6 +76,7 @@ extern int32_t s_region;
 void AsyncFileReadRegisterCVars();
 void BeginCloseGame();
 int32_t CCommand_Perf(const char* command, const char* arguments);
+int32_t CCommand_ReloadMPQ(const char* command, const char* arguments);
 int32_t CCommand_ReloadUI(const char* command, const char* arguments);
 int32_t CCommand_TimingInfo(const char* command, const char* arguments);
 bool CheckDataFilesExist();
@@ -85,6 +86,8 @@ void ClientPostClose(int32_t reason);
 uint32_t ClientSetTimer(uint32_t delay, EVENTHANDLERFUNC handler, void* param);
 uint32_t ClientSetTimer(uint32_t delay, EVENTHANDLERGUIDFUNC handler, uint64_t guid, void* param);
 void ClientRegisterConsoleCommands();
+// WXL: closes every data archive and mounts them again
+void ClientRemountArchives();
 int32_t CommonMain();
 int32_t DestroyEngineCallback(const void* data, void* param);
 uint8_t GetClientExpansionLevel();

@@ -28,6 +28,7 @@
 #include "Engine/Source/BlizzardCore/Source/System/String/Path.h"
 #include "Engine/Source/BlizzardCore/Source/System/String/String.h"
 #include "Engine/Source/Storm/H/storm.h"
+#include "Engine/Source/WXL/Ini.h"
 
 // STATIC: 0x00AB7B8C
 Blizzard::Lock::Atomic System_SFile::s_nextArchiveId = { static_cast<int32_t>(0x80000000) };
@@ -859,6 +860,12 @@ bool Blizzard::Mopaq::SFileOpenArchive(const char* path, int32_t priority, uint3
 
     if (exists == 1) {
         int32_t mode = ((flags & 0x10) | 0x8028) >> 3;
+
+        // WXL: WXLSetup.ini [MPQ] SharedWrite=1 lets an editor write to an archive while the client has it open
+        if (wxl::ini::GetBool("MPQ", "SharedWrite", false)) {
+            mode |= 0x8;
+        }
+
         IOUnit* file;
 
         if (mode & 0x40) {

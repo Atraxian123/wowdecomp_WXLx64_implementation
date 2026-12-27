@@ -150,6 +150,8 @@ CGxTex* TextureGetGxTex(CTexture* texture, int32_t wait, CStatus* status);
 // WXL: TextureGetGxTex without waiting, for draws that skip a surface whose texture is not ready. A texture that stays
 // that way is read directly from its file, past the async queue, and the reason is written to WXL.log.
 CGxTex* TextureGetGxTexOrReload(CTexture* texture);
+// WXL: reads every loaded .blp texture again from the archives. Returns how many were replaced.
+uint32_t TextureReloadAll();
 // WXL: size of the texture's .blp as the client's file system finds it (0: cannot be opened), its first bytes in header.
 uint32_t TextureReadFileHeader(CTexture* texture, void* header, uint32_t headerSize);
 int32_t TextureGetAtlasOffsetAndScale(CTexture* texture, C2Vector& offset, float& scale);

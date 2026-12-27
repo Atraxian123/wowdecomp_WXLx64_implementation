@@ -1949,6 +1949,59 @@ uint32_t TextureReadFileHeader(CTexture* texture, void* header, uint32_t headerS
     return size;
 }
 
+// WXL: see Texture.h. Main (render) thread.
+uint32_t TextureReloadAll() {
+    std::vector<CTexture*> textures;
+
+    for (CTexture* texture = s_textureCache.Head(); texture; texture = s_textureCache.Next(texture)) {
+        textures.push_back(texture);
+    }
+
+    uint32_t reloaded = 0;
+    std::vector<uint8_t> data;
+
+    for (CTexture* texture : textures) {
+        // still loading, never loaded, part of an atlas (its slot has a fixed size), or not made from a file
+        if (!texture->m_filename[0] || texture->m_asyncObject || texture->m_atlas || !texture->m_gxTex) {
+            continue;
+        }
+
+        char path[260];
+        SStrCopy(path, texture->m_filename, 260);
+
+        if (!OsPathFindExtensionWithDot(path) || SStrCmpI(OsPathFindExtensionWithDot(path), ".blp", 260)) {
+            SStrPack(path, ".blp", 260);
+        }
+
+        SFileImpl* file = nullptr;
+
+        if (!SFile::OpenEx(nullptr, path, (texture->m_flags >> 1) & 1, &file) || !file) {
+            continue;
+        }
+
+        const uint32_t size = SFileGetFileSize(file, nullptr);
+
+        if (size && size < (1u << 28)) {
+            data.resize(size);
+
+            if (SFileReadFile(file, data.data(), size, nullptr, nullptr, 0)) {
+                const auto oldFlags = texture->m_flags;
+                texture->m_flags &= ~1;    // "opaque" is worked out again from the new file
+
+                if (PumpBlpTextureAsync(texture, data.data(), size)) {
+                    reloaded++;
+                } else {
+                    texture->m_flags = oldFlags;
+                }
+            }
+        }
+
+        SFileCloseFile(file);
+    }
+
+    return reloaded;
+}
+
 // WXL: see Texture.h. Main (render) thread, like every caller of PumpBlpTextureAsync.
 CGxTex* TextureGetGxTexOrReload(CTexture* texture) {
     CGxTex* gxTex = TextureGetGxTex(texture, 0, nullptr);

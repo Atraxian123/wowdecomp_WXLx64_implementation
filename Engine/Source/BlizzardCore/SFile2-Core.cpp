@@ -1031,6 +1031,43 @@ int32_t STORMAPI SFile::FileExistsEx(const char* name, uint32_t flags) {
     return System_SFile2::FindFile(name, path, sizeof(path), flags, &type, nullptr);
 }
 
+// WXL: the paths of models and textures that could not be had, one per line and each once, in WXLMissingAssets.log.
+// Started afresh by each session, on the first missing file.
+static void WxlLogMissingAsset(const char* name) {
+    static std::mutex mutex;
+    static std::unordered_set<std::string> listed;
+    static FILE* out = nullptr;
+    static bool failed = false;
+
+    std::string key(name);
+
+    for (char& c : key) {
+        if (c >= 'A' && c <= 'Z') {
+            c += 'a' - 'A';
+        } else if (c == '/') {
+            c = '\\';
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (failed || !listed.insert(key).second) {
+        return;
+    }
+
+    if (!out) {
+        out = std::fopen("WXLMissingAssets.log", "wb");
+
+        if (!out) {
+            failed = true;
+            return;
+        }
+    }
+
+    std::fprintf(out, "%s\r\n", name);
+    std::fflush(out);
+}
+
 // WXL: WXLSetup.ini [Log] Assets=1: one line per model or texture file, saying where it was read from
 static void WxlLogAsset(const char* name, const char* source) {
     if (!name || !wxl::ini::GetBool("Log", "Assets", false) || !wxl::LogCategoryEnabled("ASSET")) {
@@ -1053,6 +1090,10 @@ static void WxlLogAsset(const char* name, const char* source) {
 
     if (ext != ".wmo" && ext != ".m2" && ext != ".mdx" && ext != ".skin" && ext != ".anim" && ext != ".skel" && ext != ".phys" && ext != ".blp" && ext != ".tga") {
         return;
+    }
+
+    if (!std::strcmp(source, "NOT FOUND") || !std::strcmp(source, "FAILED TO OPEN")) {
+        WxlLogMissingAsset(name);
     }
 
     static std::mutex mutex;

@@ -215,6 +215,7 @@ class CGGameUI {
     static int32_t m_hasControl;
     static uint8_t m_currentlyReloadingUI;
     static uint8_t m_reloadUIRequested;
+    static uint8_t m_reloadMPQRequested; // WXL: /reloadmpq
     static uint8_t m_loggingIn;
     static CGTooltip* m_gameTooltip;
     static CSimpleFrame* m_UISimpleParent;

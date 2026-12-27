@@ -21,6 +21,11 @@
 
 // VERIFY: 803d6cc2 auto
 // OFFSET: 0x00401B00
+int32_t CCommand_ReloadMPQ(const char* command, const char* arguments) {
+    CGGameUI::m_reloadMPQRequested = 1;    // done between frames, by the game UI's update
+    return 1;
+}
+
 int32_t CCommand_ReloadUI(const char* command, const char* arguments) {
     CGlueMgr::m_reload = 1;
     CGGameUI::Reload();

@@ -1540,6 +1540,20 @@ static void OpenArchives() {
     ClientServices::InitLoginServerCVars(1, locale);
     LoadMopaqFileSigningData(locale);
 }
+
+// WXL: see Client.h
+void ClientRemountArchives() {
+    // nothing may be in the middle of being read from an archive that is about to close
+    AsyncFileReadWaitAll();
+    CloseAllArchives();
+
+    for (uint32_t i = 0; i < s_archiveHandles.Count(); i++) {
+        s_archiveHandles[i] = nullptr;
+    }
+
+    SFile::RebuildHash();
+    OpenArchives();    // looks for patch files again, so new ones are picked up
+}
 // VERIFY: 18427c91 manual
 // OFFSET: 0x004064A0
 int32_t ForEveryRunOnceWTF::AppendFileName(OS_FILE_DATA& data, void* param) {

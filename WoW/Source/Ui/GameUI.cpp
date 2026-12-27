@@ -173,6 +173,8 @@
 #include "Engine/Source/Tempest/C33Matrix.h"
 #include "WoW/Source/DB/Rec/CreatureFamilyRec.h"
 #include "WoW/Source/DB/Rec/CreatureTypeRec.h"
+#include "Engine/Source/Services/Texture.h"
+#include "Engine/Source/WXL/Log.h"
 
 namespace {
 // User inactivity thresholds in milliseconds; signed to match idleTime arithmetic.
@@ -1006,6 +1008,7 @@ uint8_t CGGameUI::m_currentlyReloadingUI;
 
 // STATIC: 0x00BD0791
 uint8_t CGGameUI::m_reloadUIRequested;
+uint8_t CGGameUI::m_reloadMPQRequested;
 
 // STATIC: 0x00BD0793
 uint8_t CGGameUI::m_loggingIn;
@@ -1831,6 +1834,10 @@ void CGGameUI::InitializeFrameXML() {
 
     CGChat::Resume();
     CGGameUI::m_currentlyReloadingUI = 0;
+
+    // WXL: /reloadmpq in chat (the second spelling is the common slip)
+    FrameScript_Execute("SLASH_RELOADMPQ1 = '/reloadmpq' SLASH_RELOADMPQ2 = '/realoadmpq' "
+                        "SlashCmdList['RELOADMPQ'] = function() ConsoleExec('reloadmpq') end", "ReloadMPQ", nullptr);
 }
 
 // VERIFY: 12c281d2 auto
@@ -2009,6 +2016,16 @@ int32_t CGGameUI::Idle(const void* data, void* param) {
 
     if (player && !(player->m_unit->m_unitFieldFlags & 0x80000)) {
         lua_gc(L, LUA_GCSTEP, 1);
+    }
+
+    // WXL: /reloadmpq. The UI is rebuilt by the block below, in the same update.
+    if (CGGameUI::m_reloadMPQRequested && !CGGameUI::m_inCinematic) {
+        CGGameUI::m_reloadMPQRequested = 0;
+        ClientRemountArchives();
+        const uint32_t textures = TextureReloadAll();
+        World::s_m2Scene->PurgeModelCache();    // models nothing is using are read again when next wanted
+        wxl::LogCat("MPQ", "archives remounted, %u texture(s) reloaded", textures);
+        CGGameUI::m_reloadUIRequested = 1;
     }
 
     if (CGGameUI::m_reloadUIRequested && !CGGameUI::m_inCinematic) {

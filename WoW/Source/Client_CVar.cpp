@@ -639,6 +639,7 @@ bool LocaleCallback(CVar* var, const char* oldValue, const char* value, void* ar
 // OFFSET: 0x00401B60
 void ClientRegisterConsoleCommands() {
     ConsoleCommandRegister("reloadUI", CCommand_ReloadUI, CATEGORY_GRAPHICS, nullptr);
+    ConsoleCommandRegister("reloadmpq", CCommand_ReloadMPQ, CATEGORY_GRAPHICS, nullptr);
     ConsoleCommandRegister("perf", CCommand_Perf, CATEGORY_DEBUG, nullptr);
 
     g_accountNameVar = CVar::Register("accountName", "Saved account name", 0x40, "", nullptr, CATEGORY_GAME, false, nullptr, false);
