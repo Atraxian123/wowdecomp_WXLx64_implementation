@@ -1,0 +1,133 @@
+--- a/WoW/Source/WorldClient/MapChunk.cpp
++++ b/WoW/Source/WorldClient/MapChunk.cpp
+@@ -5,6 +5,10 @@
+ #include "Engine/Source/Tempest/C3Ray.h"
+ #include "Engine/Source/Tempest/NTempest.h"
+ #include <cmath>
++#include "Engine/Source/WXL/Log.h"
++#include <cstdio>
++#include <string>
++#include <unordered_set>
+ #include "Engine/Source/Base/CDataAllocator.h"
+ #include "Engine/Source/Base/RCString.h"
+ #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
+@@ -168,6 +172,88 @@
+     lighting->SetFog(fogColor, info->m_fog.m_start, info->m_fog.m_end, info->m_fog.m_density);
+ }
+ 
++// WXL: an alpha map shorter than its format needs (4 bit data in an 8 bit map, a wrong offset, a cut MCAL) made the
++// texture unpackers read past the file buffer. Such a layer loses its alpha flags here, and the tile is named in the log.
++namespace {
++    // Bytes the unpackers read for one layer must lie inside MCAL. `rows` = `columns` = the alpha map size.
++    bool AlphaFits(const uint8_t* data, uint32_t available, uint32_t size, bool eightBit, bool compressed) {
++        if (!eightBit) {
++            return available >= size * size / 2; // 4 bit maps are never read as compressed
++        }
++
++        if (!compressed) {
++            return available >= size * size;
++        }
++
++        uint32_t at = 0;
++
++        for (uint32_t row = 0; row < size; row++) {
++            for (uint32_t written = 0; written < size;) {
++                if (at >= available) {
++                    return false;
++                }
++
++                const uint8_t control = data[at++];
++                const uint32_t count = control & 0x7F;
++                const uint32_t stored = (control & 0x80) ? 1 : count;
++
++                if (stored > available - at) {
++                    return false;
++                }
++
++                at += stored;
++                written += count;
++            }
++        }
++
++        return true;
++    }
++
++    void CheckLayerAlpha(CMapChunk* chunk, uint32_t mcalSize) {
++        if (!chunk->m_layers || !chunk->m_parentLinkList.Head()) {
++            return;
++        }
++
++        CMapArea* area = static_cast<CMapArea*>(chunk->m_parentLinkList.Head()->m_ref);
++        const uint32_t size = 64 >> area->m_header->m_mampValue;
++        const bool eightBit = (CMap::header.m_flags & 0x4) != 0;
++        const uint32_t layers = chunk->m_header->m_nLayers < 4 ? chunk->m_header->m_nLayers : 4;
++
++        for (uint32_t i = 0; i < layers; i++) {
++            SMLayer& layer = chunk->m_layers[i];
++
++            if (!(layer.m_flags & 0x100)) {
++                continue;
++            }
++
++            const uint32_t offset = layer.m_offsetInMCAL;
++            const uint32_t available = (chunk->m_additionalShadowmap && offset < mcalSize) ? mcalSize - offset : 0;
++
++            if (available && AlphaFits(chunk->m_additionalShadowmap + offset, available, size, eightBit, (layer.m_flags & 0x200) != 0)) {
++                continue;
++            }
++
++            char line[512];
++            snprintf(line, sizeof(line), "ADT %s\\%s_%d_%d.adt chunk (%d, %d) layer %u: bad alpha map (%s %s, offset %u, MCAL %u bytes)",
++                     CMap::mapPath, CMap::mapName, chunk->m_cOffset.x / 16, chunk->m_cOffset.y / 16, chunk->m_aIndex.x, chunk->m_aIndex.y, i,
++                     eightBit ? "8 bit" : "4 bit", (layer.m_flags & 0x200) ? "compressed" : "uncompressed", offset, mcalSize);
++
++            layer.m_flags &= ~(0x100u | 0x200u);
++
++            static std::unordered_set<std::string> reported;
++
++            if (reported.insert(line).second) {
++                wxl::Log("[ADT] %s", line);
++
++                if (FILE* log = fopen("WXLMissingAssets.log", "ab")) {
++                    fprintf(log, "%s\r\n", line);
++                    fclose(log);
++                }
++            }
++        }
++    }
++}
++
+ // VERIFY: 092514c8 manual
+ // OFFSET: 0x007C3A10
+ void CMapChunk::ProcessIffChunks(bool a3) {
+@@ -177,6 +263,8 @@
+     int32_t remaining = headerChunk->m_size - sizeof(SMChunk);
+     SIffChunk* chunk = reinterpret_cast<SIffChunk*>(reinterpret_cast<uint8_t*>(this->m_header) + sizeof(SMChunk));
+ 
++    uint32_t mcalSize = 0;
++
+     while (remaining > 0) {
+         uint8_t* data = reinterpret_cast<uint8_t*>(&chunk->m_data);
+         remaining -= offsetof(SIffChunk, m_data);
+@@ -226,9 +314,11 @@
+                 this->m_additionalShadowmap = data;
+ 
+                 if (a3) {
+-                    chunk->m_size = this->m_header->m_sizeAlpha - 8;
++                    chunk->m_size = this->m_header->m_sizeAlpha > 8 ? this->m_header->m_sizeAlpha - 8 : 0;
+                 }
+ 
++                mcalSize = chunk->m_size;
++
+                 break;
+ 
+             case 0x4D434356:
+@@ -239,6 +329,8 @@
+         remaining -= chunk->m_size;
+         chunk = reinterpret_cast<SIffChunk*>(data + chunk->m_size);
+     }
++
++    CheckLayerAlpha(this, mcalSize);
+ }
+ 
+ // VERIFY: 86d6cd8c manual
