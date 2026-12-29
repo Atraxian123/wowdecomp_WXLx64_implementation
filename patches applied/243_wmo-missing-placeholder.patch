@@ -1,0 +1,347 @@
+--- a/WoW/Source/WorldClient/MapObjRead.cpp
++++ b/WoW/Source/WorldClient/MapObjRead.cpp
+@@ -6,6 +6,10 @@
+ #include "Engine/Source/ShaderEffect/ShaderEffect.h"
+ #include <cmath>
+ #include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <unordered_set>
+ #include <unordered_map>
+ #include <vector>
+ #include "Engine/Source/WXL/Log.h"
+@@ -26,6 +30,260 @@
+ // STATIC: 0x00ADFC58
+ TSList<CMapObjGroup, TSGetExplicitLink<CMapObjGroup> > CMapObj::s_loadedGroups = TSExplicitList<CMapObjGroup, offsetof(CMapObjGroup, m_asyncLoadLink)>();
+ 
++// WXL: missing or incompatible WMO files. Load() and CreateDataPointers() read chunks by position and trust their sizes, so
++// each file is checked first; a bad one is replaced by a placeholder and named in WXLMissingAssets.log.
++namespace {
++    const char* const kPlaceholderWmo = "world\\wmo\\Dungeon\\test\\missingwmo.wmo";
++    const uint32_t kGroupHeaderEnd = 20 + 68; // MVER chunk, MOGP chunk header, group header
++
++    constexpr uint32_t Token(const char (&t)[5]) {
++        return (uint32_t(t[0]) << 24) | (uint32_t(t[1]) << 16) | (uint32_t(t[2]) << 8) | uint32_t(t[3]);
++    }
++
++    uint32_t ReadU32(const uint8_t* p) {
++        uint32_t v;
++        memcpy(&v, p, sizeof(v));
++        return v;
++    }
++
++    // Steps over the chunk at `offset` if it is the expected one and lies wholly inside the file
++    bool NextChunk(const uint8_t* data, uint32_t size, uint32_t& offset, uint32_t token, uint32_t* chunkSize = nullptr) {
++        if (offset > size || size - offset < 8 || ReadU32(data + offset) != token) {
++            return false;
++        }
++
++        const uint32_t length = ReadU32(data + offset + 4);
++
++        if (length > size - offset - 8) {
++            return false;
++        }
++
++        offset += 8 + length;
++
++        if (chunkSize) {
++            *chunkSize = length;
++        }
++
++        return true;
++    }
++
++    bool HasVersion17(const uint8_t* data, uint32_t size) {
++        uint32_t offset = 0;
++        uint32_t length = 0;
++        return data && NextChunk(data, size, offset, Token("MVER"), &length) && length == 4 && ReadU32(data + 8) == 17;
++    }
++
++    // Null when the root can be loaded, else what is wrong with it
++    const char* CheckRoot(const uint8_t* data, uint32_t size) {
++        if (!HasVersion17(data, size)) {
++            return "not a version 17 WMO";
++        }
++
++        static const uint32_t order[] = { Token("MOHD"), Token("MOTX"), Token("MOMT"), Token("MOGN"), Token("MOGI"), Token("MOSB"),
++                                          Token("MOPV"), Token("MOPT"), Token("MOPR"), Token("MOVV"), Token("MOVB"), Token("MOLT"),
++                                          Token("MODS"), Token("MODN"), Token("MODD"), Token("MFOG") };
++        uint32_t offset = 12;
++
++        for (uint32_t token : order) {
++            uint32_t length = 0;
++
++            if (!NextChunk(data, size, offset, token, &length)) {
++                return "root chunk missing, out of order or cut short";
++            }
++
++            if ((token == Token("MOHD") && length < 64) || (token == Token("MOSB") && !length)) {
++                return "root chunk too small";
++            }
++
++            if (token == Token("MOGI") && length / 32 > 512) {
++                return "more than 512 groups";
++            }
++        }
++
++        return nullptr;
++    }
++
++    const char* CheckGroup(const uint8_t* data, uint32_t size, uint32_t materials) {
++        if (!HasVersion17(data, size) || size < kGroupHeaderEnd || ReadU32(data + 12) != Token("MOGP")) {
++            return "not a version 17 WMO group";
++        }
++
++        static const uint32_t order[] = { Token("MOPY"), Token("MOVI"), Token("MOVT"), Token("MONR"), Token("MOTV"), Token("MOBA") };
++        uint32_t offset = kGroupHeaderEnd;
++        uint32_t length = 0;
++
++        for (uint32_t token : order) {
++            if (!NextChunk(data, size, offset, token, &length)) {
++                return "group chunk missing, out of order or cut short";
++            }
++        }
++
++        const uint8_t* batches = data + offset - length;
++
++        for (uint32_t i = 0; i < length / 24; i++) {
++            if (batches[i * 24 + 23] >= materials) {
++                return "batch uses a material its root does not have (root and group files do not match)";
++            }
++        }
++
++        return nullptr;
++    }
++
++    void AppendChunk(std::vector<uint8_t>& out, uint32_t token, const void* data, uint32_t length) {
++        const size_t at = out.size();
++        out.resize(at + 8 + length, 0);
++        memcpy(&out[at], &token, 4);
++        memcpy(&out[at + 4], &length, 4);
++
++        if (data && length) {
++            memcpy(&out[at + 8], data, length);
++        }
++    }
++
++    // A root with no groups, for when the game's own placeholder cannot be used either
++    std::vector<uint8_t> EmptyRoot() {
++        std::vector<uint8_t> out;
++        const uint32_t version = 17;
++        AppendChunk(out, Token("MVER"), &version, 4);
++        AppendChunk(out, Token("MOHD"), nullptr, 64);
++
++        for (uint32_t token : { Token("MOTX"), Token("MOMT"), Token("MOGN"), Token("MOGI") }) {
++            AppendChunk(out, token, nullptr, 0);
++        }
++
++        AppendChunk(out, Token("MOSB"), nullptr, 4);
++
++        for (uint32_t token : { Token("MOPV"), Token("MOPT"), Token("MOPR"), Token("MOVV"), Token("MOVB"), Token("MOLT"),
++                                Token("MODS"), Token("MODN"), Token("MODD"), Token("MFOG") }) {
++            AppendChunk(out, token, nullptr, 0);
++        }
++
++        return out;
++    }
++
++    // A group with no geometry: empty lists and a collision tree of one empty leaf
++    std::vector<uint8_t> EmptyGroup(const SMOGroupHeader& header) {
++        std::vector<uint8_t> out;
++        const uint32_t version = 17;
++        AppendChunk(out, Token("MVER"), &version, 4);
++        AppendChunk(out, Token("MOGP"), &header, sizeof(header));
++
++        for (uint32_t token : { Token("MOPY"), Token("MOVI"), Token("MOVT"), Token("MONR"), Token("MOTV"), Token("MOBA") }) {
++            AppendChunk(out, token, nullptr, 0);
++        }
++
++        uint8_t leaf[16] = {};
++        leaf[0] = 4;                                // leaf
++        leaf[2] = leaf[3] = leaf[4] = leaf[5] = 0xFF; // no children
++        AppendChunk(out, Token("MOBN"), leaf, sizeof(leaf));
++        AppendChunk(out, Token("MOBR"), nullptr, 0);
++
++        const uint32_t mogpSize = static_cast<uint32_t>(out.size()) - 20;
++        memcpy(&out[16], &mogpSize, 4);
++        return out;
++    }
++}
++
++static void FinishLoad(CMapObj* mapObj);
++
++namespace {
++    void ReportBadWmo(const char* fileName, const char* reason) {
++        static std::unordered_set<std::string> reported;
++
++        if (!reported.insert(fileName).second) {
++            return;
++        }
++
++        if (FILE* log = fopen("WXLMissingAssets.log", "ab")) {
++            fprintf(log, "WMO %s: %s\r\n", fileName, reason);
++            fclose(log);
++        }
++
++        wxl::Log("[WMO] %s: %s; a placeholder is used", fileName, reason);
++    }
++
++    void* CopyToHeap(const std::vector<uint8_t>& bytes) {
++        void* buffer = SMemAlloc(static_cast<uint32_t>(bytes.size()), __FILE__, __LINE__, 0);
++        memcpy(buffer, bytes.data(), bytes.size());
++        return buffer;
++    }
++
++    void UseEmptyRoot(CMapObj* mapObj) {
++        const std::vector<uint8_t> bytes = EmptyRoot();
++        mapObj->m_pWmoData = CopyToHeap(bytes);
++        mapObj->m_wmoFileSize = static_cast<uint32_t>(bytes.size());
++    }
++
++    // Replaces a root that failed its check: the game's placeholder if it is present and sound, else an empty one
++    void ReplaceRoot(CMapObj* mapObj) {
++        SMemFree(mapObj->m_pWmoData, __FILE__, __LINE__, 0);
++        mapObj->m_pWmoData = nullptr;
++        wxl::shader23::Unload(mapObj);
++        wxl::retailint::Unload(mapObj);
++        SStrCopy(mapObj->m_wmoName, kPlaceholderWmo, STORM_MAX_STR);
++
++        SFileImpl* file = nullptr;
++
++        if (SFileOpenFile(kPlaceholderWmo, &file)) {
++            const uint32_t size = SFileGetFileSize(file, nullptr);
++            void* buffer = SMemAlloc(size ? size : 1, __FILE__, __LINE__, 0);
++            uint32_t read = 0;
++            SFileReadFile(file, buffer, size, &read, nullptr, 0);
++            SFileCloseFile(file);
++
++            if (!CheckRoot(static_cast<const uint8_t*>(buffer), read)) {
++                mapObj->m_pWmoData = buffer;
++                mapObj->m_wmoFileSize = read;
++                return;
++            }
++
++            SMemFree(buffer, __FILE__, __LINE__, 0);
++        }
++
++        UseEmptyRoot(mapObj);
++    }
++
++    void UseEmptyGroup(CMapObj* mapObj, CMapObjGroup* group, uint32_t index) {
++        const SMOGroupInfo& info = mapObj->m_groupInfo[index];
++
++        SMOGroupHeader header;
++        memset(&header, 0, sizeof(header));
++        header.m_flags = (info.m_flags & (0x8 | 0x40 | 0x2000)) | 0x1; // as the root says: indoors or out; has a tree
++        header.m_boundingBox = info.m_boundingBox;
++        header.m_groupLiquid = (mapObj->m_header->m_flags & 0x4) ? 0 : 15; // none
++
++        const std::vector<uint8_t> bytes = EmptyGroup(header);
++        group->m_filePtr = CopyToHeap(bytes);
++        group->m_fileSize = static_cast<uint32_t>(bytes.size());
++    }
++
++    // Checks the bytes read for a group, swapping in an empty group when they cannot be parsed
++    void CheckGroupData(CMapObjGroup* group) {
++        CMapObj* mapObj = group->m_parent;
++        const char* problem = CheckGroup(static_cast<const uint8_t*>(group->m_filePtr), group->m_fileSize, mapObj->m_materialsCount);
++
++        if (!problem) {
++            return;
++        }
++
++        for (uint32_t i = 0; i < static_cast<uint32_t>(mapObj->m_groupInfoCount); i++) {
++            if (mapObj->m_mapObjGroupArray[i] != group) {
++                continue;
++            }
++
++            char fileName[256];
++            strcpy(fileName, mapObj->m_wmoName);
++            SStrPrintf(strrchr(fileName, '.'), sizeof(fileName), "_%03d", i);
++            strcat(fileName, ".wmo");
++            ReportBadWmo(fileName, problem);
++
++            SMemFree(group->m_filePtr, __FILE__, __LINE__, 0);
++            UseEmptyGroup(mapObj, group, i);
++            return;
++        }
++    }
++}
++
+ // VERIFY: 477d94a9 manual
+ // OFFSET: 0x007D72D0
+ void CMapObj::CreateMaterials() {
+@@ -549,6 +807,17 @@
+     AsyncFileReadDestroyObject(mapObj->m_asyncObject);
+     mapObj->m_asyncObject = nullptr;
+     mapObj->m_asyncLoadLink.Unlink();
++
++    if (const char* problem = CheckRoot(static_cast<const uint8_t*>(mapObj->m_pWmoData), mapObj->m_wmoFileSize)) {
++        ReportBadWmo(mapObj->m_wmoName, problem);
++        ReplaceRoot(mapObj);
++    }
++
++    FinishLoad(mapObj);
++}
++
++// WXL: the rest of PostloadCallback, also used for a placeholder that needs no read
++static void FinishLoad(CMapObj* mapObj) {
+     mapObj->Load();
+     mapObj->CreateMaterials();
+     mapObj->m_argbColor = *reinterpret_cast<CImVector*>(&mapObj->m_header->m_ambColor);
+@@ -569,11 +838,16 @@
+ 
+     SFileImpl* file = nullptr;
+ 
+-    if (CMap::SafeOpen(fileName, &file)) {
+-        SStrCopy(this->m_wmoName, fileName, STORM_MAX_STR);
+-    } else {
+-        CMap::SafeOpen("world\\wmo\\Dungeon\\test\\missingwmo.wmo", &file);
+-        SStrCopy(this->m_wmoName, "world\\wmo\\Dungeon\\test\\missingwmo.wmo", STORM_MAX_STR);
++    // WXL: a missing file is not fatal
++    if (!SFileOpenFile(fileName, &file)) {
++        ReportBadWmo(fileName, "file not found");
++        SStrCopy(this->m_wmoName, kPlaceholderWmo, STORM_MAX_STR);
++
++        if (!SFileOpenFile(kPlaceholderWmo, &file)) {
++            UseEmptyRoot(this);
++            FinishLoad(this);
++            return true;
++        }
+     }
+ 
+     this->m_wmoFileSize = SFileGetFileSize(file, nullptr);
+@@ -739,6 +1013,7 @@
+     AsyncFileReadDestroyObject(group->m_asyncObjPtr);
+     group->m_asyncObjPtr = nullptr;
+     group->m_asyncLoadLink.Unlink();
++    CheckGroupData(group);
+     group->Create();
+ }
+ 
+@@ -753,7 +1028,15 @@
+     strcat(fileName, ".wmo");
+ 
+     SFileImpl* file = nullptr;
+-    CMap::SafeOpen(fileName, &file);
++    group->m_parent = this;
++
++    // WXL: a missing group file is not fatal
++    if (!SFileOpenFile(fileName, &file)) {
++        ReportBadWmo(fileName, "file not found");
++        UseEmptyGroup(this, group, index);
++        group->Create();
++        return;
++    }
+ 
+     group->m_fileSize = SFileGetFileSize(file, nullptr);
+     group->m_filePtr = SMemAlloc(group->m_fileSize, __FILE__, __LINE__, 0);
+@@ -761,6 +1044,7 @@
+ 
+     if (preLoad) {
+         CMap::SafeRead(fileName, file, group->m_filePtr, group->m_fileSize);
++        CheckGroupData(group);
+         group->Create();
+         SFileCloseFile(file);
+         return;

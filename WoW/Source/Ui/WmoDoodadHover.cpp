@@ -61,6 +61,46 @@ namespace wxl::doodadhover
             return false;
         }
 
+        // Every model the world scene drew this frame, not only those the map's own pick visits (units, the player, attached
+        // items, spell and client-side models too). Returns one that is nearer than `distance` (a fraction of the line), or
+        // null. It is the scene's own triangle test, with each model linked into its hit test list by hand.
+        CM2Model* NearestSceneModel(const C3Vector& start, const C3Vector& end, float distance)
+        {
+            CM2Scene* scene = World::s_m2Scene;
+            scene->BeginHitTest();
+
+            for (CM2Model* model = scene->m_modelList; model; model = model->m_sceneNext) {
+                if (!(model->m_fFlags & 1) || model->m_frameStamp != scene->m_frameStamp) {
+                    continue; // not loaded, or not drawn
+                }
+
+                if (!model->m_hitTestPrev) {
+                    model->m_hitTestPrev = &scene->m_hitTestList;
+                    model->m_hitTestNext = scene->m_hitTestList;
+                    scene->m_hitTestList = model;
+
+                    if (model->m_hitTestNext) {
+                        model->m_hitTestNext->m_hitTestPrev = &model->m_hitTestNext;
+                    }
+                }
+
+                model->m_hitTestMode = 0; // every visible triangle
+                model->m_hitTestOwner = reinterpret_cast<void*>(static_cast<intptr_t>(-1)); // none: the model itself is wanted
+                model->m_hitTestGroup = 0;
+            }
+
+            const C3Vector localStart = start * CWorldScene::camTransportView;
+            const C3Vector localEnd = end * CWorldScene::camTransportView;
+            float t = distance;
+            scene->m_lastHit.m_model = nullptr;
+            scene->EndHitTest(localStart, localEnd, t, 0);
+
+            CM2Model* model = t < distance ? scene->m_lastHit.m_model : nullptr;
+            scene->m_lastHit.m_model = nullptr;
+            scene->m_lastHitOwner = nullptr;
+            return model;
+        }
+
         // The model under the cursor, or null; `*owner` is what the scene says owns it (a doodad placement, a game object).
         // The cursor line is built the way CGWorldFrame::HitTestPoint builds it. With `all` the terrain half of the pick runs too (the doodads
         // standing in the terrain chunks, the game objects), not only the WMO half.
@@ -136,6 +176,16 @@ namespace wxl::doodadhover
                 hitOwner = terrainOwner;
             }
 
+            if (all) {
+                // anything the two halves above do not visit, if it is in front of what they found
+                CM2Model* nearer = NearestSceneModel(start, end, distance);
+
+                if (nearer && nearer != model) {
+                    model = nearer;
+                    hitOwner = nullptr;
+                }
+            }
+
             if (!model) {
                 return nullptr;
             }
@@ -202,7 +252,7 @@ namespace wxl::doodadhover
             name = (!wxl::ini::GetBool(kSection, "FullPath", true) && shared->m_fileNameWithoutPath) ? shared->m_fileNameWithoutPath : shared->m_fileName;
         }
 
-        const char* kind = inWmo ? "WMO doodad" : isDoodad ? "doodad" : (owner && (owner->m_type & kMapBaseObjEntity)) ? "object" : "model";
+        const char* kind = inWmo ? "WMO doodad" : isDoodad ? "doodad" : (owner && (owner->m_type & kMapBaseObjEntity)) ? "object" : model->m_attachParent ? "attached model" : "model";
         char text[768];
 
         if (inWmo && wxl::ini::GetBool(kSection, "ShowWmo", false) && placement && placement->m_owner) {
