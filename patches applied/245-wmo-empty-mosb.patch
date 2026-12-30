@@ -1,0 +1,23 @@
+diff --git a/WoW/Source/WorldClient/MapObjRead.cpp b/WoW/Source/WorldClient/MapObjRead.cpp
+index 0c0aeb8..9378c05 100644
+--- a/WoW/Source/WorldClient/MapObjRead.cpp
++++ b/WoW/Source/WorldClient/MapObjRead.cpp
+@@ -92,7 +92,7 @@ namespace {
+                 return "root chunk missing, out of order or cut short";
+             }
+ 
+-            if ((token == Token("MOHD") && length < 64) || (token == Token("MOSB") && !length)) {
++            if ((token == Token("MOHD") && length < 64)) {
+                 return "root chunk too small";
+             }
+ 
+@@ -344,7 +344,8 @@ void CMapObj::Load() {
+     chunk = reinterpret_cast<SIffChunk*>(reinterpret_cast<uint8_t*>(&chunk->m_data) + chunk->m_size);
+     this->m_skybox = reinterpret_cast<char*>(&chunk->m_data);
+ 
+-    if (!this->m_skybox[0]) {
++    // WXL: some converters write an empty MOSB for "no skybox"; its first byte is then the next chunk's.
++    if (!chunk->m_size || !this->m_skybox[0]) {
+         this->m_skybox = nullptr;
+     }
+ 
