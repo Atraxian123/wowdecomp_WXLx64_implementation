@@ -1,3 +1,4 @@
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
 #include "Unit_C.h"
 #include "Engine/Source/Model2/M2ExtraLights.h"
 #include <cmath>
@@ -10262,6 +10263,8 @@ void CGUnit_C::SetStorage(uint32_t* storage, uint32_t* saved) {
 // VERIFY: 3ba2c3ae manual
 // OFFSET: 0x00729220
 void CGUnit_C::OnDeath() {
+    spellfx::OnUnitDeath(this->m_obj->m_guid.m_guid);   // SpellFx
+
     if (this->m_obj->m_type & TYPEMASK_PLAYER) {
         static_cast<CGPlayer_C*>(this)->OnDeath();
     }
@@ -10476,6 +10479,7 @@ CGUnit_C::~CGUnit_C() {
 // VERIFY: 1ffc0186 manual
 // OFFSET: 0x00734FD0
 void CGUnit_C::Disable() {
+    spellfx::OnUnitGone(this->m_obj->m_guid.m_guid);   // SpellFx
     CGObject_C::Disable();
     CMissileCollision::RemoveUnitFromSystem(this);
 
@@ -16569,6 +16573,13 @@ void CGUnit_C::ScanAuraSpellsOnDisplayUpdate() {
 // VERIFY: 975b5867 manual
 // OFFSET: 0x00724820
 void CGUnit_C::AddAuraEffect(uint32_t index, const SpellRec* spell) {
+    // SpellFx: here rather than in OnAuraAdded, which is skipped for auras a unit already has when it comes into view
+    if (spell && spell->m_id) {
+        if (AuraData* aura = this->GetAura(index)) {
+            spellfx::OnAuraStart(this->m_obj->m_guid.m_guid, index, spell->m_id, aura->m_creator.m_guid);
+        }
+    }
+
     uint32_t count = this->m_handItemSpellIds.m_count == 0xFFFFFFFF ? this->m_handItemSpellIds.m_dynamic.m_count : this->m_handItemSpellIds.m_count;
 
     if (index >= count) {
@@ -16721,6 +16732,8 @@ handItems:
 // VERIFY: e85d416f manual
 // OFFSET: 0x0071E930
 void CGUnit_C::RemoveAuraEffect(uint32_t index, const SpellRec* spell) {
+    spellfx::OnAuraEnd(this->m_obj->m_guid.m_guid, index);   // SpellFx
+
     uint32_t count = this->m_handItemSpellIds.m_count == 0xFFFFFFFF ? this->m_handItemSpellIds.m_dynamic.m_count : this->m_handItemSpellIds.m_count;
 
     if (index >= count) {
@@ -16893,6 +16906,9 @@ void CGUnit_C::SetUIChannelSpell(int32_t spellId, int32_t duration) {
 // VERIFY: 4a2466af manual
 // OFFSET: 0x0073EB50
 void CGUnit_C::OnChannelSpellChanged(int32_t oldSpell) {
+    // SpellFx: also called when only the channel object changes; the hub ignores a repeat of the running spell
+    spellfx::OnChannel(this->m_obj->m_guid.m_guid, this->m_unit->m_unitChannelSpell, this->m_unit->m_unitFieldChannelObject.m_guid);
+
     if (oldSpell) {
         this->ReleaseAurasBySpell(oldSpell);
 

@@ -1,3 +1,4 @@
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
 #include "DynamicObject_C.h"
 #include "Engine/Source/Model2/M2Model.h"
 #include "Engine/Source/Services/SysMessage.h"
@@ -72,6 +73,12 @@ void CGDynamicObject_C::PostInit(uint32_t time, const CClientObjCreate& create, 
     }
 
     this->CGObject_C::PostInit(time, create, a3);
+
+    {   // SpellFx: the ground area exists
+        const C3Vector at = this->GetPosition();
+        const float position[3] = { at.x, at.y, at.z };
+        spellfx::OnAreaStart(this->m_obj->m_guid.m_guid, this->m_dynamicObject->m_caster.m_guid, this->m_dynamicObject->m_spellID, position);
+    }
 
     int32_t inTransit = Spell_C_IsSpellInTransit(this->m_dynamicObject->m_caster, this->m_dynamicObject->m_spellID, this->m_dynamicObject->m_castTime);
     this->m_stateFlags ^= (this->m_stateFlags ^ (inTransit * 2)) & 0x2;
@@ -191,6 +198,7 @@ void CGDynamicObject_C::SetFrameOfReference(const C44Matrix* matrix) {
 // VERIFY: 3f12c5a4 auto
 // OFFSET: 0x00704940
 void CGDynamicObject_C::Disable() {
+    spellfx::OnAreaEnd(this->m_obj->m_guid.m_guid);   // SpellFx
     CGObject_C::Disable();
     this->m_passenger.m_link.Unlink();
 
@@ -205,6 +213,12 @@ void CGDynamicObject_C::Disable() {
 // OFFSET: 0x00704990
 void CGDynamicObject_C::Reenable() {
     CGObject_C::Reenable();
+
+    {   // SpellFx
+        const C3Vector at = this->GetPosition();
+        const float position[3] = { at.x, at.y, at.z };
+        spellfx::OnAreaStart(this->m_obj->m_guid.m_guid, this->m_dynamicObject->m_caster.m_guid, this->m_dynamicObject->m_spellID, position);
+    }
     int32_t inTransit = Spell_C_IsSpellInTransit(this->m_dynamicObject->m_caster, this->m_dynamicObject->m_spellID, this->m_dynamicObject->m_castTime);
     this->m_stateFlags ^= (this->m_stateFlags ^ (inTransit * 2)) & 0x2;
 }

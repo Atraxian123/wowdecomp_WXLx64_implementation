@@ -1,0 +1,708 @@
+--- a/WoW/Source/Object/ObjectClient/Unit_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Unit_C.cpp
+@@ -1,3 +1,4 @@
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
+ #include "Unit_C.h"
+ #include "Engine/Source/Model2/M2ExtraLights.h"
+ #include <cmath>
+@@ -10262,6 +10263,8 @@
+ // VERIFY: 3ba2c3ae manual
+ // OFFSET: 0x00729220
+ void CGUnit_C::OnDeath() {
++    spellfx::OnUnitDeath(this->m_obj->m_guid.m_guid);   // SpellFx
++
+     if (this->m_obj->m_type & TYPEMASK_PLAYER) {
+         static_cast<CGPlayer_C*>(this)->OnDeath();
+     }
+@@ -10476,6 +10479,7 @@
+ // VERIFY: 1ffc0186 manual
+ // OFFSET: 0x00734FD0
+ void CGUnit_C::Disable() {
++    spellfx::OnUnitGone(this->m_obj->m_guid.m_guid);   // SpellFx
+     CGObject_C::Disable();
+     CMissileCollision::RemoveUnitFromSystem(this);
+ 
+@@ -16569,6 +16573,13 @@
+ // VERIFY: 975b5867 manual
+ // OFFSET: 0x00724820
+ void CGUnit_C::AddAuraEffect(uint32_t index, const SpellRec* spell) {
++    // SpellFx: here rather than in OnAuraAdded, which is skipped for auras a unit already has when it comes into view
++    if (spell && spell->m_id) {
++        if (AuraData* aura = this->GetAura(index)) {
++            spellfx::OnAuraStart(this->m_obj->m_guid.m_guid, index, spell->m_id, aura->m_creator.m_guid);
++        }
++    }
++
+     uint32_t count = this->m_handItemSpellIds.m_count == 0xFFFFFFFF ? this->m_handItemSpellIds.m_dynamic.m_count : this->m_handItemSpellIds.m_count;
+ 
+     if (index >= count) {
+@@ -16721,6 +16732,8 @@
+ // VERIFY: e85d416f manual
+ // OFFSET: 0x0071E930
+ void CGUnit_C::RemoveAuraEffect(uint32_t index, const SpellRec* spell) {
++    spellfx::OnAuraEnd(this->m_obj->m_guid.m_guid, index);   // SpellFx
++
+     uint32_t count = this->m_handItemSpellIds.m_count == 0xFFFFFFFF ? this->m_handItemSpellIds.m_dynamic.m_count : this->m_handItemSpellIds.m_count;
+ 
+     if (index >= count) {
+@@ -16893,6 +16906,9 @@
+ // VERIFY: 4a2466af manual
+ // OFFSET: 0x0073EB50
+ void CGUnit_C::OnChannelSpellChanged(int32_t oldSpell) {
++    // SpellFx: also called when only the channel object changes; the hub ignores a repeat of the running spell
++    spellfx::OnChannel(this->m_obj->m_guid.m_guid, this->m_unit->m_unitChannelSpell, this->m_unit->m_unitFieldChannelObject.m_guid);
++
+     if (oldSpell) {
+         this->ReleaseAurasBySpell(oldSpell);
+ 
+--- a/WoW/Source/Object/ObjectClient/Missile_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Missile_C.cpp
+@@ -1,3 +1,4 @@
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
+ #include "Missile_C.h"
+ #include <cfloat>
+ #include <cmath>
+@@ -1104,6 +1105,8 @@
+ // VERIFY: f9a1bf6f auto
+ // OFFSET: 0x00703730
+ void CMissile::DeleteSelf() {
++    spellfx::OnTravelEnd(this, spellfx::EndReason::Removed);   // SpellFx: no effect if it already arrived
++
+     if (this->m_missileCollision) {
+         this->m_missileCollision->Free();
+     }
+@@ -1615,6 +1618,7 @@
+ // VERIFY: f4431d3e manual
+ // OFFSET: 0x00703410
+ void CMissile::ReachedTarget(CGUnit_C* target, const C3Vector* direction) {
++    const bool wxlTravelled = spellfx::OnTravelEnd(this, spellfx::EndReason::Finished);   // SpellFx
+     this->m_progress = 1.0f;
+     this->m_horizontalProgress = 1.0f;
+     this->m_position = this->TransformPositionByTransport();
+@@ -1641,6 +1645,20 @@
+ 
+     SI2::StopSound(&this->m_missileSound, 0, 0.15000001f, 1);
+     this->m_flags &= ~0x10000;
++
++    // SpellFx: a hit on a unit, or an arrival at a place
++    if (wxlTravelled && (!target || this->IsHit())) {
++        spellfx::Context context;
++        context.spellId = this->m_spellID;
++        context.caster = this->m_casterGuid.m_guid;
++        context.target = target ? target->m_obj->m_guid.m_guid : 0;
++        context.hasPosition = true;
++        context.position[0] = this->m_position.x;
++        context.position[1] = this->m_position.y;
++        context.position[2] = this->m_position.z;
++        context.missileIndex = this->m_missileIndex;
++        spellfx::OnImpact(context);
++    }
+     SpellRec spell;
+ 
+     if (g_spellDB.GetRecord(this->m_spellID, &spell)) {
+@@ -2057,6 +2075,11 @@
+         this->m_flags |= 0x20000;
+     }
+ 
++    {   // SpellFx: the missile is in flight (not reached when its target is already gone)
++        const float launch[3] = { position->x, position->y, position->z };
++        spellfx::OnTravelStart(this, this->m_casterGuid.m_guid, this->m_targetGuid.m_guid, this->m_spellID, this->m_missileIndex, launch);
++    }
++
+     this->m_progress = 0.0f;
+     this->m_horizontalProgress = 0.0f;
+     C3Vector impact = this->TransformPositionByTransport();
+--- a/WoW/Source/Object/ObjectClient/DynamicObject_C.cpp
++++ b/WoW/Source/Object/ObjectClient/DynamicObject_C.cpp
+@@ -1,3 +1,4 @@
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
+ #include "DynamicObject_C.h"
+ #include "Engine/Source/Model2/M2Model.h"
+ #include "Engine/Source/Services/SysMessage.h"
+@@ -73,6 +74,12 @@
+ 
+     this->CGObject_C::PostInit(time, create, a3);
+ 
++    {   // SpellFx: the ground area exists
++        const C3Vector at = this->GetPosition();
++        const float position[3] = { at.x, at.y, at.z };
++        spellfx::OnAreaStart(this->m_obj->m_guid.m_guid, this->m_dynamicObject->m_caster.m_guid, this->m_dynamicObject->m_spellID, position);
++    }
++
+     int32_t inTransit = Spell_C_IsSpellInTransit(this->m_dynamicObject->m_caster, this->m_dynamicObject->m_spellID, this->m_dynamicObject->m_castTime);
+     this->m_stateFlags ^= (this->m_stateFlags ^ (inTransit * 2)) & 0x2;
+ 
+@@ -191,6 +198,7 @@
+ // VERIFY: 3f12c5a4 auto
+ // OFFSET: 0x00704940
+ void CGDynamicObject_C::Disable() {
++    spellfx::OnAreaEnd(this->m_obj->m_guid.m_guid);   // SpellFx
+     CGObject_C::Disable();
+     this->m_passenger.m_link.Unlink();
+ 
+@@ -205,6 +213,12 @@
+ // OFFSET: 0x00704990
+ void CGDynamicObject_C::Reenable() {
+     CGObject_C::Reenable();
++
++    {   // SpellFx
++        const C3Vector at = this->GetPosition();
++        const float position[3] = { at.x, at.y, at.z };
++        spellfx::OnAreaStart(this->m_obj->m_guid.m_guid, this->m_dynamicObject->m_caster.m_guid, this->m_dynamicObject->m_spellID, position);
++    }
+     int32_t inTransit = Spell_C_IsSpellInTransit(this->m_dynamicObject->m_caster, this->m_dynamicObject->m_spellID, this->m_dynamicObject->m_castTime);
+     this->m_stateFlags ^= (this->m_stateFlags ^ (inTransit * 2)) & 0x2;
+ }
+--- a/WoW/Source/Magic/MagicClient/Spell_C.cpp
++++ b/WoW/Source/Magic/MagicClient/Spell_C.cpp
+@@ -1,3 +1,4 @@
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
+ #include "Engine/Source/WXLApi/SpellAreaRender.h"
+ #include "Engine/Source/WXLApi/SpellVisualRender.h"
+ #include "Spell_C.h"
+@@ -855,6 +856,8 @@
+ // VERIFY: 03fbbea4 auto
+ // OFFSET: 0x007FEC00
+ void ClearSpellCastState(CGUnit_C* unit, PendingSpellCast* cast, const SpellRec* spell) {
++    spellfx::OnPrecastEnd(unit->m_obj->m_guid.m_guid, cast->m_data.m_castCount, spellfx::EndReason::Interrupted);   // SpellFx: no effect if a go already ended it
++
+     unit->ClearCastingSpell(unit->m_castSpellId, unit->m_unit->m_unitChannelSpell == 0, true);
+     unit->ClearEffectKit(cast->m_data.m_spellId, 4, 0, 0, 0);
+ 
+@@ -1001,6 +1004,22 @@
+         SpellVisualsHandleCastStart(unit, &cast->m_data, spell);
+     }
+ 
++    // SpellFx: every cast with a cast time, whether or not a cast bar shows
++    if (castTime > 0 && !hidden) {
++        float dest[3] = { 0.0f, 0.0f, 0.0f };
++        const bool hasDest = (cast->m_data.m_targetFlags & 0x40) != 0;
++
++        if (hasDest) {
++            const C3Vector location = cast->m_data.GetDestLocation();
++            dest[0] = location.x;
++            dest[1] = location.y;
++            dest[2] = location.z;
++        }
++
++        spellfx::OnPrecastStart(unit->m_obj->m_guid.m_guid, cast->m_data.m_spellId, cast->m_data.m_castCount, cast->m_data.m_objectTarget.m_guid,
++                                hasDest ? dest : nullptr, castTime);
++    }
++
+     if (castTime > 0) {
+         bool showCastBar = true;
+ 
+@@ -1324,6 +1343,9 @@
+         }
+     }
+ 
++    // SpellFx: 187 is the reason the spell-go handler passes
++    spellfx::OnPrecastEnd(unit->m_obj->m_guid.m_guid, cast->m_data.m_castCount, reason == 187 ? spellfx::EndReason::Finished : spellfx::EndReason::Interrupted);
++
+     uint8_t castCount = unit->m_castCount;
+ 
+     if (cast->m_data.m_castCount == castCount && cast->m_data.m_spellId == unit->m_castSpellId) {
+@@ -1965,6 +1987,8 @@
+     CGUnit_C* unit = static_cast<CGUnit_C*>(ClntObjMgrObjectPtr(caster, TYPEMASK_UNIT, __FILE__, __LINE__));
+ 
+     if (!this->HasValidTransports()) {
++        spellfx::OnPrecastEnd(caster.m_guid, this->m_data.m_castCount, spellfx::EndReason::Finished);   // SpellFx: this path skips HandleSpellFailedOrGo
++
+         if (!(this->m_data.m_castFlags & 0x1) && unit) {
+             FinishPendingSpellCast(this, &spell, unit);
+         } else {
+@@ -2001,6 +2025,57 @@
+         HandleSpellFailedOrGo(unit, this, &spell, 187);
+     }
+ 
++    // SpellFx: the spell goes off. Independent of the native visual, so a spell without one still reports.
++    {
++        uint64_t hitGuids[256];
++        uint64_t missGuids[256];
++
++        for (uint32_t i = 0; i < hitCount; i++) {
++            hitGuids[i] = hits.m_data[i].m_guid;
++        }
++
++        for (uint32_t i = 0; i < missCount; i++) {
++            missGuids[i] = misses.m_data[i].m_guid;
++        }
++
++        spellfx::Context context;
++        context.spellId = spellId;
++        context.caster = caster.m_guid;
++        context.target = this->m_data.m_objectTarget.m_guid;
++
++        if (this->m_data.m_targetFlags & 0x40) {
++            const C3Vector location = this->m_data.GetDestLocation();
++            context.hasPosition = true;
++            context.position[0] = location.x;
++            context.position[1] = location.y;
++            context.position[2] = location.z;
++        }
++
++        context.hits = hitGuids;
++        context.hitCount = hitCount;
++        context.misses = missGuids;
++        context.missCount = missCount;
++        spellfx::OnCast(context);
++
++        // no flight time: the impact is now (spells with a speed report it when the missile arrives)
++        if (spell.m_speed <= 0.0f) {
++            context.hits = nullptr;
++            context.hitCount = 0;
++            context.misses = nullptr;
++            context.missCount = 0;
++
++            for (uint32_t i = 0; i < hitCount; i++) {
++                context.target = hitGuids[i];
++                spellfx::OnImpact(context);
++            }
++
++            if (!hitCount && context.hasPosition) {
++                context.target = 0;
++                spellfx::OnImpact(context);
++            }
++        }
++    }
++
+     uint32_t arrival = now;
+     C3Vector destLocation = this->m_data.GetDestLocation();
+ 
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -0,0 +1,88 @@
++# Spell FX hooks
++
++The client reports the moments of a spell's life as events, numbered as retail's `SpellVisualEvent.StartEvent / EndEvent`. The hooks only report.
++They draw nothing and change no native behaviour; the native visuals still play.
++
++## Files
++
++| File | What it is |
++|---|---|
++| `SpellFxHub.h` | Events, context, start/end pairing, listeners. No engine headers. |
++| `SpellFxHooks.h/.cpp` | The functions the client calls, `Subscribe`, and the log listener. |
++| `Tools/WxlModuleTest/run_spellfx_tests.sh` | Tests the hub off the client. |
++
++## Listening
++
++```cpp
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
++
++static void OnSpellFx(spellfx::Event event, const spellfx::Context& c, void*) { /* ... */ }
++
++spellfx::Subscribe(&OnSpellFx, nullptr);   // once, at start-up
++```
++
++Main thread only. There is no unsubscribe. These are native C++ hooks, not part of the DLL module API.
++
++## Guarantees
++
++* Every Start is followed by one End with the same `instance` and the same stored context, plus a `reason`.
++  Keep what you create in a map keyed by `instance`, and remove it on the End.
++* `Cast` and `Impact` have no End.
++* A repeat of a running Start (same spell) is ignored. Another spell in the same place (an aura slot) ends the old one as `Replaced`.
++* A listener gets only events that happen after it subscribes.
++
++## Events
++
++| No. | Event | Raised from | `caster` / `target` | Notes |
++|---|---|---|---|---|
++| 1 | PrecastStart | `StartSpellCastVisuals` | caster / cast target | Only casts with a cast time. `durationMs`, `position` for a ground target. |
++| 2 | PrecastEnd | `HandleSpellFailedOrGo`, `ClearSpellCastState` | as Start | `Finished` or `Interrupted`. |
++| 3 | Cast | `PendingSpellCast::OnSpellGo` | caster / cast target | `hits`, `misses` (valid during the callback). Includes triggered spells. |
++| 4 | TravelStart | `CMissile::FireMissiles` | caster / missile target | One per missile; `missileIndex`, launch `position`. |
++| 5 | TravelEnd | `CMissile::ReachedTarget`, `DeleteSelf` | as Start | `Finished`, or `Removed`. A bounce starts a new one. |
++| 6 | Impact | `ReachedTarget`; `OnSpellGo` if speed is 0 | caster / unit hit (0 = a place) | One per missile, or per unit hit. |
++| 7 | AuraStart | `CGUnit_C::AddAuraEffect` | aura's creator / holder | One per aura slot. |
++| 8 | AuraEnd | `CGUnit_C::RemoveAuraEffect` | as Start | |
++| 9 | AreaStart | `CGDynamicObject_C::PostInit`, `Reenable` | caster / none | `position`. |
++| 10 | AreaEnd | `CGDynamicObject_C::Disable` | as Start | |
++| 11 | ChannelStart | `CGUnit_C::OnChannelSpellChanged` | caster / channel object | |
++| 12 | ChannelEnd | same | as Start | |
++
++Clean-up: unit death ends its precast and channel (`Interrupted`); a unit leaving view ends everything it owns (`Removed`);
++leaving the world ends everything (`WorldLeave`). Missiles end by themselves.
++
++Retail 13 ("one shot") is an end value in the data, not a moment: the dispatcher handles it. 14 to 24 are unknown and not raised.
++
++## Known limits
++
++* **Missiles come from the native visual.** A spell with a speed but no native missile raises no TravelStart, TravelEnd or Impact.
++  Your sidecar system needs a native missile on such spells, or must launch its own later.
++* A channel's target is the one at the start; a later change of channel object is not reported.
++* A unit that comes into view already channelling or casting may not raise a Start.
++* For other units the client may not report a cast that stopped. Give precast effects a time limit from `durationMs` too.
++* A cast pushback raises nothing; `durationMs` is the original cast time.
++* A spell reflected back to its caster raises no extra Impact for an instant spell.
++
++## Log
++
++`WXLSetup.ini`:
++
++```ini
++[Log]
++Enabled=1
++[SpellFx]
++Log=1
++```
++
++Category `SPELLFX`: `number name spell inst caster target reason hits missile`.
++
++## In-game check
++
++| Do | Expect |
++|---|---|
++| Cast a spell with a cast time and a projectile | 1, 2 (reason 1), 3, 4, 5, 6 |
++| Move during the cast | 1, 2 (reason 2), nothing else |
++| Instant buff, then cancel it | 3, 6, 7, then 8 |
++| Channel, then interrupt it | 11, then 12 |
++| Persistent ground spell (Blizzard, Consecration) | 9, then 10 |
++| Teleport while buffed | End events with reason 5 |
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.cpp
+@@ -0,0 +1,99 @@
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
++
++#include "Engine/Source/WXL/Ini.h"
++#include "Engine/Source/WXL/Log.h"
++
++namespace spellfx
++{
++    namespace
++    {
++        // [SpellFx] Log=1 (with [Log] Enabled=1) writes every event to WXL.log under SPELLFX.
++        void LogEvent(Event event, const Context& c, void*)
++        {
++            if (!wxl::ini::GetBool("SpellFx", "Log", false)) return;
++            static const char* const names[] = { "", "PrecastStart", "PrecastEnd", "Cast", "TravelStart", "TravelEnd", "Impact",
++                                                 "AuraStart", "AuraEnd", "AreaStart", "AreaEnd", "ChannelStart", "ChannelEnd" };
++            wxl::LogCat("SPELLFX", "%u %s spell %u inst %llu caster %llx target %llx reason %u hits %u missile %u",
++                        static_cast<uint32_t>(event), names[static_cast<uint32_t>(event)], c.spellId,
++                        static_cast<unsigned long long>(c.instance), static_cast<unsigned long long>(c.caster),
++                        static_cast<unsigned long long>(c.target), static_cast<uint32_t>(c.reason), c.hitCount, c.missileIndex);
++        }
++
++        Hub& TheHub()
++        {
++            static Hub hub;
++            static const bool logged = (hub.Subscribe(&LogEvent, nullptr), true);
++            (void)logged;
++            return hub;
++        }
++
++        void SetPosition(Context& c, const float* p)
++        {
++            if (!p) return;
++            c.hasPosition = true;
++            for (int i = 0; i < 3; ++i) c.position[i] = p[i];
++        }
++
++        uint64_t MissileSlot(const void* missile) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(missile)); }
++    }
++
++    void Subscribe(Listener fn, void* user) { TheHub().Subscribe(fn, user); }
++
++    void OnPrecastStart(uint64_t caster, uint32_t spellId, uint32_t castCount, uint64_t target, const float* position, uint32_t castTimeMs)
++    {
++        Context c;
++        c.spellId = spellId; c.caster = caster; c.target = target; c.durationMs = castTimeMs;
++        SetPosition(c, position);
++        TheHub().Begin(Phase::Precast, caster, 0, castCount + 1u, c);     // +1: a token of 0 means "any" in End
++    }
++
++    void OnPrecastEnd(uint64_t caster, uint32_t castCount, EndReason reason) { TheHub().End(Phase::Precast, caster, 0, reason, castCount + 1u); }
++    void OnCast(const Context& context) { TheHub().Emit(Event::Cast, context); }
++    void OnImpact(const Context& context) { TheHub().Emit(Event::Impact, context); }
++
++    void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, const float* position)
++    {
++        Context c;
++        c.spellId = spellId; c.caster = caster; c.target = target; c.missileIndex = missileIndex;
++        SetPosition(c, position);
++        TheHub().Begin(Phase::Travel, 0, MissileSlot(missile), 0, c);
++    }
++
++    bool OnTravelEnd(const void* missile, EndReason reason) { return TheHub().End(Phase::Travel, 0, MissileSlot(missile), reason); }
++
++    void OnAuraStart(uint64_t unit, uint32_t slot, uint32_t spellId, uint64_t caster)
++    {
++        Context c;
++        c.spellId = spellId; c.caster = caster; c.target = unit;
++        TheHub().Begin(Phase::Aura, unit, slot, 0, c);
++    }
++
++    void OnAuraEnd(uint64_t unit, uint32_t slot) { TheHub().End(Phase::Aura, unit, slot, EndReason::Finished); }
++
++    void OnAreaStart(uint64_t object, uint64_t caster, uint32_t spellId, const float* position)
++    {
++        Context c;
++        c.spellId = spellId; c.caster = caster;
++        SetPosition(c, position);
++        TheHub().Begin(Phase::Area, object, 0, 0, c);
++    }
++
++    void OnAreaEnd(uint64_t object) { TheHub().End(Phase::Area, object, 0, EndReason::Finished); }
++
++    void OnChannel(uint64_t caster, uint32_t spellId, uint64_t target)
++    {
++        if (!spellId) { TheHub().End(Phase::Channel, caster, 0, EndReason::Finished); return; }
++        Context c;
++        c.spellId = spellId; c.caster = caster; c.target = target;
++        TheHub().Begin(Phase::Channel, caster, 0, 0, c);
++    }
++
++    void OnUnitDeath(uint64_t unit)
++    {
++        TheHub().End(Phase::Precast, unit, 0, EndReason::Interrupted);
++        TheHub().End(Phase::Channel, unit, 0, EndReason::Interrupted);
++    }
++
++    void OnUnitGone(uint64_t unit) { TheHub().EndOwner(unit, EndReason::Removed); }
++    void OnWorldLeave() { TheHub().EndAll(EndReason::WorldLeave); }
++}
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h
+@@ -0,0 +1,26 @@
++// Spell FX hooks: what the client calls, and how to listen. See README.md. Main thread only.
++#pragma once
++
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h"
++
++namespace spellfx
++{
++    /// Adds a listener for every event, for the life of the process.
++    void Subscribe(Listener fn, void* user);
++
++    // ---- called by the client; nothing else should call these ----
++    void OnPrecastStart(uint64_t caster, uint32_t spellId, uint32_t castCount, uint64_t target, const float* position, uint32_t castTimeMs);
++    void OnPrecastEnd(uint64_t caster, uint32_t castCount, EndReason reason);
++    void OnCast(const Context& context);
++    void OnImpact(const Context& context);
++    void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, const float* position);
++    bool OnTravelEnd(const void* missile, EndReason reason);      // false: that missile was not travelling
++    void OnAuraStart(uint64_t unit, uint32_t slot, uint32_t spellId, uint64_t caster);
++    void OnAuraEnd(uint64_t unit, uint32_t slot);
++    void OnAreaStart(uint64_t object, uint64_t caster, uint32_t spellId, const float* position);
++    void OnAreaEnd(uint64_t object);
++    void OnChannel(uint64_t caster, uint32_t spellId, uint64_t target);   // spellId 0 = the unit channels nothing
++    void OnUnitDeath(uint64_t unit);
++    void OnUnitGone(uint64_t unit);
++    void OnWorldLeave();
++}
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h
+@@ -0,0 +1,149 @@
++// Spell FX hooks: the event hub. No engine headers, so it is tested on its own (Tools/WxlModuleTest/spellfx_hub_test.cpp).
++// Every Start it sends is followed by exactly one End with the same instance id. See README.md.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <tuple>
++#include <vector>
++
++namespace spellfx
++{
++    // The numbers are retail's SpellVisualEvent StartEvent / EndEvent values.
++    enum class Event : uint32_t
++    {
++        PrecastStart = 1, PrecastEnd = 2,
++        Cast = 3,
++        TravelStart = 4, TravelEnd = 5,
++        Impact = 6,
++        AuraStart = 7, AuraEnd = 8,
++        AreaStart = 9, AreaEnd = 10,
++        ChannelStart = 11, ChannelEnd = 12,
++    };
++
++    enum class EndReason : uint32_t { None, Finished, Interrupted, Replaced, Removed, WorldLeave };
++
++    enum class Phase : uint32_t { Precast, Travel, Aura, Area, Channel };
++
++    struct Context
++    {
++        uint32_t  spellId = 0;
++        uint64_t  caster = 0;          // unit (or game object) that cast it; 0 = unknown
++        uint64_t  target = 0;          // the one unit this event is about; 0 = none
++        bool      hasPosition = false;
++        float     position[3] = { 0.0f, 0.0f, 0.0f };
++        uint32_t  durationMs = 0;      // PrecastStart only: the cast time
++        uint32_t  missileIndex = 0;    // Travel and missile Impact
++        // Cast only. Valid during the callback: copy what must be kept.
++        const uint64_t* hits = nullptr;
++        uint32_t        hitCount = 0;
++        const uint64_t* misses = nullptr;
++        uint32_t        missCount = 0;
++        // Filled by the hub
++        uint64_t  instance = 0;        // the same on a Start and its End; unique for Cast and Impact
++        EndReason reason = EndReason::None;
++    };
++
++    using Listener = void (*)(Event event, const Context& context, void* user);
++
++    class Hub
++    {
++    public:
++        void Subscribe(Listener fn, void* user) { if (fn) m_listeners.push_back({ fn, user }); }
++
++        // A moment with no end (Cast, Impact).
++        void Emit(Event event, Context c)
++        {
++            c.instance = ++m_next;
++            Send(event, c);
++        }
++
++        // Starts the instance at (phase, owner, slot). The same spell and token again is ignored; anything else
++        // there is ended first (Replaced).
++        void Begin(Phase phase, uint64_t owner, uint64_t slot, uint32_t token, Context c)
++        {
++            const Key key{ static_cast<uint32_t>(phase), owner, slot };
++            auto it = m_active.find(key);
++            if (it != m_active.end())
++            {
++                if (it->second.context.spellId == c.spellId && it->second.token == token) return;
++                Finish(it, EndReason::Replaced);
++            }
++            c.instance = ++m_next;
++            m_active[key] = { token, c };     // stored before the listeners run, so they may call back in
++            Send(StartOf(phase), c);
++        }
++
++        // Ends it, if it runs. `token` 0 ends whatever is there; another value only the instance that has it.
++        bool End(Phase phase, uint64_t owner, uint64_t slot, EndReason reason, uint32_t token = 0)
++        {
++            auto it = m_active.find(Key{ static_cast<uint32_t>(phase), owner, slot });
++            if (it == m_active.end() || (token && it->second.token != token)) return false;
++            Finish(it, reason);
++            return true;
++        }
++
++        // Everything a unit (or area object) owns. Missiles have no owner here: they end on their own.
++        void EndOwner(uint64_t owner, EndReason reason)
++        {
++            if (!owner) return;
++            std::vector<Key> keys;
++            for (const auto& kv : m_active) if (std::get<1>(kv.first) == owner) keys.push_back(kv.first);
++            EndKeys(keys, reason);
++        }
++
++        void EndAll(EndReason reason)
++        {
++            std::vector<Key> keys;
++            for (const auto& kv : m_active) keys.push_back(kv.first);
++            EndKeys(keys, reason);
++        }
++
++        size_t ActiveCount() const { return m_active.size(); }
++
++    private:
++        using Key = std::tuple<uint32_t, uint64_t, uint64_t>;
++        struct Active { uint32_t token; Context context; };
++        struct Sub { Listener fn; void* user; };
++
++        static Event StartOf(Phase p)
++        {
++            switch (p)
++            {
++                case Phase::Precast: return Event::PrecastStart;
++                case Phase::Travel:  return Event::TravelStart;
++                case Phase::Aura:    return Event::AuraStart;
++                case Phase::Area:    return Event::AreaStart;
++                default:             return Event::ChannelStart;
++            }
++        }
++
++        void Finish(std::map<Key, Active>::iterator it, EndReason reason)
++        {
++            const Event end = static_cast<Event>(static_cast<uint32_t>(StartOf(static_cast<Phase>(std::get<0>(it->first)))) + 1);
++            Context c = it->second.context;
++            c.reason = reason;
++            m_active.erase(it);
++            Send(end, c);
++        }
++
++        void EndKeys(const std::vector<Key>& keys, EndReason reason)
++        {
++            for (const Key& k : keys)
++            {
++                auto it = m_active.find(k);       // a listener may have ended it already
++                if (it != m_active.end()) Finish(it, reason);
++            }
++        }
++
++        void Send(Event event, const Context& c)
++        {
++            for (size_t i = 0; i < m_listeners.size(); ++i) m_listeners[i].fn(event, c, m_listeners[i].user);
++        }
++
++        std::map<Key, Active> m_active;
++        std::vector<Sub>      m_listeners;
++        uint64_t              m_next = 0;
++    };
++}
+--- a/WoW/Source/Magic/MagicClient/SpellVisuals.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellVisuals.cpp
+@@ -1,3 +1,4 @@
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
+ #include "SpellVisuals.h"
+ #include "Engine/Source/WXLApi/SpellVisualRender.h"
+ #include <new>
+@@ -297,6 +298,7 @@
+ // VERIFY: 1702458f manual
+ // OFFSET: 0x007FC9F0
+ void SpellVisualsClear() {
++    spellfx::OnWorldLeave();   // SpellFx
+     wxl::api::spellvisualhost::Reset();   // WXL: the effects are going away with the world: the spell visual extra module forgets them
+     s_lightningObjects.Clear();
+ 
+--- /dev/null
++++ b/Tools/WxlModuleTest/spellfx_hub_test.cpp
+@@ -0,0 +1,37 @@
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h"
++#include <cassert>
++#include <cstdio>
++#include <vector>
++using namespace spellfx;
++
++struct Seen { Event e; uint64_t inst; EndReason r; };
++static void Record(Event e, const Context& c, void* u) { static_cast<std::vector<Seen>*>(u)->push_back({ e, c.instance, c.reason }); }
++
++int main()
++{
++    Hub hub; std::vector<Seen> s; hub.Subscribe(&Record, &s);
++    Context c; c.spellId = 133; c.caster = 7;
++
++    hub.Begin(Phase::Precast, 7, 0, 2, c);
++    hub.Begin(Phase::Precast, 7, 0, 2, c);                                   // duplicate: ignored
++    assert(s.size() == 1 && s[0].e == Event::PrecastStart);
++    assert(!hub.End(Phase::Precast, 7, 0, EndReason::Finished, 9));          // another cast's end: ignored
++    assert(hub.End(Phase::Precast, 7, 0, EndReason::Interrupted, 2));
++    assert(!hub.End(Phase::Precast, 7, 0, EndReason::Finished, 2));          // ends once
++    assert(s.size() == 2 && s[1].e == Event::PrecastEnd && s[1].inst == s[0].inst && s[1].r == EndReason::Interrupted);
++
++    s.clear();
++    hub.Begin(Phase::Aura, 7, 3, 0, c);
++    c.spellId = 116; hub.Begin(Phase::Aura, 7, 3, 0, c);                     // slot reused
++    assert(s.size() == 3 && s[1].e == Event::AuraEnd && s[1].r == EndReason::Replaced && s[2].e == Event::AuraStart);
++
++    s.clear();
++    hub.Begin(Phase::Channel, 7, 0, 0, c);
++    hub.Begin(Phase::Travel, 0, 1234, 0, c);
++    hub.EndOwner(7, EndReason::Removed);                                     // aura and channel, not the missile
++    assert(s.size() == 4 && hub.ActiveCount() == 1);
++    hub.EndAll(EndReason::WorldLeave);
++    assert(s.back().e == Event::TravelEnd && hub.ActiveCount() == 0);
++
++    std::puts("spellfx hub: ok");
++}
+--- /dev/null
++++ b/Tools/WxlModuleTest/run_spellfx_tests.sh
+@@ -0,0 +1,5 @@
++#!/bin/sh
++set -e
++cd "$(dirname "$0")/../.."
++g++ -std=c++17 -Wall -Wextra -I. Tools/WxlModuleTest/spellfx_hub_test.cpp -o /tmp/spellfx_hub_test
++/tmp/spellfx_hub_test

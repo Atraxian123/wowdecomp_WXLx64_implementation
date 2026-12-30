@@ -1,0 +1,65 @@
+--- a/WoW/Source/Magic/MagicClient/Spell_C.cpp
++++ b/WoW/Source/Magic/MagicClient/Spell_C.cpp
+@@ -1004,22 +1004,6 @@
+         SpellVisualsHandleCastStart(unit, &cast->m_data, spell);
+     }
+ 
+-    // SpellFx: every cast with a cast time, whether or not a cast bar shows
+-    if (castTime > 0 && !hidden) {
+-        float dest[3] = { 0.0f, 0.0f, 0.0f };
+-        const bool hasDest = (cast->m_data.m_targetFlags & 0x40) != 0;
+-
+-        if (hasDest) {
+-            const C3Vector location = cast->m_data.GetDestLocation();
+-            dest[0] = location.x;
+-            dest[1] = location.y;
+-            dest[2] = location.z;
+-        }
+-
+-        spellfx::OnPrecastStart(unit->m_obj->m_guid.m_guid, cast->m_data.m_spellId, cast->m_data.m_castCount, cast->m_data.m_objectTarget.m_guid,
+-                                hasDest ? dest : nullptr, castTime);
+-    }
+-
+     if (castTime > 0) {
+         bool showCastBar = true;
+ 
+@@ -1045,6 +1029,23 @@
+         }
+     }
+ 
++    // SpellFx: every cast with a cast time, whether or not a cast bar shows. After the block above, whose
++    // ClearSpellCastState would otherwise end the precast as soon as it began
++    if (castTime > 0 && !hidden) {
++        float dest[3] = { 0.0f, 0.0f, 0.0f };
++        const bool hasDest = (cast->m_data.m_targetFlags & 0x40) != 0;
++
++        if (hasDest) {
++            const C3Vector location = cast->m_data.GetDestLocation();
++            dest[0] = location.x;
++            dest[1] = location.y;
++            dest[2] = location.z;
++        }
++
++        spellfx::OnPrecastStart(unit->m_obj->m_guid.m_guid, cast->m_data.m_spellId, cast->m_data.m_castCount, cast->m_data.m_objectTarget.m_guid,
++                                hasDest ? dest : nullptr, castTime);
++    }
++
+     if ((cast->m_data.m_caster == ClntObjMgrGetActivePlayer() || cast->IsCharmedUnitCast()) && cast->m_data.m_castCount) {
+         CGSpellBook::UpdateSelection();
+     }
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.cpp
+@@ -13,10 +13,11 @@
+             if (!wxl::ini::GetBool("SpellFx", "Log", false)) return;
+             static const char* const names[] = { "", "PrecastStart", "PrecastEnd", "Cast", "TravelStart", "TravelEnd", "Impact",
+                                                  "AuraStart", "AuraEnd", "AreaStart", "AreaEnd", "ChannelStart", "ChannelEnd" };
+-            wxl::LogCat("SPELLFX", "%u %s spell %u inst %llu caster %llx target %llx reason %u hits %u missile %u",
++            wxl::LogCat("SPELLFX", "%u %s spell %u inst %llu caster %llx target %llx reason %u hits %u missile %u pos %d %.1f %.1f %.1f",
+                         static_cast<uint32_t>(event), names[static_cast<uint32_t>(event)], c.spellId,
+                         static_cast<unsigned long long>(c.instance), static_cast<unsigned long long>(c.caster),
+-                        static_cast<unsigned long long>(c.target), static_cast<uint32_t>(c.reason), c.hitCount, c.missileIndex);
++                        static_cast<unsigned long long>(c.target), static_cast<uint32_t>(c.reason), c.hitCount, c.missileIndex,
++                        c.hasPosition ? 1 : 0, c.position[0], c.position[1], c.position[2]);
+         }
+ 
+         Hub& TheHub()

@@ -1,3 +1,4 @@
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
 #include "Engine/Source/WXLApi/SpellAreaRender.h"
 #include "Engine/Source/WXLApi/SpellVisualRender.h"
 #include "Spell_C.h"
@@ -855,6 +856,8 @@ bool PendingSpellCast::IsCharmedUnitCast() const {
 // VERIFY: 03fbbea4 auto
 // OFFSET: 0x007FEC00
 void ClearSpellCastState(CGUnit_C* unit, PendingSpellCast* cast, const SpellRec* spell) {
+    spellfx::OnPrecastEnd(unit->m_obj->m_guid.m_guid, cast->m_data.m_castCount, spellfx::EndReason::Interrupted);   // SpellFx: no effect if a go already ended it
+
     unit->ClearCastingSpell(unit->m_castSpellId, unit->m_unit->m_unitChannelSpell == 0, true);
     unit->ClearEffectKit(cast->m_data.m_spellId, 4, 0, 0, 0);
 
@@ -1024,6 +1027,23 @@ void StartSpellCastVisuals(CGUnit_C* unit, PendingSpellCast* cast, const SpellRe
             unit->SetUICastingSpell(cast->m_data.m_spellId, cast->m_data.m_objectTarget, castTime);
             Script_SendUnitSpellSignal(unit->m_obj->m_guid, cast->m_data.m_castCount, spell, 324);
         }
+    }
+
+    // SpellFx: every cast with a cast time, whether or not a cast bar shows. After the block above, whose
+    // ClearSpellCastState would otherwise end the precast as soon as it began
+    if (castTime > 0 && !hidden) {
+        float dest[3] = { 0.0f, 0.0f, 0.0f };
+        const bool hasDest = (cast->m_data.m_targetFlags & 0x40) != 0;
+
+        if (hasDest) {
+            const C3Vector location = cast->m_data.GetDestLocation();
+            dest[0] = location.x;
+            dest[1] = location.y;
+            dest[2] = location.z;
+        }
+
+        spellfx::OnPrecastStart(unit->m_obj->m_guid.m_guid, cast->m_data.m_spellId, cast->m_data.m_castCount, cast->m_data.m_objectTarget.m_guid,
+                                hasDest ? dest : nullptr, castTime);
     }
 
     if ((cast->m_data.m_caster == ClntObjMgrGetActivePlayer() || cast->IsCharmedUnitCast()) && cast->m_data.m_castCount) {
@@ -1323,6 +1343,9 @@ void HandleSpellFailedOrGo(CGUnit_C* unit, PendingSpellCast* cast, const SpellRe
             }
         }
     }
+
+    // SpellFx: 187 is the reason the spell-go handler passes
+    spellfx::OnPrecastEnd(unit->m_obj->m_guid.m_guid, cast->m_data.m_castCount, reason == 187 ? spellfx::EndReason::Finished : spellfx::EndReason::Interrupted);
 
     uint8_t castCount = unit->m_castCount;
 
@@ -1965,6 +1988,8 @@ void PendingSpellCast::OnSpellGo(CDataStore* msg) {
     CGUnit_C* unit = static_cast<CGUnit_C*>(ClntObjMgrObjectPtr(caster, TYPEMASK_UNIT, __FILE__, __LINE__));
 
     if (!this->HasValidTransports()) {
+        spellfx::OnPrecastEnd(caster.m_guid, this->m_data.m_castCount, spellfx::EndReason::Finished);   // SpellFx: this path skips HandleSpellFailedOrGo
+
         if (!(this->m_data.m_castFlags & 0x1) && unit) {
             FinishPendingSpellCast(this, &spell, unit);
         } else {
@@ -1999,6 +2024,58 @@ void PendingSpellCast::OnSpellGo(CDataStore* msg) {
     if (!hidden) {
         s_lastFailedSpellId = 0;
         HandleSpellFailedOrGo(unit, this, &spell, 187);
+    }
+
+    // SpellFx: the spell goes off. Independent of the native visual, so a spell without one still reports.
+    {
+        uint64_t hitGuids[256];
+        uint64_t missGuids[256];
+
+        for (uint32_t i = 0; i < hitCount; i++) {
+            hitGuids[i] = hits.m_data[i].m_guid;
+        }
+
+        for (uint32_t i = 0; i < missCount; i++) {
+            missGuids[i] = misses.m_data[i].m_guid;
+        }
+
+        spellfx::Context context;
+        context.spellId = spellId;
+        context.caster = caster.m_guid;
+        context.target = this->m_data.m_objectTarget.m_guid;
+
+        if (this->m_data.m_targetFlags & 0x40) {
+            const C3Vector location = this->m_data.GetDestLocation();
+            context.hasPosition = true;
+            context.position[0] = location.x;
+            context.position[1] = location.y;
+            context.position[2] = location.z;
+        }
+
+        context.hits = hitGuids;
+        context.hitCount = hitCount;
+        context.misses = missGuids;
+        context.missCount = missCount;
+        spellfx::OnCast(context);
+
+        // no flight time: the impact is now (spells with a speed report it when the missile arrives)
+        if (spell.m_speed <= 0.0f) {
+            context.hits = nullptr;
+            context.hitCount = 0;
+            context.misses = nullptr;
+            context.missCount = 0;
+
+            for (uint32_t i = 0; i < hitCount; i++) {
+                context.target = hitGuids[i];
+                spellfx::OnImpact(context);
+                spellfx::OnAreaHit(context);
+            }
+
+            if (!hitCount && context.hasPosition) {
+                context.target = 0;
+                spellfx::OnImpact(context);
+            }
+        }
     }
 
     uint32_t arrival = now;

@@ -1,0 +1,219 @@
+--- a/WoW/Source/Magic/MagicClient/Spell_C.cpp
++++ b/WoW/Source/Magic/MagicClient/Spell_C.cpp
+@@ -2068,6 +2068,7 @@
+             for (uint32_t i = 0; i < hitCount; i++) {
+                 context.target = hitGuids[i];
+                 spellfx::OnImpact(context);
++                spellfx::OnAreaHit(context);
+             }
+ 
+             if (!hitCount && context.hasPosition) {
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h
+@@ -20,11 +20,15 @@
+         AuraStart = 7, AuraEnd = 8,
+         AreaStart = 9, AreaEnd = 10,
+         ChannelStart = 11, ChannelEnd = 12,
++        OneShot = 13,                      // reserved: not raised
++        // Our own meanings (retail's 14 to 17 are unknown)
++        AreaHitStart = 14, AreaHitEnd = 15,         // a unit is hit by an instant area effect
++        AreaAffectStart = 16, AreaAffectEnd = 17,   // a unit is inside a lasting area effect
+     };
+ 
+     enum class EndReason : uint32_t { None, Finished, Interrupted, Replaced, Removed, WorldLeave };
+ 
+-    enum class Phase : uint32_t { Precast, Travel, Aura, Area, Channel };
++    enum class Phase : uint32_t { Precast, Travel, Aura, Area, Channel, AreaAffect };
+ 
+     struct Context
+     {
+@@ -59,6 +63,15 @@
+             Send(event, c);
+         }
+ 
++        // A start with its end right behind it, both with one instance id (AreaHit).
++        void Pulse(Event start, Event end, Context c)
++        {
++            c.instance = ++m_next;
++            Send(start, c);
++            c.reason = EndReason::Finished;
++            Send(end, c);
++        }
++
+         // Starts the instance at (phase, owner, slot). The same spell and token again is ignored; anything else
+         // there is ended first (Replaced).
+         void Begin(Phase phase, uint64_t owner, uint64_t slot, uint32_t token, Context c)
+@@ -115,6 +128,7 @@
+                 case Phase::Travel:  return Event::TravelStart;
+                 case Phase::Aura:    return Event::AuraStart;
+                 case Phase::Area:    return Event::AreaStart;
++                case Phase::AreaAffect: return Event::AreaAffectStart;
+                 default:             return Event::ChannelStart;
+             }
+         }
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h
+@@ -13,6 +13,7 @@
+     void OnPrecastEnd(uint64_t caster, uint32_t castCount, EndReason reason);
+     void OnCast(const Context& context);
+     void OnImpact(const Context& context);
++    void OnAreaHit(const Context& context);      // a unit hit by an instant spell; raises 14 and 15 if it is an area spell
+     void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, const float* position);
+     bool OnTravelEnd(const void* missile, EndReason reason);      // false: that missile was not travelling
+     void OnAuraStart(uint64_t unit, uint32_t slot, uint32_t spellId, uint64_t caster);
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.cpp
+@@ -2,6 +2,11 @@
+ 
+ #include "Engine/Source/WXL/Ini.h"
+ #include "Engine/Source/WXL/Log.h"
++#include "WoW/Source/DB/DBClient/DBClient.h"
++#include "WoW/Source/DB/Rec/SpellRec.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxArea.h"
++
++#include <cstring>
+ 
+ namespace spellfx
+ {
+@@ -12,7 +17,8 @@
+         {
+             if (!wxl::ini::GetBool("SpellFx", "Log", false)) return;
+             static const char* const names[] = { "", "PrecastStart", "PrecastEnd", "Cast", "TravelStart", "TravelEnd", "Impact",
+-                                                 "AuraStart", "AuraEnd", "AreaStart", "AreaEnd", "ChannelStart", "ChannelEnd" };
++                                                 "AuraStart", "AuraEnd", "AreaStart", "AreaEnd", "ChannelStart", "ChannelEnd",
++                                                 "OneShot", "AreaHitStart", "AreaHitEnd", "AreaAffectStart", "AreaAffectEnd" };
+             wxl::LogCat("SPELLFX", "%u %s spell %u inst %llu caster %llx target %llx reason %u hits %u missile %u pos %d %.1f %.1f %.1f",
+                         static_cast<uint32_t>(event), names[static_cast<uint32_t>(event)], c.spellId,
+                         static_cast<unsigned long long>(c.instance), static_cast<unsigned long long>(c.caster),
+@@ -35,6 +41,12 @@
+             for (int i = 0; i < 3; ++i) c.position[i] = p[i];
+         }
+ 
++        bool GetSpell(uint32_t spellId, SpellRec& spell)
++        {
++            memset(&spell, 0, sizeof(spell));
++            return g_spellDB.GetRecord(static_cast<int32_t>(spellId), &spell) != 0;
++        }
++
+         uint64_t MissileSlot(const void* missile) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(missile)); }
+     }
+ 
+@@ -52,6 +64,13 @@
+     void OnCast(const Context& context) { TheHub().Emit(Event::Cast, context); }
+     void OnImpact(const Context& context) { TheHub().Emit(Event::Impact, context); }
+ 
++    void OnAreaHit(const Context& context)
++    {
++        SpellRec spell;
++        if (context.target && GetSpell(context.spellId, spell) && IsBurstSpell(spell.m_effect, spell.m_effectRadiusIndex))
++            TheHub().Pulse(Event::AreaHitStart, Event::AreaHitEnd, context);
++    }
++
+     void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, const float* position)
+     {
+         Context c;
+@@ -67,9 +86,17 @@
+         Context c;
+         c.spellId = spellId; c.caster = caster; c.target = unit;
+         TheHub().Begin(Phase::Aura, unit, slot, 0, c);
++
++        SpellRec spell;
++        if (GetSpell(spellId, spell) && IsZoneSpell(spell.m_effect)) TheHub().Begin(Phase::AreaAffect, unit, slot, 0, c);
++        else TheHub().End(Phase::AreaAffect, unit, slot, EndReason::Replaced);     // the slot held a zone aura before
+     }
+ 
+-    void OnAuraEnd(uint64_t unit, uint32_t slot) { TheHub().End(Phase::Aura, unit, slot, EndReason::Finished); }
++    void OnAuraEnd(uint64_t unit, uint32_t slot)
++    {
++        TheHub().End(Phase::Aura, unit, slot, EndReason::Finished);
++        TheHub().End(Phase::AreaAffect, unit, slot, EndReason::Finished);
++    }
+ 
+     void OnAreaStart(uint64_t object, uint64_t caster, uint32_t spellId, const float* position)
+     {
+--- a/WoW/Source/Magic/MagicClient/SpellFx/README.md
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -47,11 +47,26 @@
+ | 10 | AreaEnd | `CGDynamicObject_C::Disable` | as Start | |
+ | 11 | ChannelStart | `CGUnit_C::OnChannelSpellChanged` | caster / channel object | |
+ | 12 | ChannelEnd | same | as Start | |
++| 13 | OneShot | not raised | | Placeholder. |
++| 14 | AreaHitStart | `OnSpellGo` | caster / unit hit | Instant area spell (speed 0). One per unit per hit, so one per channel tick. |
++| 15 | AreaHitEnd | at once after 14 | as Start | Same `instance`. |
++| 16 | AreaAffectStart | `AddAuraEffect` | aura's creator / holder | The aura belongs to a zone spell. |
++| 17 | AreaAffectEnd | `RemoveAuraEffect` | as Start | Left the zone, or it expired. |
+ 
+ Clean-up: unit death ends its precast and channel (`Interrupted`); a unit leaving view ends everything it owns (`Removed`);
+ leaving the world ends everything (`WorldLeave`). Missiles end by themselves.
+ 
+-Retail 13 ("one shot") is an end value in the data, not a moment: the dispatcher handles it. 14 to 24 are unknown and not raised.
++### Events 14 to 17 are our own
++
++Retail's meaning for them is unknown, so these are this client's definitions. Do not copy retail rows that use 14 to 17 without checking them.
++In retail data 13 is an end value ("play once"). 18 to 24 are not raised.
++
++* **Area spell** (14): one of the spell's effects has a radius and is not a zone aura. A spell with such an effect counts for every unit it hits.
++* **Zone spell** (16): one effect is a persistent ground aura or an area aura (see `SpellFxArea.h`).
++* 15 follows 14 at once: do not stop an effect on 15, let it play out.
++* 16 comes with 7 for the same aura, under another `instance`. Use one or the other in a row, not both.
++* 16 depends on the server putting an aura on each unit in the zone. A zone that only deals damage raises 14-like hits or nothing.
++* The caster of an area aura holds it too, so also raises 16.
+ 
+ ## Known limits
+ 
+--- a/Tools/WxlModuleTest/spellfx_hub_test.cpp
++++ b/Tools/WxlModuleTest/spellfx_hub_test.cpp
+@@ -1,4 +1,5 @@
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxArea.h"
+ #include <cassert>
+ #include <cstdio>
+ #include <vector>
+@@ -33,5 +34,16 @@
+     hub.EndAll(EndReason::WorldLeave);
+     assert(s.back().e == Event::TravelEnd && hub.ActiveCount() == 0);
+ 
++    s.clear();
++    hub.Pulse(Event::AreaHitStart, Event::AreaHitEnd, c);
++    assert(s.size() == 2 && s[0].e == Event::AreaHitStart && s[1].e == Event::AreaHitEnd && s[0].inst == s[1].inst);
++    hub.Begin(Phase::AreaAffect, 7, 3, 0, c);
++    hub.EndOwner(7, EndReason::Removed);
++    assert(s.size() == 4 && s[2].e == Event::AreaAffectStart && s[3].e == Event::AreaAffectEnd);
++
++    const int32_t zone[3] = { 27, 0, 0 }, damage[3] = { 2, 0, 0 }, radius[3] = { 14, 0, 0 }, none[3] = { 0, 0, 0 };
++    assert(IsZoneSpell(zone) && !IsBurstSpell(zone, radius));
++    assert(!IsZoneSpell(damage) && IsBurstSpell(damage, radius) && !IsBurstSpell(damage, none));
++
+     std::puts("spellfx hub: ok");
+ }
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxArea.h
+@@ -0,0 +1,28 @@
++// Spell FX hooks: which spells count as area spells, from their three Spell.dbc effects. No engine headers.
++#pragma once
++
++#include <cstdint>
++
++namespace spellfx
++{
++    // Effects that leave an aura on whoever is inside a zone: the persistent ground aura (27) and the area auras
++    // (35 party, 65 raid, 119 pet, 128 friend, 129 enemy, 143 owner).
++    inline bool IsAreaAuraEffect(int32_t effect)
++    {
++        return effect == 27 || effect == 35 || effect == 65 || effect == 119 || effect == 128 || effect == 129 || effect == 143;
++    }
++
++    // Events 16 / 17: an aura of this spell means "inside its zone".
++    inline bool IsZoneSpell(const int32_t (&effect)[3])
++    {
++        return IsAreaAuraEffect(effect[0]) || IsAreaAuraEffect(effect[1]) || IsAreaAuraEffect(effect[2]);
++    }
++
++    // Events 14 / 15: some effect has a radius and is not one of the zone auras.
++    inline bool IsBurstSpell(const int32_t (&effect)[3], const int32_t (&radiusIndex)[3])
++    {
++        for (int i = 0; i < 3; ++i)
++            if (effect[i] && radiusIndex[i] && !IsAreaAuraEffect(effect[i])) return true;
++        return false;
++    }
++}

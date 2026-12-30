@@ -1,3 +1,4 @@
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
 #include "SpellVisuals.h"
 #include "Engine/Source/WXLApi/SpellVisualRender.h"
 #include <new>
@@ -297,6 +298,7 @@ void SpellVisualsInitialize() {
 // VERIFY: 1702458f manual
 // OFFSET: 0x007FC9F0
 void SpellVisualsClear() {
+    spellfx::OnWorldLeave();   // SpellFx
     wxl::api::spellvisualhost::Reset();   // WXL: the effects are going away with the world: the spell visual extra module forgets them
     s_lightningObjects.Clear();
 

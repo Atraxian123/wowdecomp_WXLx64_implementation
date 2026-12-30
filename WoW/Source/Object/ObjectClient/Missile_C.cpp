@@ -1,3 +1,4 @@
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
 #include "Missile_C.h"
 #include <cfloat>
 #include <cmath>
@@ -1104,6 +1105,8 @@ CMissile* CMissile::CopyMissile(const CMissile* source) {
 // VERIFY: f9a1bf6f auto
 // OFFSET: 0x00703730
 void CMissile::DeleteSelf() {
+    spellfx::OnTravelEnd(this, spellfx::EndReason::Removed);   // SpellFx: no effect if it already arrived
+
     if (this->m_missileCollision) {
         this->m_missileCollision->Free();
     }
@@ -1615,6 +1618,7 @@ void CMissile::HitTarget(CGUnit_C* target, const SpellRec* spell, const SpellVis
 // VERIFY: f4431d3e manual
 // OFFSET: 0x00703410
 void CMissile::ReachedTarget(CGUnit_C* target, const C3Vector* direction) {
+    const bool wxlTravelled = spellfx::OnTravelEnd(this, spellfx::EndReason::Finished);   // SpellFx
     this->m_progress = 1.0f;
     this->m_horizontalProgress = 1.0f;
     this->m_position = this->TransformPositionByTransport();
@@ -1641,6 +1645,20 @@ void CMissile::ReachedTarget(CGUnit_C* target, const C3Vector* direction) {
 
     SI2::StopSound(&this->m_missileSound, 0, 0.15000001f, 1);
     this->m_flags &= ~0x10000;
+
+    // SpellFx: a hit on a unit, or an arrival at a place
+    if (wxlTravelled && (!target || this->IsHit())) {
+        spellfx::Context context;
+        context.spellId = this->m_spellID;
+        context.caster = this->m_casterGuid.m_guid;
+        context.target = target ? target->m_obj->m_guid.m_guid : 0;
+        context.hasPosition = true;
+        context.position[0] = this->m_position.x;
+        context.position[1] = this->m_position.y;
+        context.position[2] = this->m_position.z;
+        context.missileIndex = this->m_missileIndex;
+        spellfx::OnImpact(context);
+    }
     SpellRec spell;
 
     if (g_spellDB.GetRecord(this->m_spellID, &spell)) {
@@ -2055,6 +2073,11 @@ void CMissile::FireMissiles(const C3Vector* position) {
 
     if (!this->m_targetGuid) {
         this->m_flags |= 0x20000;
+    }
+
+    {   // SpellFx: the missile is in flight (not reached when its target is already gone)
+        const float launch[3] = { position->x, position->y, position->z };
+        spellfx::OnTravelStart(this, this->m_casterGuid.m_guid, this->m_targetGuid.m_guid, this->m_spellID, this->m_missileIndex, launch);
     }
 
     this->m_progress = 0.0f;
