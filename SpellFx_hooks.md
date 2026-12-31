@@ -29,10 +29,13 @@ The dispatcher reads the CSVs, picks a visual for the spell, and plays its rows 
 | 3 | Camera shake | `SpellEffectCameraShakes.dbc` ID | | yes | not yet |
 | 5 | Sound | `SoundEntries.dbc` ID | | with `EndEvent` 0, 13, 15 | not reported per effect |
 | 6 | Animation | `AnimationData.dbc` ID | | with `EndEvent` 0, 13, 15 | not yet |
+| 7 | Shadowy | `ID` in `ShadowyEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+| 12 | Edge glow | `ID` in `EdgeGlowEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+| 16 | Gradient | `ID` in `GradientEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
 
 Also added: replacement missiles (`Missiles.csv`) and suppression of the stock visual.
 
-Not added: retail types 4, 7 to 14 and 16 to 20 (unit sounds, dissolve, edge glow, beams, decals and so on), conditions,
+Not added: retail types 4, 8 to 11, 13, 14 and 17 to 20 (unit sounds, dissolve, beams, decals and so on), conditions,
 target type 5, start and end time offsets.
 
 ### Building the client
@@ -131,7 +134,7 @@ What a kit does. Rows with the same `KitID` play together.
 | Column | Meaning | Empty |
 |---|---|---|
 | `KitID` | the kit | required |
-| `EffectType` | 1, 2, 3, 5 or 6 | required |
+| `EffectType` | 1, 2, 3, 5, 6, 7, 12 or 16 | required |
 | `Ref` | what the type points to, see "Effects added" | required (0 is valid for type 6: Stand) |
 | `Attachment` | M2 attachment, type 2 only | 19 |
 | `Scale` | multiplies the model's scale, type 2 only | 1.0 |
@@ -171,6 +174,42 @@ One `CharProc` slot of `SpellVisualKit.dbc` per row, used by type 1 rows.
 | `CharProc` | procedure number, see "Procedure (1)" | required |
 | `CharParamZero` to `CharParamThree` | its parameters | 0 |
 | `Comment` | your note; not read | |
+
+#### EdgeGlowEffects.csv, ShadowyEffects.csv, GradientEffects.csv
+
+The looks of effect types 12, 7 and 16. Colours are `0xRRGGBB` or decimal. Times are in seconds.
+
+| Column | In | Meaning | Empty |
+|---|---|---|---|
+| `ID` | all | your ID | required |
+| `ApplicationPoint` | all | which parts of the unit, see below | 0 = everything |
+| `Color` | glow, shadowy | the colour | white |
+| `ColorBottom`, `ColorTop` | gradient | the two ends of the blend | white |
+| `Intensity` | glow | brightness | 1.0 |
+| `Opacity` | shadowy, gradient | 0 to 1 | 0.5 |
+| `Power` | glow, shadowy | higher = closer to the edges | 2.0 |
+| `Bottom`, `Top` | gradient | heights of the two colours, 0 = feet, 1 = head | 0, 1 |
+| `FadeIn`, `FadeOut` | all | fade times | 0.3 |
+| `Duration` | all | how long a row that plays once stays, between the fades | 1.0 |
+
+**ApplicationPoint** is a bitmask with the ghost module's values. Add the numbers of the parts you want (decimal or `0x`).
+
+| Value | Part |
+|---|---|
+| 1 | mount |
+| 2 | body, with helm, shoulders, belt buckle and collections |
+| 4 | main-hand and two-handed weapon |
+| 8 | off-hand weapon |
+| 16 | ranged weapon |
+| 32 | shield |
+| 64 | quiver or ammo |
+| 2147483648 (`0x80000000`) | any other attached model |
+
+For example 6 is body and main hand, 44 is both hands and the shield.
+
+**Stacking.** Looks on a unit are separate passes, drawn in the order they started, each with its own fade (8 per unit at most).
+They are drawn over the solid and alpha-tested parts of the unit, its weapons and its mount. Blended parts are left alone.
+They are units-only, and a gradient cannot make parts of a model see-through.
 
 #### Conditions.csv
 

@@ -1,0 +1,4 @@
+# EffectType 16: a colour blend by model height. Bottom and Top: 0 = feet, 1 = head.
+# ApplicationPoint: parts of the unit (1 mount, 2 body, 4 main hand, 8 off hand, 16 ranged, 32 shield, 64 quiver); 0 = all.
+ID;ColorBottom;ColorTop;Bottom;Top;Opacity;FadeIn;FadeOut;Duration;ApplicationPoint
+1;0x0040FF;0xFFFFFF;0.0;1.0;0.5;0.3;0.3;1.0;0

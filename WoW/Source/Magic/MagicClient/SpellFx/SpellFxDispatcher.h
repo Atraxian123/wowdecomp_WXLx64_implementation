@@ -53,6 +53,13 @@ namespace spellfx
         uint32_t shakeId = 0;              // SpellEffectCameraShakes.dbc
     };
 
+    struct LookRequest
+    {
+        uint64_t unit = 0;
+        Look look;
+        bool once = false;
+    };
+
     class Backend
     {
     public:
@@ -61,6 +68,7 @@ namespace spellfx
         virtual uint32_t StartSound(const SoundRequest& request) = 0;
         virtual uint32_t StartProcedure(const ProcedureRequest& request) = 0;
         virtual uint32_t StartAnimation(const AnimationRequest& request) = 0;
+        virtual uint32_t StartLook(const LookRequest& request) = 0;
         virtual void PlayShake(const ShakeRequest& request) = 0;   // ends by itself
         virtual void Stop(uint32_t handle) = 0;
         virtual uint32_t Random() = 0;
@@ -250,6 +258,14 @@ namespace spellfx
                         AnimationRequest a;
                         a.spellId = c.spellId; a.unit = unit; a.animationId = e.ref; a.once = once;
                         handle = m_backend.StartAnimation(a);
+                    }
+                    else if (e.type == 7 || e.type == 12 || e.type == 16)
+                    {
+                        auto found = m_data.looks.find({ e.type, e.ref });
+                        if (found == m_data.looks.end() || !unit) continue;    // looks are drawn on units
+                        LookRequest l;
+                        l.unit = unit; l.look = found->second; l.once = once;
+                        handle = m_backend.StartLook(l);
                     }
                     else if (e.type == 2)
                     {

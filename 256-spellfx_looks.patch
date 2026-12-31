@@ -1,0 +1,696 @@
+--- a/WoW/Source/Magic/MagicClient/SpellFx/README.md
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -29,10 +29,13 @@
+ | 3 | Camera shake | `SpellEffectCameraShakes.dbc` ID | | yes | not yet |
+ | 5 | Sound | `SoundEntries.dbc` ID | | with `EndEvent` 0, 13, 15 | not reported per effect |
+ | 6 | Animation | `AnimationData.dbc` ID | | with `EndEvent` 0, 13, 15 | not yet |
++| 7 | Shadowy | `ID` in `ShadowyEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
++| 12 | Edge glow | `ID` in `EdgeGlowEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
++| 16 | Gradient | `ID` in `GradientEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ 
+ Also added: replacement missiles (`Missiles.csv`) and suppression of the stock visual.
+ 
+-Not added: retail types 4, 7 to 14 and 16 to 20 (unit sounds, dissolve, edge glow, beams, decals and so on), conditions,
++Not added: retail types 4, 8 to 11, 13, 14 and 17 to 20 (unit sounds, dissolve, beams, decals and so on), conditions,
+ target type 5, start and end time offsets.
+ 
+ ### Building the client
+@@ -131,7 +134,7 @@
+ | Column | Meaning | Empty |
+ |---|---|---|
+ | `KitID` | the kit | required |
+-| `EffectType` | 1, 2, 3, 5 or 6 | required |
++| `EffectType` | 1, 2, 3, 5, 6, 7, 12 or 16 | required |
+ | `Ref` | what the type points to, see "Effects added" | required (0 is valid for type 6: Stand) |
+ | `Attachment` | M2 attachment, type 2 only | 19 |
+ | `Scale` | multiplies the model's scale, type 2 only | 1.0 |
+@@ -172,6 +175,26 @@
+ | `CharParamZero` to `CharParamThree` | its parameters | 0 |
+ | `Comment` | your note; not read | |
+ 
++#### EdgeGlowEffects.csv, ShadowyEffects.csv, GradientEffects.csv
++
++The looks of effect types 12, 7 and 16. Colours are `0xRRGGBB` or decimal. Times are in seconds.
++
++| Column | In | Meaning | Empty |
++|---|---|---|---|
++| `ID` | all | your ID | required |
++| `Color` | glow, shadowy | the colour | white |
++| `ColorBottom`, `ColorTop` | gradient | the two ends of the blend | white |
++| `Intensity` | glow | brightness | 1.0 |
++| `Opacity` | shadowy, gradient | 0 to 1 | 0.5 |
++| `Power` | glow, shadowy | higher = closer to the edges | 2.0 |
++| `Bottom`, `Top` | gradient | heights of the two colours, 0 = feet, 1 = head | 0, 1 |
++| `FadeIn`, `FadeOut` | all | fade times | 0.3 |
++| `Duration` | all | how long a row that plays once stays, between the fades | 1.0 |
++
++**Stacking.** Looks on a unit are separate passes, drawn in the order they started, each with its own fade (8 per unit at most).
++They are drawn over the solid and alpha-tested parts of the unit, its weapons and its mount. Blended parts are left alone.
++They are units-only, and a gradient cannot make parts of a model see-through.
++
+ #### Conditions.csv
+ 
+ A placeholder. The planned columns are `ConditionID;Type;Unit;RefSpellID`; nothing reads the file yet.
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.cpp
+@@ -0,0 +1,283 @@
++// The device work follows WXLModules/Ghost (bone palette at c31, projection at c2..c5, the client's own M2 layout).
++// Each look is one more pass over a batch the client just drew, so lighting and texture animation of the model stay as they are.
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <d3d9.h>
++#include <d3dcompiler.h>
++
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h"
++
++#include "Engine/Source/WXL/Event.h"
++#include "Engine/Source/WXL/Log.h"
++
++#include <cstring>
++#include <string>
++#include <unordered_map>
++
++namespace spellfx::render
++{
++    namespace
++    {
++        struct Unit { const void* root; uint64_t guid; float zMin, zMax; };
++        struct Shader { IDirect3DVertexShader9* vs = nullptr; bool failed = false; };
++
++        LookStack s_stack;
++        std::unordered_map<const void*, Unit> s_units;          // by root model, rebuilt every frame
++        std::unordered_map<std::string, Shader> s_vertex;
++        IDirect3DPixelShader9* s_pixel = nullptr;
++        bool s_pixelFailed = false;
++        bool s_subscribed = false;
++
++        const char* const kPixel =
++            "sampler2D s0 : register(s0);\n"
++            "float4 cA : register(c0);\n"      // colour A, strength
++            "float4 cB : register(c1);\n"      // colour B, power
++            "float4 cM : register(c2);\n"      // mode, z of the feet, 1 / height, intensity
++            "float4 cR : register(c3);\n"      // gradient bottom, top, alpha reference
++            "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float z : TEXCOORD2) : COLOR0\n"
++            "{\n"
++            "    clip(tex2D(s0, uv).a - cR.z);\n"
++            "    float edge = pow(saturate(rim), max(cB.w, 0.1));\n"
++            "    if (cM.x < 0.5) return float4(cA.rgb * cM.w * edge, cA.a);\n"                                   // edge glow, added
++            "    if (cM.x < 1.5) return float4(cA.rgb, saturate(cA.a * cM.w * (0.5 + 0.5 * edge)));\n"           // shadowy
++            "    float h = saturate(((z - cM.y) * cM.z - cR.x) / max(cR.y - cR.x, 0.001));\n"                    // gradient
++            "    return float4(lerp(cA.rgb, cB.rgb, h), saturate(cA.a * cM.w));\n"
++            "}\n";
++
++        ID3DBlob* Compile(const std::string& hlsl, const char* profile)
++        {
++            using Fn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
++            static Fn compile = [] {
++                HMODULE m = LoadLibraryA("d3dcompiler_47.dll");
++                if (!m) m = LoadLibraryA("d3dcompiler_43.dll");
++                return m ? reinterpret_cast<Fn>(GetProcAddress(m, "D3DCompile")) : nullptr;
++            }();
++            if (!compile) return nullptr;
++
++            ID3DBlob* code = nullptr;
++            ID3DBlob* error = nullptr;
++            const HRESULT hr = compile(hlsl.data(), hlsl.size(), "spellfx", nullptr, nullptr, "main", profile, 0, 0, &code, &error);
++            if (FAILED(hr)) wxl::LogCat("SPELLFX", "shader did not compile: %s", error ? static_cast<const char*>(error->GetBufferPointer()) : "no message");
++            if (error) error->Release();
++            return SUCCEEDED(hr) ? code : nullptr;
++        }
++
++        // The vertex shader for the bound declaration: skinning as the client does it.
++        IDirect3DVertexShader9* VertexShader(IDirect3DDevice9* dev)
++        {
++            IDirect3DVertexDeclaration9* decl = nullptr;
++            if (FAILED(dev->GetVertexDeclaration(&decl)) || !decl) return nullptr;
++            D3DVERTEXELEMENT9 el[MAXD3DDECLLENGTH + 1] = {};
++            UINT n = 0;
++            const bool ok = SUCCEEDED(decl->GetDeclaration(el, &n));
++            decl->Release();
++            if (!ok) return nullptr;
++
++            bool position = false, weights = false, indices = false, normal = false, uv = false;
++            BYTE weightType = 0, indexType = 0;
++            std::string key;
++            for (UINT i = 0; i < n && el[i].Stream != 0xFF; ++i)
++            {
++                key += std::to_string(el[i].Usage) + ':' + std::to_string(el[i].UsageIndex) + ':' + std::to_string(el[i].Type) + ';';
++                if (el[i].UsageIndex) continue;
++                if (el[i].Usage == D3DDECLUSAGE_POSITION) position = true;
++                if (el[i].Usage == D3DDECLUSAGE_BLENDWEIGHT) { weights = true; weightType = el[i].Type; }
++                if (el[i].Usage == D3DDECLUSAGE_BLENDINDICES) { indices = true; indexType = el[i].Type; }
++                if (el[i].Usage == D3DDECLUSAGE_NORMAL) normal = true;
++                if (el[i].Usage == D3DDECLUSAGE_TEXCOORD) uv = true;
++            }
++            if (!position || !normal) return nullptr;
++
++            Shader& shader = s_vertex[key];
++            if (shader.vs || shader.failed) return shader.vs;
++
++            const bool skinned = weights && indices;
++            std::string h = "float4 gBones[225] : register(c31);\nfloat4 gProj[4] : register(c2);\nstruct VIn { float4 pos : POSITION; float4 n : NORMAL;";
++            if (skinned) h += " float4 w : BLENDWEIGHT; float4 idx : BLENDINDICES;";
++            if (uv) h += " float4 uv : TEXCOORD0;";
++            h += " };\nstruct VOut { float4 pos : POSITION; float2 uv : TEXCOORD0; float rim : TEXCOORD1; float z : TEXCOORD2; };\n"
++                 "VOut main(VIn i)\n{\n VOut o;\n float4 p = float4(i.pos.xyz, 1.0);\n float3 vp = 0.0, vn = 0.0;\n";
++            if (skinned)
++            {
++                h += weightType == D3DDECLTYPE_D3DCOLOR ? " float4 w = i.w.zyxw;\n" : (weightType == D3DDECLTYPE_UBYTE4 ? " float4 w = i.w / 255.0;\n" : " float4 w = i.w;\n");
++                h += indexType == D3DDECLTYPE_D3DCOLOR ? " float4 ix = floor(i.idx.zyxw * 255.0 + 0.5);\n" : " float4 ix = floor(i.idx + 0.5);\n";
++                for (const char c : { 'x', 'y', 'z', 'w' })
++                {
++                    const std::string s(1, c);
++                    h += " { int b = (int)(ix." + s + ") * 3;\n  float4 r0 = gBones[b], r1 = gBones[b + 1], r2 = gBones[b + 2];\n"
++                         "  vp += w." + s + " * float3(dot(p, r0), dot(p, r1), dot(p, r2));\n"
++                         "  vn += w." + s + " * float3(dot(i.n.xyz, r0.xyz), dot(i.n.xyz, r1.xyz), dot(i.n.xyz, r2.xyz)); }\n";
++                }
++            }
++            else
++            {
++                h += " vp = float3(dot(p, gBones[0]), dot(p, gBones[1]), dot(p, gBones[2]));\n"
++                     " vn = float3(dot(i.n.xyz, gBones[0].xyz), dot(i.n.xyz, gBones[1].xyz), dot(i.n.xyz, gBones[2].xyz));\n";
++            }
++            h += " float4 v = float4(vp, 1.0);\n o.pos = float4(dot(v, gProj[0]), dot(v, gProj[1]), dot(v, gProj[2]), dot(v, gProj[3]));\n";
++            h += uv ? " o.uv = i.uv.xy;\n" : " o.uv = 0.0;\n";
++            h += " o.rim = 1.0 - abs(dot(normalize(vn), normalize(-vp)));\n o.z = i.pos.z;\n return o;\n}\n";
++
++            if (ID3DBlob* code = Compile(h, "vs_2_0"))
++            {
++                dev->CreateVertexShader(static_cast<const DWORD*>(code->GetBufferPointer()), &shader.vs);
++                code->Release();
++            }
++            shader.failed = !shader.vs;
++            return shader.vs;
++        }
++
++        IDirect3DPixelShader9* PixelShader(IDirect3DDevice9* dev)
++        {
++            if (s_pixel || s_pixelFailed) return s_pixel;
++            if (ID3DBlob* code = Compile(kPixel, "ps_2_0"))
++            {
++                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &s_pixel);
++                code->Release();
++            }
++            s_pixelFailed = !s_pixel;
++            return s_pixel;
++        }
++
++        void Color(uint32_t rgb, float* out)
++        {
++            out[0] = ((rgb >> 16) & 0xFF) / 255.0f;
++            out[1] = ((rgb >> 8) & 0xFF) / 255.0f;
++            out[2] = (rgb & 0xFF) / 255.0f;
++        }
++
++        void OnBatch(void*, const void* raw)
++        {
++            if (s_units.empty()) return;
++            const auto& a = *static_cast<const wxl::events::M2BatchDrawArgs*>(raw);
++            auto unit = s_units.find(RootOf(a.model));
++            if (unit == s_units.end()) return;
++
++            IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(a.device);
++
++            // only solid and alpha-tested batches: blended ones are mostly spell models and particles-like cards
++            DWORD blending = FALSE;
++            dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blending);
++            if (blending) return;
++
++            IDirect3DVertexShader9* oldVs = nullptr;
++            if (FAILED(dev->GetVertexShader(&oldVs)) || !oldVs) return;     // not the client's shader path
++            IDirect3DPixelShader9* oldPs = nullptr;
++            dev->GetPixelShader(&oldPs);
++
++            IDirect3DVertexShader9* vs = VertexShader(dev);
++            IDirect3DPixelShader9* ps = PixelShader(dev);
++            if (vs && ps)
++            {
++                static const D3DRENDERSTATETYPE kStates[] = {
++                    D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
++                    D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_DEPTHBIAS, D3DRS_SLOPESCALEDEPTHBIAS };
++                constexpr int kCount = sizeof(kStates) / sizeof(kStates[0]);
++                DWORD saved[kCount] = {};
++                for (int i = 0; i < kCount; ++i) dev->GetRenderState(kStates[i], &saved[i]);
++                float constants[4][4] = {};
++                dev->GetPixelShaderConstantF(0, &constants[0][0], 4);
++
++                const DWORD zFunc = saved[7], tested = saved[1];
++                DWORD alphaRef = 0;
++                dev->GetRenderState(D3DRS_ALPHAREF, &alphaRef);
++
++                // the same triangles again: no depth write, and a small bias toward the viewer
++                const bool reversed = zFunc == D3DCMP_GREATER || zFunc == D3DCMP_GREATEREQUAL;
++                const float bias = reversed ? 1.0e-5f : -1.0e-5f, slope = reversed ? 1.0f : -1.0f;
++                DWORD biasBits, slopeBits;
++                std::memcpy(&biasBits, &bias, 4);
++                std::memcpy(&slopeBits, &slope, 4);
++
++                dev->SetVertexShader(vs);
++                dev->SetPixelShader(ps);
++                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
++                dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
++                dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
++                dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
++                dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
++                dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
++                dev->SetRenderState(D3DRS_DEPTHBIAS, biasBits);
++                dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slopeBits);
++
++                const Unit& u = unit->second;
++                const float inverse = u.zMax > u.zMin ? 1.0f / (u.zMax - u.zMin) : 0.0f;
++                const uint32_t now = GetTickCount();
++
++                for (const ActiveLook& active : s_stack.All())
++                {
++                    if (active.unit != u.guid) continue;
++                    const float strength = LookStack::Strength(active, now);
++                    if (strength <= 0.0f) continue;
++
++                    const Look& look = active.look;
++                    const float mode = look.type == 12 ? 0.0f : (look.type == 7 ? 1.0f : 2.0f);
++                    float c[4][4] = {};
++                    Color(look.colorA, c[0]);
++                    c[0][3] = strength;
++                    Color(look.colorB, c[1]);
++                    c[1][3] = look.power;
++                    c[2][0] = mode; c[2][1] = u.zMin; c[2][2] = inverse; c[2][3] = look.intensity;
++                    c[3][0] = look.bottom; c[3][1] = look.top; c[3][2] = tested ? (alphaRef & 0xFF) / 255.0f : 0.0f;
++                    dev->SetPixelShaderConstantF(0, &c[0][0], 4);
++                    dev->SetRenderState(D3DRS_DESTBLEND, look.type == 12 ? D3DBLEND_ONE : D3DBLEND_INVSRCALPHA);
++                    dev->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(a.primType), a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
++                }
++
++                // the client caches its device state: put back exactly what was there
++                for (int i = 0; i < kCount; ++i) dev->SetRenderState(kStates[i], saved[i]);
++                dev->SetPixelShaderConstantF(0, &constants[0][0], 4);
++                dev->SetVertexShader(oldVs);
++                dev->SetPixelShader(oldPs);
++            }
++
++            if (oldVs) oldVs->Release();
++            if (oldPs) oldPs->Release();
++        }
++
++        void OnFrameEnd(void*, const void*)
++        {
++            s_stack.Expire(GetTickCount());
++            s_units.clear();
++            for (const ActiveLook& a : s_stack.All())
++            {
++                Unit u{ nullptr, a.unit, 0.0f, 0.0f };
++                if (UnitModel(a.unit, &u.root, &u.zMin, &u.zMax)) s_units[u.root] = u;
++            }
++        }
++
++        void OnDeviceLost(void*, const void*)
++        {
++            for (auto& kv : s_vertex) if (kv.second.vs) kv.second.vs->Release();
++            s_vertex.clear();
++            if (s_pixel) s_pixel->Release();
++            s_pixel = nullptr;
++            s_pixelFailed = false;
++        }
++    }
++
++    uint32_t Add(uint64_t unit, const Look& look, bool once)
++    {
++        if (!s_subscribed)
++        {
++            s_subscribed = true;
++            wxl::events::Subscribe(wxl::events::Event::OnM2BatchDraw, &OnBatch, nullptr);
++            wxl::events::Subscribe(wxl::events::Event::OnEndScene, &OnFrameEnd, nullptr);
++            wxl::events::Subscribe(wxl::events::Event::OnDeviceLost, &OnDeviceLost, nullptr);
++        }
++        return s_stack.Add(unit, look, GetTickCount(), once);
++    }
++
++    void Remove(uint32_t handle) { s_stack.Remove(handle, GetTickCount()); }
++
++    void Clear()
++    {
++        s_stack.Clear();
++        s_units.clear();
++    }
++}
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
+@@ -53,6 +53,13 @@
+         uint32_t shakeId = 0;              // SpellEffectCameraShakes.dbc
+     };
+ 
++    struct LookRequest
++    {
++        uint64_t unit = 0;
++        Look look;
++        bool once = false;
++    };
++
+     class Backend
+     {
+     public:
+@@ -61,6 +68,7 @@
+         virtual uint32_t StartSound(const SoundRequest& request) = 0;
+         virtual uint32_t StartProcedure(const ProcedureRequest& request) = 0;
+         virtual uint32_t StartAnimation(const AnimationRequest& request) = 0;
++        virtual uint32_t StartLook(const LookRequest& request) = 0;
+         virtual void PlayShake(const ShakeRequest& request) = 0;   // ends by itself
+         virtual void Stop(uint32_t handle) = 0;
+         virtual uint32_t Random() = 0;
+@@ -251,6 +259,14 @@
+                         a.spellId = c.spellId; a.unit = unit; a.animationId = e.ref; a.once = once;
+                         handle = m_backend.StartAnimation(a);
+                     }
++                    else if (e.type == 7 || e.type == 12 || e.type == 16)
++                    {
++                        auto found = m_data.looks.find({ e.type, e.ref });
++                        if (found == m_data.looks.end() || !unit) continue;    // looks are drawn on units
++                        LookRequest l;
++                        l.unit = unit; l.look = found->second; l.once = once;
++                        handle = m_backend.StartLook(l);
++                    }
+                     else if (e.type == 2)
+                     {
+                         const EffectName* name = FindEffectName(e.ref);
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h
+@@ -0,0 +1,86 @@
++// Spell FX: the shader looks on units (edge glow, shadowy, gradient) and how they stack and fade. No engine headers.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace spellfx
++{
++    // `type` is the KitEffects EffectType: 7 shadowy, 12 edge glow, 16 gradient.
++    struct Look
++    {
++        uint32_t type = 0;
++        uint32_t colorA = 0xFFFFFF;       // glow and shadowy: the colour; gradient: the bottom colour (0xRRGGBB)
++        uint32_t colorB = 0xFFFFFF;       // gradient: the top colour
++        float intensity = 1.0f;           // glow: brightness; others: opacity
++        float power = 2.0f;               // glow and shadowy: how tightly the effect hugs the edges
++        float bottom = 0.0f, top = 1.0f;  // gradient: heights in the model, 0 = feet, 1 = head
++        float fadeIn = 0.3f, fadeOut = 0.3f, duration = 1.0f;   // seconds; duration only for a row that plays once
++    };
++
++    struct ActiveLook { uint32_t handle = 0; uint64_t unit = 0; Look look; uint32_t start = 0, stop = 0; bool stopping = false; };
++
++    // Every look keeps its own strength: looks add up, none takes another's share. Times are milliseconds.
++    class LookStack
++    {
++    public:
++        static constexpr size_t kPerUnit = 8;
++
++        uint32_t Add(uint64_t unit, const Look& look, uint32_t now, bool once)
++        {
++            size_t count = 0;
++            for (const ActiveLook& a : m_looks) if (a.unit == unit) ++count;
++            if (count >= kPerUnit) return 0;
++
++            ActiveLook a;
++            a.handle = ++m_next; a.unit = unit; a.look = look; a.start = now;
++            if (once) { a.stopping = true; a.stop = now + Ms(look.fadeIn + look.duration); }
++            m_looks.push_back(a);
++            return a.handle;
++        }
++
++        // starts the fade out
++        void Remove(uint32_t handle, uint32_t now)
++        {
++            for (ActiveLook& a : m_looks)
++                if (a.handle == handle && !(a.stopping && Since(now, a.stop) >= 0)) { a.stopping = true; a.stop = now; }
++        }
++
++        static float Strength(const ActiveLook& a, uint32_t now)
++        {
++            const bool out = a.stopping && Since(now, a.stop) >= 0;
++            const uint32_t at = out ? a.stop : now;
++            float s = 1.0f;
++            const uint32_t in = Ms(a.look.fadeIn);
++            if (in && at - a.start < in) s = static_cast<float>(at - a.start) / in;
++            if (out)
++            {
++                const uint32_t length = Ms(a.look.fadeOut);
++                const float left = length ? 1.0f - static_cast<float>(now - a.stop) / length : 0.0f;
++                s *= left > 0.0f ? left : 0.0f;
++            }
++            return s;
++        }
++
++        // drops the looks that have faded out
++        void Expire(uint32_t now)
++        {
++            for (size_t i = m_looks.size(); i-- > 0;)
++            {
++                const ActiveLook& a = m_looks[i];
++                if (a.stopping && Since(now, a.stop) >= static_cast<int32_t>(Ms(a.look.fadeOut)))
++                    m_looks.erase(m_looks.begin() + i);
++            }
++        }
++
++        void Clear() { m_looks.clear(); }
++        const std::vector<ActiveLook>& All() const { return m_looks; }   // oldest first: the draw order
++
++    private:
++        static uint32_t Ms(float seconds) { return seconds > 0.0f ? static_cast<uint32_t>(seconds * 1000.0f) : 0u; }
++        static int32_t Since(uint32_t now, uint32_t then) { return static_cast<int32_t>(now - then); }
++        std::vector<ActiveLook> m_looks;
++        uint32_t m_next = 0;
++    };
++}
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
+@@ -1,6 +1,8 @@
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h"
+ 
++#include "Engine/Source/Model2/M2Model.h"
+ #include "Engine/Source/Storm/H/storm.h"
+ #include "Engine/Source/WXL/Ini.h"
+ #include "Engine/Source/WXL/Log.h"
+@@ -42,6 +44,9 @@
+             const SpellVisualKitRec* kit = nullptr;
+         };
+ 
++        // looks share the handle numbers of the backend: this bit tells them apart
++        constexpr uint32_t kLookHandle = 0x80000000u;
++
+         // held animations, oldest first; the newest one of a unit wins
+         struct Held { uint32_t handle; uint64_t unit; uint32_t animationId; };
+         std::vector<Held> s_held;
+@@ -182,6 +187,12 @@
+                 return m_next;
+             }
+ 
++            uint32_t StartLook(const LookRequest& r) override
++            {
++                const uint32_t handle = render::Add(r.unit, r.look, r.once);
++                return handle && !r.once ? (handle | kLookHandle) : 0;
++            }
++
+             void PlayShake(const ShakeRequest& r) override
+             {
+                 C3Vector at(r.position[0], r.position[1], r.position[2]);
+@@ -198,6 +209,11 @@
+ 
+             void Stop(uint32_t handle) override
+             {
++                if (handle & kLookHandle) {
++                    render::Remove(handle & ~kLookHandle);
++                    return;
++                }
++
+                 for (auto a = s_held.begin(); a != s_held.end(); ++a) {
+                     if (a->handle != handle) continue;
+                     const uint64_t guid = a->unit;
+@@ -357,5 +373,32 @@
+     }
+ 
+     void RuntimeDropUnit(uint64_t unit) { if (Dispatcher* d = Get()) d->DropUnit(unit); }
+-    void RuntimeReset() { if (Dispatcher* d = Get()) d->Reset(); }
++    void RuntimeReset()
++    {
++        if (Dispatcher* d = Get()) d->Reset();
++        render::Clear();
++    }
++
++    namespace render
++    {
++        const void* RootOf(const void* model)
++        {
++            const CM2Model* m = static_cast<const CM2Model*>(model);
++            for (int hop = 0; m && m->m_attachParent && hop < 8; ++hop) m = m->m_attachParent;
++            return m;
++        }
++
++        bool UnitModel(uint64_t guid, const void** root, float* zMin, float* zMax)
++        {
++            CGUnit_C* unit = FindUnit(guid);
++            CM2Model* model = unit ? unit->GetObjectModel() : nullptr;
++            if (!model || !model->IsLoaded(0, 0)) return false;
++
++            const CAaBox box = model->GetBoundingBox();
++            *zMin = box.b.z;
++            *zMax = box.t.z;
++            *root = RootOf(model);
++            return true;
++        }
++    }
+ }
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
+@@ -1,6 +1,8 @@
+ // Spell FX: the sidecar tables and their CSV reader. No engine headers. See README.md.
+ #pragma once
+ 
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h"
++
+ #include <cstdint>
+ #include <cstdlib>
+ #include <map>
+@@ -27,6 +29,7 @@
+         std::map<uint32_t, EffectName>              effectNames;  // by EffectNameID
+         std::map<uint32_t, std::vector<MissileRow>> missiles;     // by MissileSetID
+         std::map<uint32_t, Procedure>               procedures;   // by ProcedureID
++        std::map<std::pair<uint32_t, uint32_t>, Look> looks;      // by (EffectType, ID)
+     };
+ 
+     // ';' separated, the first line that is not empty or a '#' comment names the columns.
+@@ -68,6 +71,12 @@
+             const std::string s = Text(row, column);
+             return s.empty() ? fallback : std::strtol(s.c_str(), nullptr, 10);
+         }
++        // decimal or 0x hexadecimal
++        uint32_t Color(size_t row, const char* column) const
++        {
++            const std::string s = Text(row, column);
++            return s.empty() ? 0xFFFFFFu : static_cast<uint32_t>(std::strtoul(s.c_str(), nullptr, 0));
++        }
+         float Float(size_t row, const char* column, float fallback) const
+         {
+             const std::string s = Text(row, column);
+@@ -143,6 +152,23 @@
+               r.param[2] = c.Float(i, "CharParamTwo", 0.0f);  r.param[3] = c.Float(i, "CharParamThree", 0.0f);
+               if (r.id && r.proc >= 0) d.procedures[r.id] = r;
+           } }
++        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" } };
++        for (const auto& kind : looks)
++        {
++            Csv c(read(kind.file));
++            for (size_t i = 0; i < c.Rows(); ++i)
++            {
++                Look l;
++                l.type = kind.type;
++                l.colorA = c.Color(i, kind.type == 16 ? "ColorBottom" : "Color");
++                l.colorB = c.Color(i, "ColorTop");
++                l.intensity = c.Float(i, kind.type == 12 ? "Intensity" : "Opacity", kind.type == 12 ? 1.0f : 0.5f);
++                l.power = c.Float(i, "Power", 2.0f);
++                l.bottom = c.Float(i, "Bottom", 0.0f); l.top = c.Float(i, "Top", 1.0f);
++                l.fadeIn = c.Float(i, "FadeIn", 0.3f); l.fadeOut = c.Float(i, "FadeOut", 0.3f); l.duration = c.Float(i, "Duration", 1.0f);
++                if (c.Int(i, "ID")) d.looks[{ kind.type, static_cast<uint32_t>(c.Int(i, "ID")) }] = l;
++            }
++        }
+         return d;
+     }
+ }
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h
+@@ -0,0 +1,17 @@
++// Spell FX: draws the looks over units. Main (render) thread only.
++#pragma once
++
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h"
++
++namespace spellfx::render
++{
++    uint32_t Add(uint64_t unit, const Look& look, bool once);   // 0 = not added
++    void Remove(uint32_t handle);                               // fades out
++    void Clear();
++
++    // ---- answered by SpellFxRuntime.cpp, so this file needs no game headers ----
++    /// The root model of the unit and its height range in model space; false when the unit has no loaded model.
++    bool UnitModel(uint64_t unit, const void** root, float* zMin, float* zMax);
++    /// The model at the top of the attachment chain.
++    const void* RootOf(const void* model);
++}
+--- a/Tools/WxlModuleTest/spellfx_hub_test.cpp
++++ b/Tools/WxlModuleTest/spellfx_hub_test.cpp
+@@ -12,11 +12,12 @@
+ 
+ struct Fake : Backend
+ {
+-    uint32_t next = 0, models = 0, sounds = 0, stops = 0, procs = 0, anims = 0, shakes = 0;
++    uint32_t next = 0, models = 0, sounds = 0, stops = 0, procs = 0, anims = 0, shakes = 0, looks = 0;
+     uint32_t StartModel(const ModelRequest& r) override { ++models; return r.once ? 0 : ++next; }
+     uint32_t StartSound(const SoundRequest& r) override { ++sounds; return r.once ? 0 : ++next; }
+     uint32_t StartProcedure(const ProcedureRequest& r) override { ++procs; return r.once ? 0 : ++next; }
+     uint32_t StartAnimation(const AnimationRequest& r) override { ++anims; return r.once ? 0 : ++next; }
++    uint32_t StartLook(const LookRequest& r) override { ++looks; return r.once ? 0 : ++next; }
+     void PlayShake(const ShakeRequest&) override { ++shakes; }
+     void Stop(uint32_t) override { ++stops; }
+     uint32_t Random() override { return 0; }
+@@ -65,10 +66,38 @@
+     assert(f3.anims == 1 && f3.shakes == 1 && d3.ActiveCount() == 1);
+     d3.OnEvent(Event::PrecastEnd, start);
+     assert(f3.stops == 1);
++
++    assert(data.looks.size() == 3 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
++    data.kits[1000] = { { 12, 1, 19, 1.0f }, { 7, 1, 19, 1.0f }, { 16, 1, 19, 1.0f } };
++    Fake f4; Dispatcher d4(data, f4);
++    d4.OnEvent(Event::PrecastStart, start);
++    assert(f4.looks == 3 && d4.ActiveCount() == 3);
++}
++
++// looks stack, each with its own fade
++static void TestLooks()
++{
++    LookStack s;
++    Look l; l.type = 12; l.fadeIn = 1.0f; l.fadeOut = 1.0f; l.duration = 2.0f;
++    const uint32_t a = s.Add(7, l, 1000, false);
++    s.Add(7, l, 1500, false);
++    assert(s.All().size() == 2);
++    assert(LookStack::Strength(s.All()[0], 1500) == 0.5f && LookStack::Strength(s.All()[0], 3000) == 1.0f);
++    assert(LookStack::Strength(s.All()[1], 3000) == 1.0f);                  // the second takes nothing from the first
++    s.Remove(a, 4000);
++    assert(LookStack::Strength(s.All()[0], 4500) == 0.5f);
++    s.Expire(5000);
++    assert(s.All().size() == 1);
++    s.Clear();
++    s.Add(7, l, 0, true);                                                   // once: in 1 s, held 2 s, out 1 s
++    assert(LookStack::Strength(s.All()[0], 2000) == 1.0f && LookStack::Strength(s.All()[0], 3500) == 0.5f);
++    s.Expire(4000);
++    assert(s.All().empty());
+ }
+ 
+ int main()
+ {
++    TestLooks();
+     TestDispatcher();
+     Hub hub; std::vector<Seen> s; hub.Subscribe(&Record, &s);
+     Context c; c.spellId = 133; c.caster = 7;
+--- /dev/null
++++ b/SpellFx/ShadowyEffects.csv
+@@ -0,0 +1,3 @@
++# EffectType 7: a tinted translucent layer, stronger at the edges.
++ID;Color;Opacity;Power;FadeIn;FadeOut;Duration
++1;0x301050;0.6;1.5;0.3;0.3;1.0
+--- /dev/null
++++ b/SpellFx/GradientEffects.csv
+@@ -0,0 +1,3 @@
++# EffectType 16: a colour blend by model height. Bottom and Top: 0 = feet, 1 = head.
++ID;ColorBottom;ColorTop;Bottom;Top;Opacity;FadeIn;FadeOut;Duration
++1;0x0040FF;0xFFFFFF;0.0;1.0;0.5;0.3;0.3;1.0
+--- /dev/null
++++ b/SpellFx/EdgeGlowEffects.csv
+@@ -0,0 +1,3 @@
++# EffectType 12. Color 0xRRGGBB. Power: higher = thinner rim. Times in seconds; Duration only for rows that play once.
++ID;Color;Intensity;Power;FadeIn;FadeOut;Duration
++1;0xFF8000;1.5;2.0;0.3;0.3;1.0

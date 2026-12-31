@@ -1,6 +1,8 @@
 #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
 #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h"
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h"
 
+#include "Engine/Source/Model2/M2Model.h"
 #include "Engine/Source/Storm/H/storm.h"
 #include "Engine/Source/WXL/Ini.h"
 #include "Engine/Source/WXL/Log.h"
@@ -41,6 +43,9 @@ namespace spellfx
             int proc = -1;                          // >= 0: a procedure
             const SpellVisualKitRec* kit = nullptr;
         };
+
+        // looks share the handle numbers of the backend: this bit tells them apart
+        constexpr uint32_t kLookHandle = 0x80000000u;
 
         // held animations, oldest first; the newest one of a unit wins
         struct Held { uint32_t handle; uint64_t unit; uint32_t animationId; };
@@ -182,6 +187,12 @@ namespace spellfx
                 return m_next;
             }
 
+            uint32_t StartLook(const LookRequest& r) override
+            {
+                const uint32_t handle = render::Add(r.unit, r.look, r.once);
+                return handle && !r.once ? (handle | kLookHandle) : 0;
+            }
+
             void PlayShake(const ShakeRequest& r) override
             {
                 C3Vector at(r.position[0], r.position[1], r.position[2]);
@@ -198,6 +209,11 @@ namespace spellfx
 
             void Stop(uint32_t handle) override
             {
+                if (handle & kLookHandle) {
+                    render::Remove(handle & ~kLookHandle);
+                    return;
+                }
+
                 for (auto a = s_held.begin(); a != s_held.end(); ++a) {
                     if (a->handle != handle) continue;
                     const uint64_t guid = a->unit;
@@ -293,7 +309,11 @@ namespace spellfx
         }
     }
 
-    void AttachRuntime(Hub& hub) { hub.Subscribe(&OnHubEvent, nullptr); }
+    void AttachRuntime(Hub& hub)
+    {
+        render::Init();
+        hub.Subscribe(&OnHubEvent, nullptr);
+    }
 
     bool SuppressStock(uint32_t spellId)
     {
@@ -357,5 +377,42 @@ namespace spellfx
     }
 
     void RuntimeDropUnit(uint64_t unit) { if (Dispatcher* d = Get()) d->DropUnit(unit); }
-    void RuntimeReset() { if (Dispatcher* d = Get()) d->Reset(); }
+    void RuntimeReset()
+    {
+        if (Dispatcher* d = Get()) d->Reset();
+        render::Clear();
+    }
+
+    namespace render
+    {
+        const void* RootOf(const void* model)
+        {
+            const CM2Model* m = static_cast<const CM2Model*>(model);
+            for (int hop = 0; m && m->m_attachParent && hop < 8; ++hop) m = m->m_attachParent;
+            return m;
+        }
+
+        bool ModelLink(const void* model, const void** parent, uint32_t* attachId)
+        {
+            const CM2Model* m = static_cast<const CM2Model*>(model);
+            if (!m || !m->m_attachParent) return false;
+            *parent = m->m_attachParent;
+            *attachId = m->m_attachmentId;
+            return true;
+        }
+
+        bool UnitModel(uint64_t guid, const void** root, bool* mounted, float* zMin, float* zMax)
+        {
+            CGUnit_C* unit = FindUnit(guid);
+            CM2Model* model = unit ? unit->GetObjectModel() : nullptr;
+            if (!model || !model->IsLoaded(0, 0)) return false;
+
+            const CAaBox box = model->GetBoundingBox();
+            *zMin = box.b.z;
+            *zMax = box.t.z;
+            *root = RootOf(model);
+            *mounted = unit->m_worldModel && unit->m_worldModel->m_attachParent;
+            return true;
+        }
+    }
 }

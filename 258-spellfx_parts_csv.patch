@@ -1,0 +1,27 @@
+--- a/SpellFx/EdgeGlowEffects.csv
++++ b/SpellFx/EdgeGlowEffects.csv
+@@ -1,3 +1,4 @@
+ # EffectType 12. Color 0xRRGGBB. Power: higher = thinner rim. Times in seconds; Duration only for rows that play once.
+-ID;Color;Intensity;Power;FadeIn;FadeOut;Duration
+-1;0xFF8000;1.5;2.0;0.3;0.3;1.0
++# ApplicationPoint: parts of the unit (1 mount, 2 body, 4 main hand, 8 off hand, 16 ranged, 32 shield, 64 quiver); 0 = all.
++ID;Color;Intensity;Power;FadeIn;FadeOut;Duration;ApplicationPoint
++1;0xFF8000;1.5;2.0;0.3;0.3;1.0;0
+--- a/SpellFx/ShadowyEffects.csv
++++ b/SpellFx/ShadowyEffects.csv
+@@ -1,3 +1,4 @@
+ # EffectType 7: a tinted translucent layer, stronger at the edges.
+-ID;Color;Opacity;Power;FadeIn;FadeOut;Duration
+-1;0x301050;0.6;1.5;0.3;0.3;1.0
++# ApplicationPoint: parts of the unit (1 mount, 2 body, 4 main hand, 8 off hand, 16 ranged, 32 shield, 64 quiver); 0 = all.
++ID;Color;Opacity;Power;FadeIn;FadeOut;Duration;ApplicationPoint
++1;0x301050;0.6;1.5;0.3;0.3;1.0;0
+--- a/SpellFx/GradientEffects.csv
++++ b/SpellFx/GradientEffects.csv
+@@ -1,3 +1,4 @@
+ # EffectType 16: a colour blend by model height. Bottom and Top: 0 = feet, 1 = head.
+-ID;ColorBottom;ColorTop;Bottom;Top;Opacity;FadeIn;FadeOut;Duration
+-1;0x0040FF;0xFFFFFF;0.0;1.0;0.5;0.3;0.3;1.0
++# ApplicationPoint: parts of the unit (1 mount, 2 body, 4 main hand, 8 off hand, 16 ranged, 32 shield, 64 quiver); 0 = all.
++ID;ColorBottom;ColorTop;Bottom;Top;Opacity;FadeIn;FadeOut;Duration;ApplicationPoint
++1;0x0040FF;0xFFFFFF;0.0;1.0;0.5;0.3;0.3;1.0;0

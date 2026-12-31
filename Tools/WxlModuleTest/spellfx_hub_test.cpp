@@ -12,11 +12,12 @@ static void Record(Event e, const Context& c, void* u) { static_cast<std::vector
 
 struct Fake : Backend
 {
-    uint32_t next = 0, models = 0, sounds = 0, stops = 0, procs = 0, anims = 0, shakes = 0;
+    uint32_t next = 0, models = 0, sounds = 0, stops = 0, procs = 0, anims = 0, shakes = 0, looks = 0;
     uint32_t StartModel(const ModelRequest& r) override { ++models; return r.once ? 0 : ++next; }
     uint32_t StartSound(const SoundRequest& r) override { ++sounds; return r.once ? 0 : ++next; }
     uint32_t StartProcedure(const ProcedureRequest& r) override { ++procs; return r.once ? 0 : ++next; }
     uint32_t StartAnimation(const AnimationRequest& r) override { ++anims; return r.once ? 0 : ++next; }
+    uint32_t StartLook(const LookRequest& r) override { ++looks; return r.once ? 0 : ++next; }
     void PlayShake(const ShakeRequest&) override { ++shakes; }
     void Stop(uint32_t) override { ++stops; }
     uint32_t Random() override { return 0; }
@@ -65,10 +66,59 @@ static void TestDispatcher()
     assert(f3.anims == 1 && f3.shakes == 1 && d3.ActiveCount() == 1);
     d3.OnEvent(Event::PrecastEnd, start);
     assert(f3.stops == 1);
+
+    assert(data.looks.size() == 3 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
+    data.kits[1000] = { { 12, 1, 19, 1.0f }, { 7, 1, 19, 1.0f }, { 16, 1, 19, 1.0f } };
+    Fake f4; Dispatcher d4(data, f4);
+    d4.OnEvent(Event::PrecastStart, start);
+    assert(f4.looks == 3 && d4.ActiveCount() == 3);
+}
+
+// which part of a mounted character a model belongs to
+static void TestParts()
+{
+    int mount = 0, rider = 0, weapon = 0, enchant = 0, helm = 0;
+    auto link = [&](const void* m, const void** parent, uint32_t* id) {
+        if (m == &rider) { *parent = &mount; *id = 0; return true; }
+        if (m == &weapon) { *parent = &rider; *id = 1; return true; }
+        if (m == &enchant) { *parent = &weapon; *id = 0; return true; }
+        if (m == &helm) { *parent = &rider; *id = 11; return true; }
+        return false;
+    };
+    auto none = [](const void*, uint32_t) { return 0u; };
+    assert(PartOf(&mount, &mount, true, link, none) == part::Mount);
+    assert(PartOf(&rider, &mount, true, link, none) == part::Body);
+    assert(PartOf(&helm, &mount, true, link, none) == part::Body);
+    assert(PartOf(&weapon, &mount, true, link, none) == part::MainHand);
+    assert(PartOf(&enchant, &mount, true, link, none) == part::MainHand);   // follows its weapon
+    assert(PartOfSlot(16, 0) == part::Shield && PartOfSlot(16, 2) == part::OffHand);
+}
+
+// looks stack, each with its own fade
+static void TestLooks()
+{
+    LookStack s;
+    Look l; l.type = 12; l.fadeIn = 1.0f; l.fadeOut = 1.0f; l.duration = 2.0f;
+    const uint32_t a = s.Add(7, l, 1000, false);
+    s.Add(7, l, 1500, false);
+    assert(s.All().size() == 2);
+    assert(LookStack::Strength(s.All()[0], 1500) == 0.5f && LookStack::Strength(s.All()[0], 3000) == 1.0f);
+    assert(LookStack::Strength(s.All()[1], 3000) == 1.0f);                  // the second takes nothing from the first
+    s.Remove(a, 4000);
+    assert(LookStack::Strength(s.All()[0], 4500) == 0.5f);
+    s.Expire(5000);
+    assert(s.All().size() == 1);
+    s.Clear();
+    s.Add(7, l, 0, true);                                                   // once: in 1 s, held 2 s, out 1 s
+    assert(LookStack::Strength(s.All()[0], 2000) == 1.0f && LookStack::Strength(s.All()[0], 3500) == 0.5f);
+    s.Expire(4000);
+    assert(s.All().empty());
 }
 
 int main()
 {
+    TestLooks();
+    TestParts();
     TestDispatcher();
     Hub hub; std::vector<Seen> s; hub.Subscribe(&Record, &s);
     Context c; c.spellId = 133; c.caster = 7;

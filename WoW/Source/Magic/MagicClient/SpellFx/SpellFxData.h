@@ -1,6 +1,8 @@
 // Spell FX: the sidecar tables and their CSV reader. No engine headers. See README.md.
 #pragma once
 
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h"
+
 #include <cstdint>
 #include <cstdlib>
 #include <map>
@@ -27,6 +29,7 @@ namespace spellfx
         std::map<uint32_t, EffectName>              effectNames;  // by EffectNameID
         std::map<uint32_t, std::vector<MissileRow>> missiles;     // by MissileSetID
         std::map<uint32_t, Procedure>               procedures;   // by ProcedureID
+        std::map<std::pair<uint32_t, uint32_t>, Look> looks;      // by (EffectType, ID)
     };
 
     // ';' separated, the first line that is not empty or a '#' comment names the columns.
@@ -67,6 +70,16 @@ namespace spellfx
         {
             const std::string s = Text(row, column);
             return s.empty() ? fallback : std::strtol(s.c_str(), nullptr, 10);
+        }
+        // decimal or 0x hexadecimal
+        uint32_t Bits(size_t row, const char* column) const
+        {
+            return static_cast<uint32_t>(std::strtoul(Text(row, column).c_str(), nullptr, 0));
+        }
+        uint32_t Color(size_t row, const char* column) const
+        {
+            const std::string s = Text(row, column);
+            return s.empty() ? 0xFFFFFFu : static_cast<uint32_t>(std::strtoul(s.c_str(), nullptr, 0));
         }
         float Float(size_t row, const char* column, float fallback) const
         {
@@ -143,6 +156,24 @@ namespace spellfx
               r.param[2] = c.Float(i, "CharParamTwo", 0.0f);  r.param[3] = c.Float(i, "CharParamThree", 0.0f);
               if (r.id && r.proc >= 0) d.procedures[r.id] = r;
           } }
+        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" } };
+        for (const auto& kind : looks)
+        {
+            Csv c(read(kind.file));
+            for (size_t i = 0; i < c.Rows(); ++i)
+            {
+                Look l;
+                l.type = kind.type;
+                l.colorA = c.Color(i, kind.type == 16 ? "ColorBottom" : "Color");
+                l.colorB = c.Color(i, "ColorTop");
+                l.parts = c.Bits(i, "ApplicationPoint");
+                l.intensity = c.Float(i, kind.type == 12 ? "Intensity" : "Opacity", kind.type == 12 ? 1.0f : 0.5f);
+                l.power = c.Float(i, "Power", 2.0f);
+                l.bottom = c.Float(i, "Bottom", 0.0f); l.top = c.Float(i, "Top", 1.0f);
+                l.fadeIn = c.Float(i, "FadeIn", 0.3f); l.fadeOut = c.Float(i, "FadeOut", 0.3f); l.duration = c.Float(i, "Duration", 1.0f);
+                if (c.Int(i, "ID")) d.looks[{ kind.type, static_cast<uint32_t>(c.Int(i, "ID")) }] = l;
+            }
+        }
         return d;
     }
 }

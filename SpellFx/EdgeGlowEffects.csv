@@ -1,0 +1,4 @@
+# EffectType 12. Color 0xRRGGBB. Power: higher = thinner rim. Times in seconds; Duration only for rows that play once.
+# ApplicationPoint: parts of the unit (1 mount, 2 body, 4 main hand, 8 off hand, 16 ranged, 32 shield, 64 quiver); 0 = all.
+ID;Color;Intensity;Power;FadeIn;FadeOut;Duration;ApplicationPoint
+1;0xFF8000;1.5;2.0;0.3;0.3;1.0;0

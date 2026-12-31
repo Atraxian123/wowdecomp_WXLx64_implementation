@@ -1,0 +1,4 @@
+# EffectType 7: a tinted translucent layer, stronger at the edges.
+# ApplicationPoint: parts of the unit (1 mount, 2 body, 4 main hand, 8 off hand, 16 ranged, 32 shield, 64 quiver); 0 = all.
+ID;Color;Opacity;Power;FadeIn;FadeOut;Duration;ApplicationPoint
+1;0x301050;0.6;1.5;0.3;0.3;1.0;0
