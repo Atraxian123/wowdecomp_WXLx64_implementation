@@ -1,6 +1,8 @@
 #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h"
 #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxArea.h"
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h"
 #include <cassert>
+#include <fstream>
 #include <cstdio>
 #include <vector>
 using namespace spellfx;
@@ -8,8 +10,44 @@ using namespace spellfx;
 struct Seen { Event e; uint64_t inst; EndReason r; };
 static void Record(Event e, const Context& c, void* u) { static_cast<std::vector<Seen>*>(u)->push_back({ e, c.instance, c.reason }); }
 
+struct Fake : Backend
+{
+    uint32_t next = 0, models = 0, sounds = 0, stops = 0;
+    uint32_t StartModel(const ModelRequest& r) override { ++models; return r.once ? 0 : ++next; }
+    uint32_t StartSound(const SoundRequest& r) override { ++sounds; return r.once ? 0 : ++next; }
+    void Stop(uint32_t) override { ++stops; }
+    uint32_t Random() override { return 0; }
+};
+
+// the shipped placeholder tables, with their commented spell row switched on
+static void TestDispatcher()
+{
+    Data data = LoadData([](const char* name) {
+        std::ifstream in(std::string("SpellFx/") + name);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const size_t at = text.find("#90073");
+        if (at != std::string::npos) text.erase(at, 1);
+        return text;
+    });
+    assert(data.spells.count(90073) && data.kits.size() == 3 && data.missiles[100].size() == 1);
+
+    Fake fake; Dispatcher d(data, fake); Hub hub;
+    hub.Subscribe([](Event e, const Context& c, void* u) { static_cast<Dispatcher*>(u)->OnEvent(e, c); }, &d);
+    Context c; c.spellId = 90073; c.caster = 1; c.target = 2;
+
+    hub.Begin(Phase::Precast, 1, 0, 1, c);
+    assert(fake.models == 2 && fake.sounds == 1 && d.ActiveCount() == 3);
+    hub.End(Phase::Precast, 1, 0, EndReason::Finished, 1);
+    assert(fake.stops == 3 && d.ActiveCount() == 0);
+    hub.Emit(Event::Cast, c);
+    hub.Emit(Event::Impact, c);
+    assert(fake.models == 3 && fake.sounds == 3 && d.ActiveCount() == 0);
+    assert(d.Missiles(1, 90073).size() == 1 && !d.Handles(133));
+}
+
 int main()
 {
+    TestDispatcher();
     Hub hub; std::vector<Seen> s; hub.Subscribe(&Record, &s);
     Context c; c.spellId = 133; c.caster = 7;
 

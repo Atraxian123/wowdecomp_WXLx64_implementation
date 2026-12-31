@@ -14,7 +14,7 @@ namespace spellfx
     void OnCast(const Context& context);
     void OnImpact(const Context& context);
     void OnAreaHit(const Context& context);      // a unit hit by an instant spell; raises 14 and 15 if it is an area spell
-    void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, const float* position);
+    void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, int32_t missileSlot, const float* position);
     bool OnTravelEnd(const void* missile, EndReason reason);      // false: that missile was not travelling
     void OnAuraStart(uint64_t unit, uint32_t slot, uint32_t spellId, uint64_t caster);
     void OnAuraEnd(uint64_t unit, uint32_t slot);

@@ -1037,6 +1037,7 @@ CMissile* CMissile::NewMissile() {
     }
 
     missile->m_memHandle = memHandle;
+    missile->m_wxlFxSlot = -1;
     missile->m_wxlVisualId = s_wxlSecondVisualId;
     missile->m_wxlImpactKit = s_wxlSecondImpactKit;
     return missile;
@@ -1092,6 +1093,7 @@ CMissile* CMissile::CopyMissile(const CMissile* source) {
     missile->m_random[1] = source->m_random[1];
     missile->m_random[2] = source->m_random[2];
     missile->m_fizzleTime = source->m_fizzleTime;
+    missile->m_wxlFxSlot = source->m_wxlFxSlot;
     missile->m_wxlVisualId = source->m_wxlVisualId;
     missile->m_wxlImpactKit = source->m_wxlImpactKit;
     missile->m_model = World::s_m2Scene->DuplicateModel(source->m_model, 0);
@@ -1657,6 +1659,7 @@ void CMissile::ReachedTarget(CGUnit_C* target, const C3Vector* direction) {
         context.position[1] = this->m_position.y;
         context.position[2] = this->m_position.z;
         context.missileIndex = this->m_missileIndex;
+        context.missileSlot = this->m_wxlFxSlot;
         spellfx::OnImpact(context);
     }
     SpellRec spell;
@@ -2077,7 +2080,7 @@ void CMissile::FireMissiles(const C3Vector* position) {
 
     {   // SpellFx: the missile is in flight (not reached when its target is already gone)
         const float launch[3] = { position->x, position->y, position->z };
-        spellfx::OnTravelStart(this, this->m_casterGuid.m_guid, this->m_targetGuid.m_guid, this->m_spellID, this->m_missileIndex, launch);
+        spellfx::OnTravelStart(this, this->m_casterGuid.m_guid, this->m_targetGuid.m_guid, this->m_spellID, this->m_missileIndex, this->m_wxlFxSlot, launch);
     }
 
     this->m_progress = 0.0f;

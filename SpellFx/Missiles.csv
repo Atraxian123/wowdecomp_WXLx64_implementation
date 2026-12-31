@@ -1,0 +1,3 @@
+# One row per missile model of a set; all rows launch together. MotionID: SpellMissileMotion.dbc (0 = straight).
+MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment
+100;0;2;0;900004;34

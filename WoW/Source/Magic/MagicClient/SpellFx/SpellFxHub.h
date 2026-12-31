@@ -39,6 +39,7 @@ namespace spellfx
         float     position[3] = { 0.0f, 0.0f, 0.0f };
         uint32_t  durationMs = 0;      // PrecastStart only: the cast time
         uint32_t  missileIndex = 0;    // Travel and missile Impact
+        int32_t   missileSlot = -1;    // Travel and missile Impact of a sidecar missile: its Missiles.csv Slot
         // Cast only. Valid during the callback: copy what must be kept.
         const uint64_t* hits = nullptr;
         uint32_t        hitCount = 0;

@@ -1,4 +1,5 @@
 #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
 #include "DynamicObject_C.h"
 #include "Engine/Source/Model2/M2Model.h"
 #include "Engine/Source/Services/SysMessage.h"
@@ -257,6 +258,10 @@ SpellVisualEffectNameRec* CGDynamicObject_C::GetVisualEffectNameRec(const SpellR
         return nullptr;
     }
 
+    if (spellfx::SuppressStock(spell->m_id)) {   // SpellFx
+        return nullptr;
+    }
+
     const SpellVisualRec* visual = GetSpellVisual(spell);
 
     if (!visual) {
@@ -351,6 +356,10 @@ void CGDynamicObject_C::ObjectVisKitProc() {
     SpellRec spell;
 
     if (!g_spellDB.GetRecord(this->m_dynamicObject->m_spellID, &spell)) {
+        return;
+    }
+
+    if (spellfx::SuppressStock(spell.m_id)) {   // SpellFx
         return;
     }
 

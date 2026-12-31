@@ -2,7 +2,7 @@
 
 The client reports the moments of a spell's life as events, numbered as retail's `SpellVisualEvent.StartEvent / EndEvent`
 (1 to 12; 14 to 17 have this client's own meaning). The hooks only report.
-They draw nothing and change no native behaviour; the native visuals still play.
+The hooks themselves only report. The dispatcher below listens to them and draws your own visuals.
 
 ## Files
 
@@ -11,7 +11,44 @@ They draw nothing and change no native behaviour; the native visuals still play.
 | `SpellFxHub.h` | Events, context, start/end pairing, listeners. No engine headers. |
 | `SpellFxHooks.h/.cpp` | The functions the client calls, `Subscribe`, and the log listener. |
 | `SpellFxArea.h` | Which spells count as area (14) or zone (16) spells. |
+| `SpellFxData.h` | The sidecar tables and CSV reader. |
+| `SpellFxDispatcher.h` | Picks the visual, matches events to kits, tracks what to stop. |
+| `SpellFxRuntime.h/.cpp` | The client side: models, sounds, stock suppression, missiles. |
 | `Tools/WxlModuleTest/run_spellfx_tests.sh` | Tests the hub off the client. |
+
+## The dispatcher
+
+Copy the `SpellFx` folder (at the repository root) next to the client's exe. It is read once, at first use: restart to reload.
+
+`WXLSetup.ini`:
+
+```ini
+[SpellFx]
+Enabled=1         ; 0 = no dispatcher
+SuppressStock=1   ; 0 = stock visuals and missiles stay, yours play on top
+Folder=SpellFx
+```
+
+| File | Columns |
+|---|---|
+| `Spells.csv` | `SpellID;VisualID;Priority;Weight;ConditionID1;ConditionID2;ConditionID3;PickMode` |
+| `Visuals.csv` | `VisualID;MissileSetID` |
+| `Events.csv` | `VisualID;StartEvent;EndEvent;Target;KitID;MissileSlot` |
+| `KitEffects.csv` | `KitID;EffectType;Ref;Attachment;Scale` |
+| `EffectNames.csv` | `EffectNameID;ModelPath;Scale` |
+| `Missiles.csv` | `MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment` |
+| `Conditions.csv` | placeholder, not read |
+
+* **Choosing a visual:** all three conditions of a row must hold. Conditions are not written yet, so a row with any non-zero ID is never chosen.
+  Among the rest the highest `Priority` wins; ties go by `PickMode` (`random` by `Weight`, or `alternate`). The choice is made at precast, or at cast.
+* **Effect types:** 2 (model) and 5 (sound). Others are ignored.
+* **Targets:** 1 caster, 2 target (each unit hit on Cast), 3 position, 4 target but not caster. 5 is not supported.
+* **EndEvent** 0, 13 or 15 plays once. Anything else keeps the effect until that event. A looping sound needs such an end event.
+* **Suppression** covers the whole spell: stock models, sounds, shakes, chain effects, ground art and missiles. Stock animations stay.
+  List a triggered spell (25346) separately from its channel (25345).
+* **Missiles** need a spell speed above 0. `MotionID` 0 flies straight; the motion's `MissileCount` multiplies the row. They leave at once,
+  without waiting for the cast animation's release point. The launch point is the client's default for the caster.
+* **Not covered:** trajectory (arcing, player-aimed) casts keep their stock missile, without its kits.
 
 ## Listening
 
@@ -103,8 +140,7 @@ In retail data 13 is an end value ("play once"). 18 to 24 are not raised.
 
 ## Known limits
 
-* **Missiles come from the native visual.** A spell with a speed but no native missile raises no TravelStart, TravelEnd or Impact.
-  Your sidecar system needs a native missile on such spells, or must launch its own later.
+* **Travel events need a missile**: a stock one, or a row in `Missiles.csv` for a listed spell.
 * `ChannelEnd` reports `Finished` for an interrupted channel too; only death and replacement differ.
 * A new stack or a refresh of an aura raises nothing.
 * A channel's target is the one at the start; a later change of channel object is not reported.

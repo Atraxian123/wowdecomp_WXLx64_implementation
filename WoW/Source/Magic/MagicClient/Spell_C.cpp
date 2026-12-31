@@ -1,4 +1,5 @@
 #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
 #include "Engine/Source/WXLApi/SpellAreaRender.h"
 #include "Engine/Source/WXLApi/SpellVisualRender.h"
 #include "Spell_C.h"
@@ -2338,11 +2339,40 @@ void PendingSpellCast::OnSpellGo(CDataStore* msg) {
                 }
             }
         } else if (unit) {
+            // SpellFx: our missiles first, released at once (no stock kit animation will release them)
+            if (!this->m_isTrajectoryCast) {
+                const auto wxlMissiles = spellfx::MissilesFor(caster.m_guid, spell.m_id);
+                const bool wxlToPoint = (this->m_data.m_targetFlags & 0x60) != 0;
+
+                for (const spellfx::LaunchMissile& m : wxlMissiles) {
+                    if (wxlToPoint) {
+                        const C3Vector dest = this->m_data.GetDestLocation();
+                        unit->WxlCreateSpellFxMissile(WOWGUID{ 0 }, &dest, this->m_data.m_destTarget, this->m_data.m_castCount, spell.m_id, 1, 1, 0,
+                                                      m.modelPath, m.scale, m.row.motion, m.row.sound, m.row.impactAttachment, m.row.slot);
+                        continue;
+                    }
+
+                    for (uint32_t i = 0; i < hitCount; i++) {
+                        unit->WxlCreateSpellFxMissile(hits.m_data[i], nullptr, WOWGUID{ 0 }, this->m_data.m_castCount, spell.m_id, 1, 1, 0,
+                                                      m.modelPath, m.scale, m.row.motion, m.row.sound, m.row.impactAttachment, m.row.slot);
+                    }
+
+                    for (uint32_t i = 0; i < missCount; i++) {
+                        unit->WxlCreateSpellFxMissile(misses.m_data[i], nullptr, WOWGUID{ 0 }, this->m_data.m_castCount, spell.m_id, 0, missReasons.m_data[i], reflectResults.m_data[i],
+                                                      m.modelPath, m.scale, m.row.motion, m.row.sound, m.row.impactAttachment, m.row.slot);
+                    }
+                }
+
+                if (!wxlMissiles.empty()) {
+                    unit->ReleaseMissiles();
+                }
+            }
+
             if (this->m_isTrajectoryCast) {
                 if (this->m_data.m_castFlags & 0x20000) {
                     CMissile::AdjustAllMissileTrajectoryDurations(this->m_data.m_castCount, delay);
                 }
-            } else {
+            } else if (!spellfx::SuppressStock(spell.m_id)) {   // SpellFx: no stock missile for a suppressed spell
                 if (spell.m_attributesExD & 0x40000) {
                     LaunchMissileVisual(hits, misses, unit, &spell, visual, ammoDisplayId, ammoInventoryType, &this->m_data, missReasons, reflectResults, delay);
 
@@ -9405,6 +9435,10 @@ void PlayImpactVisualOnTarget(const SpellRec* spell, const SpellVisualRec* visua
 // VERIFY: f73e5797 manual
 // OFFSET: 0x008022D0
 void Spell_C_PlayDestLocVisualsWithoutCaster(NotifyDestLocSpellCastData* data) {
+    if (spellfx::SuppressStock(data->m_spellId)) {   // SpellFx
+        return;
+    }
+
     SpellRec spell;
 
     if (!g_spellDB.GetRecord(data->m_spellId, &spell)) {

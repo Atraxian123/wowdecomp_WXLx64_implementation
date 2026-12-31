@@ -94,6 +94,21 @@ int32_t SpecialUnitEffectsInitialize() {
 
 // VERIFY: 00dde46e manual
 // OFFSET: 0x006FA3C0
+void CEffect::WxlDestroyOrphans(const SpellVisualEffectNameRec* effectName) {
+    CEffect* effect = s_orphanedEffects;
+
+    while (effect) {
+        CEffect* next = effect->m_next;
+
+        if (effect->m_effectNameRec == effectName) {
+            effect->MoveToDestroyList();
+        }
+
+        effect = next;
+    }
+}
+
+// VERIFY: 00dde46e manual
 void CEffect::Destroy() {
     while (s_destroyedEffects) {
         CEffect* effect = s_destroyedEffects;

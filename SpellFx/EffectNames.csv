@@ -1,0 +1,5 @@
+# Replace the placeholder paths with models in your client (same form as SpellVisualEffectName.dbc).
+EffectNameID;ModelPath;Scale
+1;Spells\PLACEHOLDER_Precast_Hand.mdx;1.0
+2;Spells\PLACEHOLDER_Missile.mdx;1.0
+3;Spells\PLACEHOLDER_Impact.mdx;1.0

@@ -1,0 +1,11 @@
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h
+@@ -4,7 +4,7 @@
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h"
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h"
+ 
+-struct SpellVisualKitRec;
++class SpellVisualKitRec;
+ 
+ namespace spellfx
+ {

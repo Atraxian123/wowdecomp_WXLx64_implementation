@@ -1,0 +1,132 @@
+// Spell FX: the sidecar tables and their CSV reader. No engine headers. See README.md.
+#pragma once
+
+#include <cstdint>
+#include <cstdlib>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace spellfx
+{
+    struct SpellRow   { uint32_t visual = 0; int priority = 0; int weight = 1; uint32_t condition[3] = { 0, 0, 0 }; std::string pickMode; };
+    struct EventRow   { uint32_t start = 0, end = 0, target = 0, kit = 0; int missileSlot = -1; };
+    struct KitEffect  { uint32_t type = 0, ref = 0; int attachment = 19; float scale = 1.0f; };
+    struct EffectName { std::string path; float scale = 1.0f; };
+    struct MissileRow { int slot = 0; uint32_t effectName = 0, motion = 0, sound = 0; int impactAttachment = 34; };
+
+    struct Data
+    {
+        std::map<uint32_t, std::vector<SpellRow>>   spells;       // by SpellID
+        std::map<uint32_t, uint32_t>                visualSet;    // VisualID -> MissileSetID
+        std::map<uint32_t, std::vector<EventRow>>   events;       // by VisualID
+        std::map<uint32_t, std::vector<KitEffect>>  kits;         // by KitID
+        std::map<uint32_t, EffectName>              effectNames;  // by EffectNameID
+        std::map<uint32_t, std::vector<MissileRow>> missiles;     // by MissileSetID
+    };
+
+    // ';' separated, the first line that is not empty or a '#' comment names the columns.
+    class Csv
+    {
+    public:
+        explicit Csv(const std::string& text)
+        {
+            std::istringstream in(text);
+            std::string line;
+            while (std::getline(in, line))
+            {
+                if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+                const std::string trimmed = Trim(line);
+                if (trimmed.empty() || trimmed[0] == '#') continue;
+                std::vector<std::string> cells;
+                size_t from = 0;
+                for (;;)
+                {
+                    const size_t to = line.find(';', from);
+                    cells.push_back(Trim(line.substr(from, to == std::string::npos ? std::string::npos : to - from)));
+                    if (to == std::string::npos) break;
+                    from = to + 1;
+                }
+                if (m_columns.empty()) m_columns = cells; else m_rows.push_back(cells);
+            }
+        }
+
+        size_t Rows() const { return m_rows.size(); }
+
+        std::string Text(size_t row, const char* column) const
+        {
+            for (size_t i = 0; i < m_columns.size(); ++i)
+                if (m_columns[i] == column) return i < m_rows[row].size() ? m_rows[row][i] : std::string();
+            return std::string();
+        }
+        long Int(size_t row, const char* column, long fallback = 0) const
+        {
+            const std::string s = Text(row, column);
+            return s.empty() ? fallback : std::strtol(s.c_str(), nullptr, 10);
+        }
+        float Float(size_t row, const char* column, float fallback) const
+        {
+            const std::string s = Text(row, column);
+            return s.empty() ? fallback : std::strtof(s.c_str(), nullptr);
+        }
+
+    private:
+        static std::string Trim(const std::string& s)
+        {
+            const size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+            return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+        }
+        std::vector<std::string> m_columns;
+        std::vector<std::vector<std::string>> m_rows;
+    };
+
+    // `read(name)` returns the text of one file, empty when it is missing.
+    template <class Read> Data LoadData(Read read)
+    {
+        Data d;
+        { Csv c(read("Spells.csv"));
+          for (size_t i = 0; i < c.Rows(); ++i)
+          {
+              SpellRow r;
+              r.visual = c.Int(i, "VisualID"); r.priority = c.Int(i, "Priority"); r.weight = c.Int(i, "Weight", 1);
+              r.condition[0] = c.Int(i, "ConditionID1"); r.condition[1] = c.Int(i, "ConditionID2"); r.condition[2] = c.Int(i, "ConditionID3");
+              r.pickMode = c.Text(i, "PickMode");
+              if (c.Int(i, "SpellID") && r.visual) d.spells[c.Int(i, "SpellID")].push_back(r);
+          } }
+        { Csv c(read("Visuals.csv"));
+          for (size_t i = 0; i < c.Rows(); ++i)
+              if (c.Int(i, "VisualID")) d.visualSet[c.Int(i, "VisualID")] = c.Int(i, "MissileSetID"); }
+        { Csv c(read("Events.csv"));
+          for (size_t i = 0; i < c.Rows(); ++i)
+          {
+              EventRow r;
+              r.start = c.Int(i, "StartEvent"); r.end = c.Int(i, "EndEvent"); r.target = c.Int(i, "Target");
+              r.kit = c.Int(i, "KitID"); r.missileSlot = c.Int(i, "MissileSlot", -1);
+              if (c.Int(i, "VisualID") && r.start && r.kit) d.events[c.Int(i, "VisualID")].push_back(r);
+          } }
+        { Csv c(read("KitEffects.csv"));
+          for (size_t i = 0; i < c.Rows(); ++i)
+          {
+              KitEffect r;
+              r.type = c.Int(i, "EffectType"); r.ref = c.Int(i, "Ref");
+              r.attachment = c.Int(i, "Attachment", 19); r.scale = c.Float(i, "Scale", 1.0f);
+              if (c.Int(i, "KitID") && r.type && r.ref) d.kits[c.Int(i, "KitID")].push_back(r);
+          } }
+        { Csv c(read("EffectNames.csv"));
+          for (size_t i = 0; i < c.Rows(); ++i)
+          {
+              EffectName r{ c.Text(i, "ModelPath"), c.Float(i, "Scale", 1.0f) };
+              if (c.Int(i, "EffectNameID") && !r.path.empty()) d.effectNames[c.Int(i, "EffectNameID")] = r;
+          } }
+        { Csv c(read("Missiles.csv"));
+          for (size_t i = 0; i < c.Rows(); ++i)
+          {
+              MissileRow r;
+              r.slot = c.Int(i, "Slot"); r.effectName = c.Int(i, "EffectNameID"); r.motion = c.Int(i, "MotionID");
+              r.sound = c.Int(i, "SoundID"); r.impactAttachment = c.Int(i, "ImpactAttachment", 34);
+              if (c.Int(i, "MissileSetID") && r.effectName) d.missiles[c.Int(i, "MissileSetID")].push_back(r);
+          } }
+        return d;
+    }
+}

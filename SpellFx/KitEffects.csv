@@ -1,0 +1,9 @@
+# EffectType 2: model (Ref = EffectNameID). EffectType 5: sound (Ref = SoundEntries.dbc ID).
+# Attachment (M2): 19 base, 20 head, 34 chest, 21 left hand, 22 right hand, 17 breath.
+KitID;EffectType;Ref;Attachment;Scale
+1000;2;1;21;1.0
+1000;2;1;22;1.0
+1000;5;900001;;
+1001;5;900002;;
+1002;2;3;34;1.0
+1002;5;900003;;

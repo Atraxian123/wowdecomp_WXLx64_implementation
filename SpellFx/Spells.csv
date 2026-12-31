@@ -1,0 +1,4 @@
+# Which spells this system draws. Remove the '#' of a row to use it. Copy this folder next to the client's exe.
+# A row with any ConditionID other than 0 is never chosen yet. PickMode (between rows of equal priority): random or alternate.
+SpellID;VisualID;Priority;Weight;ConditionID1;ConditionID2;ConditionID3;PickMode
+#90073;500;0;1;0;0;0;random

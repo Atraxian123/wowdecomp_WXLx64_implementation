@@ -5,6 +5,7 @@
 #include "WoW/Source/DB/DBClient/DBClient.h"
 #include "WoW/Source/DB/Rec/SpellRec.h"
 #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxArea.h"
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
 
 #include <cstring>
 
@@ -29,7 +30,7 @@ namespace spellfx
         Hub& TheHub()
         {
             static Hub hub;
-            static const bool logged = (hub.Subscribe(&LogEvent, nullptr), true);
+            static const bool logged = (hub.Subscribe(&LogEvent, nullptr), AttachRuntime(hub), true);
             (void)logged;
             return hub;
         }
@@ -71,10 +72,10 @@ namespace spellfx
             TheHub().Pulse(Event::AreaHitStart, Event::AreaHitEnd, context);
     }
 
-    void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, const float* position)
+    void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, int32_t missileSlot, const float* position)
     {
         Context c;
-        c.spellId = spellId; c.caster = caster; c.target = target; c.missileIndex = missileIndex;
+        c.spellId = spellId; c.caster = caster; c.target = target; c.missileIndex = missileIndex; c.missileSlot = missileSlot;
         SetPosition(c, position);
         TheHub().Begin(Phase::Travel, 0, MissileSlot(missile), 0, c);
     }
@@ -122,6 +123,6 @@ namespace spellfx
         TheHub().End(Phase::Channel, unit, 0, EndReason::Interrupted);
     }
 
-    void OnUnitGone(uint64_t unit) { TheHub().EndOwner(unit, EndReason::Removed); }
-    void OnWorldLeave() { TheHub().EndAll(EndReason::WorldLeave); }
+    void OnUnitGone(uint64_t unit) { TheHub().EndOwner(unit, EndReason::Removed); RuntimeDropUnit(unit); }
+    void OnWorldLeave() { TheHub().EndAll(EndReason::WorldLeave); RuntimeReset(); }
 }

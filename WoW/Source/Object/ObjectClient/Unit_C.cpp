@@ -18976,6 +18976,77 @@ void CGUnit_C::PlayParryAnimation() {
 
 // VERIFY: bb462764 manual
 // OFFSET: 0x00732FF0
+void CGUnit_C::WxlCreateSpellFxMissile(const WOWGUID& target, const C3Vector* dest, const WOWGUID& transport, int32_t castCount, int32_t spellId, int32_t hit, uint32_t missReason,
+                                       uint32_t reflectResult, const char* modelPath, float scale, int32_t motionId, int32_t soundId, int32_t impactAttachment, int32_t slot) {
+    SpellRec spell;
+
+    if (!g_spellDB.GetRecord(spellId, &spell)) {
+        return;
+    }
+
+    CM2Model* model = World::s_m2Scene->CreateModel(modelPath, 0x40);
+
+    if (!model) {
+        model = World::s_m2Scene->CreateModel("Spells\\ErrorCube.mdx", 0);
+    }
+
+    CMissile* missile = CMissile::NewMissile();
+    missile->m_wxlFxSlot = slot;
+    missile->m_model = model;
+    missile->m_scale = scale;
+    missile->m_casterGuid = this->m_obj->m_guid;
+    missile->m_targetGuid = dest ? WOWGUID{ 0 } : target;
+    missile->m_spellID = spell.m_id;
+    missile->m_castID = castCount;
+    missile->m_speed = spell.m_speed;
+    missile->m_baseSpeed = spell.m_speed;
+    missile->m_hitResult = missReason;
+    missile->m_missReason = reflectResult;
+    missile->m_soundKitID = soundId;
+    missile->m_currentTarget = 0;
+    missile->m_flags &= ~0x200u;
+
+    if (hit) {
+        missile->m_flags |= 1;
+    }
+
+    if (dest) {
+        missile->m_impactPos = *dest;
+        missile->m_transportGuid = transport;
+        missile->m_attachmentID = -1;
+    } else {
+        missile->m_attachmentID = impactAttachment;
+        missile->m_attachOffset = C3Vector(0.0f, 0.0f, 0.0f);
+
+        if (CGObject_C* object = ClntObjMgrObjectPtr(target, TYPEMASK_OBJECT, __FILE__, __LINE__)) {
+            missile->m_impactPos = object->GetPosition();
+        }
+    }
+
+    int32_t missileCount = 1;
+
+    if (motionId) {
+        missile->m_flags |= 0x3800;
+        missile->InstallMotionScriptFunction(motionId);
+        SpellMissileMotionRec* motion = g_spellMissileMotionDB.GetRecord(motionId);
+
+        if (motion && motion->m_missileCount >= 1) {
+            missileCount = motion->m_missileCount;
+        }
+    }
+
+    missile->m_missileCount = missileCount;
+    missile->m_castTime = OsGetAsyncTimeMs();
+    missile->SetReadyToFire(&this->m_missiles);
+    this->m_lastMissileTime = missile->m_castTime;
+
+    for (int32_t i = 1; i < missileCount; i++) {
+        missile = CMissile::CopyMissile(missile);
+        missile->m_missileIndex = i;
+        missile->SetReadyToFire(&this->m_missiles);
+    }
+}
+
 void CGUnit_C::CreateMissile(const WOWGUID* target, PendingSpellCastData* data, uint32_t ammoDisplayId, uint32_t ammoInventoryType, int32_t hit, uint32_t missReason, uint32_t reflectResult, const SpellVisualRec* visual, int32_t spellId, const TSStackArray<WOWGUID>* targets, const TSStackArray<uint32_t>* missReasons, const TSStackArray<uint32_t>* reflectResults, uint32_t delay) {
     SpellRec spell;
 

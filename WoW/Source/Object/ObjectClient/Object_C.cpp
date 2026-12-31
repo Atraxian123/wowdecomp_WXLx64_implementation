@@ -1,3 +1,4 @@
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
 #include "Object_C.h"
 #include "Engine/Source/Gx/Gx.h"
 #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
@@ -1549,7 +1550,14 @@ void CGObject_C::PlayEffectName(int32_t attachType, uint32_t a3, int32_t spellId
 
 // VERIFY: 3b7cacb6 manual
 // OFFSET: 0x00745230
-void CGObject_C::PlaySpellVisualKit(const PlaySpellVisuaKitData& data) {
+void CGObject_C::PlaySpellVisualKit(const PlaySpellVisuaKitData& wxlData) {
+    PlaySpellVisuaKitData data = wxlData;
+
+    // SpellFx: a suppressed spell keeps only the animations of its stock kits
+    if (data.m_spellRec && data.m_impactVisualKit && spellfx::SuppressStock(data.m_spellRec->m_id)) {
+        data.m_impactVisualKit = const_cast<SpellVisualKitRec*>(spellfx::StripKit(data.m_impactVisualKit));
+    }
+
     uint32_t flags = 0;
     int32_t spellId = 0;
     int32_t hasEffect = 0;

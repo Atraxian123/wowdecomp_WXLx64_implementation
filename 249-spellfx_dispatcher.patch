@@ -1,0 +1,1236 @@
+--- a/WoW/Source/Object/ObjectClient/Unit_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Unit_C.cpp
+@@ -18976,6 +18976,77 @@
+ 
+ // VERIFY: bb462764 manual
+ // OFFSET: 0x00732FF0
++void CGUnit_C::WxlCreateSpellFxMissile(const WOWGUID& target, const C3Vector* dest, const WOWGUID& transport, int32_t castCount, int32_t spellId, int32_t hit, uint32_t missReason,
++                                       uint32_t reflectResult, const char* modelPath, float scale, int32_t motionId, int32_t soundId, int32_t impactAttachment, int32_t slot) {
++    SpellRec spell;
++
++    if (!g_spellDB.GetRecord(spellId, &spell)) {
++        return;
++    }
++
++    CM2Model* model = World::s_m2Scene->CreateModel(modelPath, 0x40);
++
++    if (!model) {
++        model = World::s_m2Scene->CreateModel("Spells\\ErrorCube.mdx", 0);
++    }
++
++    CMissile* missile = CMissile::NewMissile();
++    missile->m_wxlFxSlot = slot;
++    missile->m_model = model;
++    missile->m_scale = scale;
++    missile->m_casterGuid = this->m_obj->m_guid;
++    missile->m_targetGuid = dest ? WOWGUID{ 0 } : target;
++    missile->m_spellID = spell.m_id;
++    missile->m_castID = castCount;
++    missile->m_speed = spell.m_speed;
++    missile->m_baseSpeed = spell.m_speed;
++    missile->m_hitResult = missReason;
++    missile->m_missReason = reflectResult;
++    missile->m_soundKitID = soundId;
++    missile->m_currentTarget = 0;
++    missile->m_flags &= ~0x200u;
++
++    if (hit) {
++        missile->m_flags |= 1;
++    }
++
++    if (dest) {
++        missile->m_impactPos = *dest;
++        missile->m_transportGuid = transport;
++        missile->m_attachmentID = -1;
++    } else {
++        missile->m_attachmentID = impactAttachment;
++        missile->m_attachOffset = C3Vector(0.0f, 0.0f, 0.0f);
++
++        if (CGObject_C* object = ClntObjMgrObjectPtr(target, TYPEMASK_OBJECT, __FILE__, __LINE__)) {
++            missile->m_impactPos = object->GetPosition();
++        }
++    }
++
++    int32_t missileCount = 1;
++
++    if (motionId) {
++        missile->m_flags |= 0x3800;
++        missile->InstallMotionScriptFunction(motionId);
++        SpellMissileMotionRec* motion = g_spellMissileMotionDB.GetRecord(motionId);
++
++        if (motion && motion->m_missileCount >= 1) {
++            missileCount = motion->m_missileCount;
++        }
++    }
++
++    missile->m_missileCount = missileCount;
++    missile->m_castTime = OsGetAsyncTimeMs();
++    missile->SetReadyToFire(&this->m_missiles);
++    this->m_lastMissileTime = missile->m_castTime;
++
++    for (int32_t i = 1; i < missileCount; i++) {
++        missile = CMissile::CopyMissile(missile);
++        missile->m_missileIndex = i;
++        missile->SetReadyToFire(&this->m_missiles);
++    }
++}
++
+ void CGUnit_C::CreateMissile(const WOWGUID* target, PendingSpellCastData* data, uint32_t ammoDisplayId, uint32_t ammoInventoryType, int32_t hit, uint32_t missReason, uint32_t reflectResult, const SpellVisualRec* visual, int32_t spellId, const TSStackArray<WOWGUID>* targets, const TSStackArray<uint32_t>* missReasons, const TSStackArray<uint32_t>* reflectResults, uint32_t delay) {
+     SpellRec spell;
+ 
+--- a/WoW/Source/Object/ObjectClient/Missile_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Missile_C.cpp
+@@ -1037,6 +1037,7 @@
+     }
+ 
+     missile->m_memHandle = memHandle;
++    missile->m_wxlFxSlot = -1;
+     missile->m_wxlVisualId = s_wxlSecondVisualId;
+     missile->m_wxlImpactKit = s_wxlSecondImpactKit;
+     return missile;
+@@ -1092,6 +1093,7 @@
+     missile->m_random[1] = source->m_random[1];
+     missile->m_random[2] = source->m_random[2];
+     missile->m_fizzleTime = source->m_fizzleTime;
++    missile->m_wxlFxSlot = source->m_wxlFxSlot;
+     missile->m_wxlVisualId = source->m_wxlVisualId;
+     missile->m_wxlImpactKit = source->m_wxlImpactKit;
+     missile->m_model = World::s_m2Scene->DuplicateModel(source->m_model, 0);
+@@ -1657,6 +1659,7 @@
+         context.position[1] = this->m_position.y;
+         context.position[2] = this->m_position.z;
+         context.missileIndex = this->m_missileIndex;
++        context.missileSlot = this->m_wxlFxSlot;
+         spellfx::OnImpact(context);
+     }
+     SpellRec spell;
+@@ -2077,7 +2080,7 @@
+ 
+     {   // SpellFx: the missile is in flight (not reached when its target is already gone)
+         const float launch[3] = { position->x, position->y, position->z };
+-        spellfx::OnTravelStart(this, this->m_casterGuid.m_guid, this->m_targetGuid.m_guid, this->m_spellID, this->m_missileIndex, launch);
++        spellfx::OnTravelStart(this, this->m_casterGuid.m_guid, this->m_targetGuid.m_guid, this->m_spellID, this->m_missileIndex, this->m_wxlFxSlot, launch);
+     }
+ 
+     this->m_progress = 0.0f;
+--- a/WoW/Source/Object/ObjectClient/DynamicObject_C.cpp
++++ b/WoW/Source/Object/ObjectClient/DynamicObject_C.cpp
+@@ -1,4 +1,5 @@
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
+ #include "DynamicObject_C.h"
+ #include "Engine/Source/Model2/M2Model.h"
+ #include "Engine/Source/Services/SysMessage.h"
+@@ -257,6 +258,10 @@
+         return nullptr;
+     }
+ 
++    if (spellfx::SuppressStock(spell->m_id)) {   // SpellFx
++        return nullptr;
++    }
++
+     const SpellVisualRec* visual = GetSpellVisual(spell);
+ 
+     if (!visual) {
+@@ -354,6 +359,10 @@
+         return;
+     }
+ 
++    if (spellfx::SuppressStock(spell.m_id)) {   // SpellFx
++        return;
++    }
++
+     const SpellVisualRec* visual = GetSpellVisual(&spell);
+ 
+     if (!visual) {
+--- a/WoW/Source/Object/ObjectClient/Effect_C.h
++++ b/WoW/Source/Object/ObjectClient/Effect_C.h
+@@ -39,6 +39,7 @@
+     void UpdateWorldObject(float elapsed, uint32_t flags);
+     void AddLootEffect(CGUnit_C* unit, void (*callback)(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param));
+     static void CleanUpStaticLists();
++    static void WxlDestroyOrphans(const SpellVisualEffectNameRec* effectName);   // SpellFx: stops effects placed at a position
+     static void Destroy();
+     static void DrawFishingString(CM2Model* model, const CM2Lighting* lighting, void* arg);
+ 
+--- a/WoW/Source/Object/ObjectClient/Object_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Object_C.cpp
+@@ -1,3 +1,4 @@
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
+ #include "Object_C.h"
+ #include "Engine/Source/Gx/Gx.h"
+ #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
+@@ -1549,7 +1550,14 @@
+ 
+ // VERIFY: 3b7cacb6 manual
+ // OFFSET: 0x00745230
+-void CGObject_C::PlaySpellVisualKit(const PlaySpellVisuaKitData& data) {
++void CGObject_C::PlaySpellVisualKit(const PlaySpellVisuaKitData& wxlData) {
++    PlaySpellVisuaKitData data = wxlData;
++
++    // SpellFx: a suppressed spell keeps only the animations of its stock kits
++    if (data.m_spellRec && data.m_impactVisualKit && spellfx::SuppressStock(data.m_spellRec->m_id)) {
++        data.m_impactVisualKit = const_cast<SpellVisualKitRec*>(spellfx::StripKit(data.m_impactVisualKit));
++    }
++
+     uint32_t flags = 0;
+     int32_t spellId = 0;
+     int32_t hasEffect = 0;
+--- a/WoW/Source/Object/ObjectClient/Effect_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Effect_C.cpp
+@@ -94,6 +94,21 @@
+ 
+ // VERIFY: 00dde46e manual
+ // OFFSET: 0x006FA3C0
++void CEffect::WxlDestroyOrphans(const SpellVisualEffectNameRec* effectName) {
++    CEffect* effect = s_orphanedEffects;
++
++    while (effect) {
++        CEffect* next = effect->m_next;
++
++        if (effect->m_effectNameRec == effectName) {
++            effect->MoveToDestroyList();
++        }
++
++        effect = next;
++    }
++}
++
++// VERIFY: 00dde46e manual
+ void CEffect::Destroy() {
+     while (s_destroyedEffects) {
+         CEffect* effect = s_destroyedEffects;
+--- a/WoW/Source/Object/ObjectClient/Unit_C.h
++++ b/WoW/Source/Object/ObjectClient/Unit_C.h
+@@ -993,6 +993,9 @@
+     void AddWorldHealingText(const WOWGUID& source, int32_t amount, const SpellRec* spell, bool crit, int32_t unused_a6);
+     void AddWorldHonorGainText(int32_t honor, int32_t pvpRank, const char* victimName);
+     void PlayCombatSpellMissEffects(uint32_t reason, const WOWGUID& source);
++    // SpellFx: a missile with our model and motion; `dest` = null flies to `target`. Released with ReleaseMissiles().
++    void WxlCreateSpellFxMissile(const WOWGUID& target, const C3Vector* dest, const WOWGUID& transport, int32_t castCount, int32_t spellId, int32_t hit, uint32_t missReason,
++                                 uint32_t reflectResult, const char* modelPath, float scale, int32_t motionId, int32_t soundId, int32_t impactAttachment, int32_t slot);
+     void CreateMissile(const SpellCastTargetPoint* point, PendingSpellCastData* data, uint32_t ammoDisplayId, uint32_t ammoInventoryType, const SpellVisualRec* visual, int32_t spellId, uint32_t delay);
+     void CreateMissile(const TSStackArray<SpellCastTargetPoint>* points, PendingSpellCastData* data, uint32_t ammoDisplayId, uint32_t ammoInventoryType, const SpellVisualRec* visual, int32_t spellId, uint32_t delay);
+     CM2Model* CreateItemModel(uint32_t displayId, uint32_t inventoryType, float* scale);
+--- a/WoW/Source/Object/ObjectClient/Missile_C.h
++++ b/WoW/Source/Object/ObjectClient/Missile_C.h
+@@ -125,6 +125,7 @@
+     /* 01AC */ ChaserState m_transportOffset;
+     /* 01C4 */ uint32_t unused_01C4;
+     /* WXL */ int32_t m_wxlVisualId;   // 0 = the visual the client chooses for the spell; else the SpellVisual row this (second) projectile comes from
++    /* WXL */ int32_t m_wxlFxSlot;     // -1 = a stock missile; else the Missiles.csv Slot of a SpellFx missile
+     /* WXL */ int32_t m_wxlImpactKit;  // 0 = that visual's own impact kit; else the SpellVisualKit its impact plays
+ 
+     void AdjustTrajectoryDuration(uint32_t duration);
+--- a/WoW/Source/Magic/MagicClient/Spell_C.cpp
++++ b/WoW/Source/Magic/MagicClient/Spell_C.cpp
+@@ -1,4 +1,5 @@
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
+ #include "Engine/Source/WXLApi/SpellAreaRender.h"
+ #include "Engine/Source/WXLApi/SpellVisualRender.h"
+ #include "Spell_C.h"
+@@ -2338,11 +2339,40 @@
+                 }
+             }
+         } else if (unit) {
++            // SpellFx: our missiles first, released at once (no stock kit animation will release them)
++            if (!this->m_isTrajectoryCast) {
++                const auto wxlMissiles = spellfx::MissilesFor(caster.m_guid, spell.m_id);
++                const bool wxlToPoint = (this->m_data.m_targetFlags & 0x60) != 0;
++
++                for (const spellfx::LaunchMissile& m : wxlMissiles) {
++                    if (wxlToPoint) {
++                        const C3Vector dest = this->m_data.GetDestLocation();
++                        unit->WxlCreateSpellFxMissile(WOWGUID{ 0 }, &dest, this->m_data.m_destTarget, this->m_data.m_castCount, spell.m_id, 1, 1, 0,
++                                                      m.modelPath, m.scale, m.row.motion, m.row.sound, m.row.impactAttachment, m.row.slot);
++                        continue;
++                    }
++
++                    for (uint32_t i = 0; i < hitCount; i++) {
++                        unit->WxlCreateSpellFxMissile(hits.m_data[i], nullptr, WOWGUID{ 0 }, this->m_data.m_castCount, spell.m_id, 1, 1, 0,
++                                                      m.modelPath, m.scale, m.row.motion, m.row.sound, m.row.impactAttachment, m.row.slot);
++                    }
++
++                    for (uint32_t i = 0; i < missCount; i++) {
++                        unit->WxlCreateSpellFxMissile(misses.m_data[i], nullptr, WOWGUID{ 0 }, this->m_data.m_castCount, spell.m_id, 0, missReasons.m_data[i], reflectResults.m_data[i],
++                                                      m.modelPath, m.scale, m.row.motion, m.row.sound, m.row.impactAttachment, m.row.slot);
++                    }
++                }
++
++                if (!wxlMissiles.empty()) {
++                    unit->ReleaseMissiles();
++                }
++            }
++
+             if (this->m_isTrajectoryCast) {
+                 if (this->m_data.m_castFlags & 0x20000) {
+                     CMissile::AdjustAllMissileTrajectoryDurations(this->m_data.m_castCount, delay);
+                 }
+-            } else {
++            } else if (!spellfx::SuppressStock(spell.m_id)) {   // SpellFx: no stock missile for a suppressed spell
+                 if (spell.m_attributesExD & 0x40000) {
+                     LaunchMissileVisual(hits, misses, unit, &spell, visual, ammoDisplayId, ammoInventoryType, &this->m_data, missReasons, reflectResults, delay);
+ 
+@@ -9405,6 +9435,10 @@
+ // VERIFY: f73e5797 manual
+ // OFFSET: 0x008022D0
+ void Spell_C_PlayDestLocVisualsWithoutCaster(NotifyDestLocSpellCastData* data) {
++    if (spellfx::SuppressStock(data->m_spellId)) {   // SpellFx
++        return;
++    }
++
+     SpellRec spell;
+ 
+     if (!g_spellDB.GetRecord(data->m_spellId, &spell)) {
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h
+@@ -0,0 +1,26 @@
++// Spell FX: the dispatcher inside the client. Main thread only.
++#pragma once
++
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h"
++
++struct SpellVisualKitRec;
++
++namespace spellfx
++{
++    /// Listens on the hub; called once by the hooks.
++    void AttachRuntime(Hub& hub);
++
++    /// True when the stock visual of this spell must not be drawn ([SpellFx] SuppressStock, and the spell is in Spells.csv).
++    bool SuppressStock(uint32_t spellId);
++
++    /// The kit with its models, sound, shake and procedures removed; its animations stay.
++    const SpellVisualKitRec* StripKit(const SpellVisualKitRec* kit);
++
++    /// The missiles to launch for this cast; empty for a spell that is not ours.
++    struct LaunchMissile { MissileRow row; const char* modelPath; float scale; };
++    std::vector<LaunchMissile> MissilesFor(uint64_t caster, uint32_t spellId);
++
++    void RuntimeDropUnit(uint64_t unit);
++    void RuntimeReset();
++}
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.cpp
+@@ -5,6 +5,7 @@
+ #include "WoW/Source/DB/DBClient/DBClient.h"
+ #include "WoW/Source/DB/Rec/SpellRec.h"
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxArea.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
+ 
+ #include <cstring>
+ 
+@@ -29,7 +30,7 @@
+         Hub& TheHub()
+         {
+             static Hub hub;
+-            static const bool logged = (hub.Subscribe(&LogEvent, nullptr), true);
++            static const bool logged = (hub.Subscribe(&LogEvent, nullptr), AttachRuntime(hub), true);
+             (void)logged;
+             return hub;
+         }
+@@ -71,10 +72,10 @@
+             TheHub().Pulse(Event::AreaHitStart, Event::AreaHitEnd, context);
+     }
+ 
+-    void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, const float* position)
++    void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, int32_t missileSlot, const float* position)
+     {
+         Context c;
+-        c.spellId = spellId; c.caster = caster; c.target = target; c.missileIndex = missileIndex;
++        c.spellId = spellId; c.caster = caster; c.target = target; c.missileIndex = missileIndex; c.missileSlot = missileSlot;
+         SetPosition(c, position);
+         TheHub().Begin(Phase::Travel, 0, MissileSlot(missile), 0, c);
+     }
+@@ -122,6 +123,6 @@
+         TheHub().End(Phase::Channel, unit, 0, EndReason::Interrupted);
+     }
+ 
+-    void OnUnitGone(uint64_t unit) { TheHub().EndOwner(unit, EndReason::Removed); }
+-    void OnWorldLeave() { TheHub().EndAll(EndReason::WorldLeave); }
++    void OnUnitGone(uint64_t unit) { TheHub().EndOwner(unit, EndReason::Removed); RuntimeDropUnit(unit); }
++    void OnWorldLeave() { TheHub().EndAll(EndReason::WorldLeave); RuntimeReset(); }
+ }
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
+@@ -0,0 +1,236 @@
++// Spell FX: turns hook events into effects, using the sidecar tables. No engine headers: the client is behind `Backend`.
++#pragma once
++
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h"
++
++#include <utility>
++
++namespace spellfx
++{
++    struct ModelRequest
++    {
++        uint32_t spellId = 0;
++        uint64_t unit = 0;                 // 0 = at `position`
++        float position[3] = { 0, 0, 0 };
++        const char* path = "";             // stays valid while the dispatcher lives
++        float scale = 1.0f;
++        int attachment = 19;
++        bool once = false;                 // play through and remove itself
++    };
++
++    struct SoundRequest
++    {
++        uint32_t spellId = 0;
++        uint64_t unit = 0;
++        bool hasPosition = false;
++        float position[3] = { 0, 0, 0 };
++        uint32_t soundId = 0;
++        bool once = false;
++    };
++
++    class Backend
++    {
++    public:
++        virtual ~Backend() = default;
++        virtual uint32_t StartModel(const ModelRequest& request) = 0;   // 0 = nothing to stop later
++        virtual uint32_t StartSound(const SoundRequest& request) = 0;
++        virtual void Stop(uint32_t handle) = 0;
++        virtual uint32_t Random() = 0;
++    };
++
++    class Dispatcher
++    {
++    public:
++        Dispatcher(Data data, Backend& backend) : m_data(std::move(data)), m_backend(backend) {}
++
++        // The spell has at least one row whose conditions hold: it is ours to draw.
++        bool Handles(uint32_t spellId) const { return !Eligible(spellId).empty(); }
++
++        // The missiles of the visual chosen for this caster's cast.
++        std::vector<MissileRow> Missiles(uint64_t caster, uint32_t spellId)
++        {
++            const uint32_t visual = Chosen(caster, spellId);
++            auto set = m_data.visualSet.find(visual);
++            if (set == m_data.visualSet.end()) return {};
++            auto rows = m_data.missiles.find(set->second);
++            return rows == m_data.missiles.end() ? std::vector<MissileRow>() : rows->second;
++        }
++
++        const EffectName* FindEffectName(uint32_t id) const
++        {
++            auto it = m_data.effectNames.find(id);
++            return it == m_data.effectNames.end() ? nullptr : &it->second;
++        }
++
++        void OnEvent(Event event, const Context& c)
++        {
++            StopFor(event, c);
++            if (!Handles(c.spellId)) return;
++            const CastKey key{ c.caster, c.spellId };
++
++            // one choice per cast: taken at the precast, or at the cast when there was no precast
++            if (event == Event::PrecastStart) { Choose(key); m_pending[key] = true; }
++            else if (event == Event::PrecastEnd && c.reason != EndReason::Finished) m_pending[key] = false;
++            else if (event == Event::Cast) { if (!m_pending[key]) Choose(key); m_pending[key] = false; }
++
++            auto rows = m_data.events.find(Chosen(c.caster, c.spellId));
++            if (rows == m_data.events.end()) return;
++            for (const EventRow& row : rows->second)
++            {
++                if (row.start != static_cast<uint32_t>(event)) continue;
++                const bool fromMissile = event == Event::TravelStart || event == Event::TravelEnd || event == Event::Impact;
++                if (fromMissile && row.missileSlot >= 0 && row.missileSlot != c.missileSlot) continue;
++                Start(row, event, c);
++            }
++        }
++
++        void DropUnit(uint64_t unit)
++        {
++            for (size_t i = m_active.size(); i-- > 0;)
++                if (m_active[i].unit == unit) Remove(i);
++        }
++
++        void Reset()
++        {
++            while (!m_active.empty()) Remove(m_active.size() - 1);
++            m_choice.clear(); m_pending.clear(); m_turn.clear();
++        }
++
++        size_t ActiveCount() const { return m_active.size(); }
++
++    private:
++        using CastKey = std::pair<uint64_t, uint32_t>;
++        struct Active { uint32_t start, end; uint64_t instance, caster, unit; uint32_t spellId, handle; };
++
++        // Conditions are placeholders: a row that names any condition is never met yet.
++        static bool Met(const SpellRow& r) { return !r.condition[0] && !r.condition[1] && !r.condition[2]; }
++
++        // the met rows of the highest priority
++        std::vector<const SpellRow*> Eligible(uint32_t spellId) const
++        {
++            std::vector<const SpellRow*> out;
++            auto it = m_data.spells.find(spellId);
++            if (it == m_data.spells.end()) return out;
++            for (const SpellRow& r : it->second)
++            {
++                if (!Met(r) || (!out.empty() && r.priority < out[0]->priority)) continue;
++                if (!out.empty() && r.priority > out[0]->priority) out.clear();
++                out.push_back(&r);
++            }
++            return out;
++        }
++
++        void Choose(const CastKey& key)
++        {
++            const auto rows = Eligible(key.second);
++            if (rows.empty()) return;
++            const SpellRow* pick = rows[0];
++            if (rows.size() > 1 && pick->pickMode == "alternate")
++                pick = rows[m_turn[key]++ % rows.size()];
++            else if (rows.size() > 1)
++            {
++                uint32_t total = 0;
++                for (const SpellRow* r : rows) total += r->weight > 0 ? r->weight : 0;
++                if (total)
++                {
++                    uint32_t at = m_backend.Random() % total;
++                    for (const SpellRow* r : rows)
++                    {
++                        const uint32_t w = r->weight > 0 ? r->weight : 0;
++                        if (at < w) { pick = r; break; }
++                        at -= w;
++                    }
++                }
++            }
++            m_choice[key] = pick->visual;
++        }
++
++        uint32_t Chosen(uint64_t caster, uint32_t spellId)
++        {
++            const CastKey key{ caster, spellId };
++            if (!m_choice.count(key)) Choose(key);
++            auto it = m_choice.find(key);
++            return it == m_choice.end() ? 0 : it->second;
++        }
++
++        std::vector<uint64_t> Units(uint32_t target, Event event, const Context& c) const
++        {
++            std::vector<uint64_t> units;
++            if (target == 1) units.push_back(c.caster);
++            else if (target == 2 || target == 4)
++            {
++                if (event == Event::Cast && c.hitCount) units.assign(c.hits, c.hits + c.hitCount);
++                else units.push_back(c.target);
++            }
++            std::vector<uint64_t> out;
++            for (uint64_t u : units)
++                if (u && (target != 4 || u != c.caster)) out.push_back(u);
++            return out;
++        }
++
++        void Start(const EventRow& row, Event event, const Context& c)
++        {
++            auto kit = m_data.kits.find(row.kit);
++            if (kit == m_data.kits.end()) return;
++            // ends that never stop anything: none, one shot, and the AreaHit end that arrives at once
++            const bool once = row.end == 0 || row.end == 13 || row.end == 15;
++
++            std::vector<uint64_t> units = Units(row.target, event, c);
++            const bool atPlace = row.target == 3 && c.hasPosition;
++            if (atPlace) units.assign(1, 0);
++
++            for (uint64_t unit : units)
++                for (const KitEffect& e : kit->second)
++                {
++                    uint32_t handle = 0;
++                    if (e.type == 2)
++                    {
++                        const EffectName* name = FindEffectName(e.ref);
++                        if (!name) continue;
++                        ModelRequest m;
++                        m.spellId = c.spellId; m.unit = unit; m.path = name->path.c_str(); m.scale = name->scale * e.scale;
++                        m.attachment = e.attachment; m.once = once;
++                        for (int i = 0; i < 3; ++i) m.position[i] = c.position[i];
++                        handle = m_backend.StartModel(m);
++                    }
++                    else if (e.type == 5)
++                    {
++                        SoundRequest s;
++                        s.spellId = c.spellId; s.unit = unit; s.soundId = e.ref; s.once = once;
++                        s.hasPosition = c.hasPosition;
++                        for (int i = 0; i < 3; ++i) s.position[i] = c.position[i];
++                        handle = m_backend.StartSound(s);
++                    }
++                    if (handle && !once) m_active.push_back({ row.start, row.end, c.instance, c.caster, unit, c.spellId, handle });
++                }
++        }
++
++        void StopFor(Event event, const Context& c)
++        {
++            const uint32_t e = static_cast<uint32_t>(event);
++            for (size_t i = m_active.size(); i-- > 0;)
++            {
++                const Active& a = m_active[i];
++                if (a.end != e) continue;
++                const bool paired = e == a.start + 1 && (a.start == 1 || a.start == 4 || a.start == 7 || a.start == 9 || a.start == 11 || a.start == 16);   // the End of the very instance that started it
++                const bool holder = e != 8 && e != 17 ? true : (a.unit == c.target || a.unit == a.caster);
++                if (paired ? a.instance == c.instance : (a.caster == c.caster && a.spellId == c.spellId && holder)) Remove(i);
++            }
++        }
++
++        void Remove(size_t i)
++        {
++            const uint32_t handle = m_active[i].handle;
++            m_active.erase(m_active.begin() + i);
++            m_backend.Stop(handle);
++        }
++
++        Data m_data;
++        Backend& m_backend;
++        std::vector<Active> m_active;
++        std::map<CastKey, uint32_t> m_choice;
++        std::map<CastKey, bool> m_pending;
++        std::map<CastKey, uint32_t> m_turn;
++    };
++}
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h
+@@ -14,7 +14,7 @@
+     void OnCast(const Context& context);
+     void OnImpact(const Context& context);
+     void OnAreaHit(const Context& context);      // a unit hit by an instant spell; raises 14 and 15 if it is an area spell
+-    void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, const float* position);
++    void OnTravelStart(const void* missile, uint64_t caster, uint64_t target, uint32_t spellId, uint32_t missileIndex, int32_t missileSlot, const float* position);
+     bool OnTravelEnd(const void* missile, EndReason reason);      // false: that missile was not travelling
+     void OnAuraStart(uint64_t unit, uint32_t slot, uint32_t spellId, uint64_t caster);
+     void OnAuraEnd(uint64_t unit, uint32_t slot);
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h
+@@ -39,6 +39,7 @@
+         float     position[3] = { 0.0f, 0.0f, 0.0f };
+         uint32_t  durationMs = 0;      // PrecastStart only: the cast time
+         uint32_t  missileIndex = 0;    // Travel and missile Impact
++        int32_t   missileSlot = -1;    // Travel and missile Impact of a sidecar missile: its Missiles.csv Slot
+         // Cast only. Valid during the callback: copy what must be kept.
+         const uint64_t* hits = nullptr;
+         uint32_t        hitCount = 0;
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
+@@ -0,0 +1,235 @@
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h"
++
++#include "Engine/Source/Storm/H/storm.h"
++#include "Engine/Source/WXL/Ini.h"
++#include "Engine/Source/WXL/Log.h"
++#include "WoW/Source/DB/Rec/SpellVisualEffectNameRec.h"
++#include "WoW/Source/DB/Rec/SpellVisualKitRec.h"
++#include "WoW/Source/Object/ObjectClient/Effect_C.h"
++#include "WoW/Source/Object/ObjectClient/Object_C.h"
++#include "WoW/Source/ObjectMgrClient/ObjectMgrClient.h"
++#include "WoW/Source/SoundInterface/SoundInterface2.h"
++
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <list>
++#include <memory>
++#include <unordered_map>
++
++namespace spellfx
++{
++    namespace
++    {
++        constexpr uint32_t kRecs = 4096;
++        constexpr int32_t kRecIdBase = 0x40000000;     // far above any SpellVisualEffectName.dbc id
++
++        struct Playing
++        {
++            bool sound = false;
++            uint64_t unit = 0;
++            uint32_t spellId = 0;
++            uint32_t rec = 0;
++            int attachment = 0;
++            SE2SoundKitObject* object = nullptr;
++        };
++
++        class ClientBackend : public Backend
++        {
++        public:
++            // Every model gets a record with its own id, so one effect never replaces another (CEffect::DestroyMatchingEffects).
++            uint32_t StartModel(const ModelRequest& r) override
++            {
++                uint32_t slot = m_nextRec++ % kRecs;
++                for (uint32_t i = 0; i < kRecs && m_live[slot]; ++i) slot = m_nextRec++ % kRecs;
++
++                SpellVisualEffectNameRec& rec = m_recs[slot];
++                memset(&rec, 0, sizeof(rec));
++                rec.m_id = kRecIdBase + static_cast<int32_t>(slot);
++                rec.m_name = "SpellFx";
++                rec.m_fileName = r.path;
++                rec.m_scale = r.scale;
++                rec.m_minAllowedScale = 0.01f;
++                rec.m_maxAllowedScale = 100.0f;
++
++                const uint32_t flags = r.once ? 0x20u : 0u;
++                void (*callback)(CM2Model*, uint32_t, uint32_t, int32_t, uint32_t, uint64_t) = r.once ? &CGObject_C::EffectOnceHandler : nullptr;
++
++                if (r.unit) {
++                    WOWGUID guid{ r.unit };
++                    if (!ClntObjMgrObjectPtr(guid, TYPEMASK_OBJECT, __FILE__, __LINE__)) return 0;
++                    CEffect* effect = new (SMemAlloc(sizeof(CEffect), __FILE__, __LINE__, 0)) CEffect();
++                    effect->AddEffect(r.attachment, r.spellId, nullptr, &rec, &guid, &guid, flags, callback, nullptr, 0, nullptr);
++                    effect->Release();
++                } else {
++                    const C3Vector at(r.position[0], r.position[1], r.position[2]);
++                    CEffect* effect = new (SMemAlloc(sizeof(CEffect), __FILE__, __LINE__, 0)) CEffect();
++                    effect->InitAtPosition(r.spellId, nullptr, &rec, flags, callback, &at, 0, WOWGUID{ 0 });
++                    effect->Release();
++                }
++
++                if (r.once) return 0;
++                m_live[slot] = true;
++                Playing p;
++                p.unit = r.unit; p.spellId = r.spellId; p.rec = slot; p.attachment = r.attachment;
++                m_playing[++m_next] = p;
++                return m_next;
++            }
++
++            uint32_t StartSound(const SoundRequest& r) override
++            {
++                const bool loops = SI2::IsSoundKitLooping(r.soundId) != 0;
++                if (loops && r.once) {
++                    wxl::LogCat("SPELLFX", "sound %u loops but its row has no end event: not played (spell %u)", r.soundId, r.spellId);
++                    return 0;
++                }
++
++                C3Vector at(r.position[0], r.position[1], r.position[2]);
++                if (r.unit) {
++                    CGObject_C* object = ClntObjMgrObjectPtr(WOWGUID{ r.unit }, TYPEMASK_OBJECT, __FILE__, __LINE__);
++                    if (!object) return 0;
++                    at = object->GetPosition();
++                } else if (!r.hasPosition) {
++                    return 0;
++                }
++
++                for (auto it = m_oneShots.begin(); it != m_oneShots.end();) {
++                    if (SI2::IsPlaying(&*it)) ++it; else it = m_oneShots.erase(it);
++                }
++
++                std::list<SE2SoundKitObject>& owner = r.once ? m_oneShots : m_held;
++                owner.emplace_back();
++                SE2SoundKitObject* sound = &owner.back();
++
++                SE2SoundKitProperties properties;
++                properties.ResetToDefaults();
++                properties.m_loopMode = loops ? 1 : 2;
++                SI2::PlaySoundKit(static_cast<int32_t>(r.soundId), &at, sound, &properties, 0, nullptr, 1, 0);
++                if (r.unit) SI2::AttachToObject(sound, WOWGUID{ r.unit });
++
++                if (r.once) return 0;
++                Playing p;
++                p.sound = true; p.object = sound;
++                m_playing[++m_next] = p;
++                return m_next;
++            }
++
++            void Stop(uint32_t handle) override
++            {
++                auto it = m_playing.find(handle);
++                if (it == m_playing.end()) return;
++                const Playing p = it->second;
++                m_playing.erase(it);
++
++                if (p.sound) {
++                    SI2::StopSound(p.object, 0, 0.15f, 1);
++                    for (auto s = m_held.begin(); s != m_held.end(); ++s) {
++                        if (&*s == p.object) { m_held.erase(s); break; }
++                    }
++                    return;
++                }
++
++                m_live[p.rec] = false;
++                if (p.unit) {
++                    if (CGObject_C* object = ClntObjMgrObjectPtr(WOWGUID{ p.unit }, TYPEMASK_OBJECT, __FILE__, __LINE__)) {
++                        CEffect::DestroyMatchingEffects(object, &m_recs[p.rec], p.attachment, static_cast<int32_t>(p.spellId), 0, nullptr);
++                    }
++                } else {
++                    CEffect::WxlDestroyOrphans(&m_recs[p.rec]);
++                }
++            }
++
++            uint32_t Random() override { return static_cast<uint32_t>(rand()); }
++
++        private:
++            SpellVisualEffectNameRec m_recs[kRecs] = {};
++            bool m_live[kRecs] = {};
++            uint32_t m_nextRec = 0;
++            uint32_t m_next = 0;
++            std::unordered_map<uint32_t, Playing> m_playing;
++            std::list<SE2SoundKitObject> m_held, m_oneShots;
++        };
++
++        std::string ReadFile(const std::string& folder, const char* name)
++        {
++            std::ifstream in(folder + "/" + name, std::ios::binary);
++            if (!in) {
++                wxl::LogCat("SPELLFX", "%s/%s not found", folder.c_str(), name);
++                return std::string();
++            }
++            return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++        }
++
++        // Loaded at first use; null when [SpellFx] Enabled=0.
++        Dispatcher* Get()
++        {
++            static ClientBackend* backend = nullptr;
++            static std::unique_ptr<Dispatcher> dispatcher;
++            static bool tried = false;
++
++            if (!tried) {
++                tried = true;
++                if (wxl::ini::GetBool("SpellFx", "Enabled", true)) {
++                    const std::string folder = wxl::ini::GetText("SpellFx", "Folder", "SpellFx");
++                    Data data = LoadData([&](const char* name) { return ReadFile(folder, name); });
++                    wxl::LogCat("SPELLFX", "loaded %u spells, %u kits", static_cast<uint32_t>(data.spells.size()), static_cast<uint32_t>(data.kits.size()));
++                    backend = new ClientBackend();
++                    dispatcher.reset(new Dispatcher(std::move(data), *backend));
++                }
++            }
++
++            return dispatcher.get();
++        }
++
++        void OnHubEvent(Event event, const Context& c, void*)
++        {
++            if (Dispatcher* d = Get()) d->OnEvent(event, c);
++        }
++    }
++
++    void AttachRuntime(Hub& hub) { hub.Subscribe(&OnHubEvent, nullptr); }
++
++    bool SuppressStock(uint32_t spellId)
++    {
++        Dispatcher* d = Get();
++        return d && d->Handles(spellId) && wxl::ini::GetBool("SpellFx", "SuppressStock", true);
++    }
++
++    const SpellVisualKitRec* StripKit(const SpellVisualKitRec* kit)
++    {
++        // cached: effects may keep the pointer
++        static std::unordered_map<int32_t, SpellVisualKitRec> stripped;
++        if (!kit) return nullptr;
++
++        auto it = stripped.find(kit->m_id);
++        if (it != stripped.end()) return &it->second;
++
++        SpellVisualKitRec copy = *kit;
++        copy.m_headEffect = copy.m_chestEffect = copy.m_baseEffect = 0;
++        copy.m_leftHandEffect = copy.m_rightHandEffect = copy.m_breathEffect = 0;
++        copy.m_leftWeaponEffect = copy.m_rightWeaponEffect = copy.m_worldEffect = 0;
++        copy.m_specialEffect[0] = copy.m_specialEffect[1] = copy.m_specialEffect[2] = 0;
++        copy.m_soundID = 0;
++        copy.m_shakeID = 0;
++        for (int i = 0; i < 4; ++i) copy.m_charProc[i] = -1;    // 0 is a real procedure (chain effect)
++        return &stripped.emplace(kit->m_id, copy).first->second;
++    }
++
++    std::vector<LaunchMissile> MissilesFor(uint64_t caster, uint32_t spellId)
++    {
++        std::vector<LaunchMissile> out;
++        Dispatcher* d = Get();
++        if (!d || !d->Handles(spellId)) return out;
++
++        for (const MissileRow& row : d->Missiles(caster, spellId)) {
++            if (const EffectName* name = d->FindEffectName(row.effectName)) out.push_back({ row, name->path.c_str(), name->scale });
++        }
++
++        return out;
++    }
++
++    void RuntimeDropUnit(uint64_t unit) { if (Dispatcher* d = Get()) d->DropUnit(unit); }
++    void RuntimeReset() { if (Dispatcher* d = Get()) d->Reset(); }
++}
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
+@@ -0,0 +1,132 @@
++// Spell FX: the sidecar tables and their CSV reader. No engine headers. See README.md.
++#pragma once
++
++#include <cstdint>
++#include <cstdlib>
++#include <map>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace spellfx
++{
++    struct SpellRow   { uint32_t visual = 0; int priority = 0; int weight = 1; uint32_t condition[3] = { 0, 0, 0 }; std::string pickMode; };
++    struct EventRow   { uint32_t start = 0, end = 0, target = 0, kit = 0; int missileSlot = -1; };
++    struct KitEffect  { uint32_t type = 0, ref = 0; int attachment = 19; float scale = 1.0f; };
++    struct EffectName { std::string path; float scale = 1.0f; };
++    struct MissileRow { int slot = 0; uint32_t effectName = 0, motion = 0, sound = 0; int impactAttachment = 34; };
++
++    struct Data
++    {
++        std::map<uint32_t, std::vector<SpellRow>>   spells;       // by SpellID
++        std::map<uint32_t, uint32_t>                visualSet;    // VisualID -> MissileSetID
++        std::map<uint32_t, std::vector<EventRow>>   events;       // by VisualID
++        std::map<uint32_t, std::vector<KitEffect>>  kits;         // by KitID
++        std::map<uint32_t, EffectName>              effectNames;  // by EffectNameID
++        std::map<uint32_t, std::vector<MissileRow>> missiles;     // by MissileSetID
++    };
++
++    // ';' separated, the first line that is not empty or a '#' comment names the columns.
++    class Csv
++    {
++    public:
++        explicit Csv(const std::string& text)
++        {
++            std::istringstream in(text);
++            std::string line;
++            while (std::getline(in, line))
++            {
++                if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
++                const std::string trimmed = Trim(line);
++                if (trimmed.empty() || trimmed[0] == '#') continue;
++                std::vector<std::string> cells;
++                size_t from = 0;
++                for (;;)
++                {
++                    const size_t to = line.find(';', from);
++                    cells.push_back(Trim(line.substr(from, to == std::string::npos ? std::string::npos : to - from)));
++                    if (to == std::string::npos) break;
++                    from = to + 1;
++                }
++                if (m_columns.empty()) m_columns = cells; else m_rows.push_back(cells);
++            }
++        }
++
++        size_t Rows() const { return m_rows.size(); }
++
++        std::string Text(size_t row, const char* column) const
++        {
++            for (size_t i = 0; i < m_columns.size(); ++i)
++                if (m_columns[i] == column) return i < m_rows[row].size() ? m_rows[row][i] : std::string();
++            return std::string();
++        }
++        long Int(size_t row, const char* column, long fallback = 0) const
++        {
++            const std::string s = Text(row, column);
++            return s.empty() ? fallback : std::strtol(s.c_str(), nullptr, 10);
++        }
++        float Float(size_t row, const char* column, float fallback) const
++        {
++            const std::string s = Text(row, column);
++            return s.empty() ? fallback : std::strtof(s.c_str(), nullptr);
++        }
++
++    private:
++        static std::string Trim(const std::string& s)
++        {
++            const size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
++            return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
++        }
++        std::vector<std::string> m_columns;
++        std::vector<std::vector<std::string>> m_rows;
++    };
++
++    // `read(name)` returns the text of one file, empty when it is missing.
++    template <class Read> Data LoadData(Read read)
++    {
++        Data d;
++        { Csv c(read("Spells.csv"));
++          for (size_t i = 0; i < c.Rows(); ++i)
++          {
++              SpellRow r;
++              r.visual = c.Int(i, "VisualID"); r.priority = c.Int(i, "Priority"); r.weight = c.Int(i, "Weight", 1);
++              r.condition[0] = c.Int(i, "ConditionID1"); r.condition[1] = c.Int(i, "ConditionID2"); r.condition[2] = c.Int(i, "ConditionID3");
++              r.pickMode = c.Text(i, "PickMode");
++              if (c.Int(i, "SpellID") && r.visual) d.spells[c.Int(i, "SpellID")].push_back(r);
++          } }
++        { Csv c(read("Visuals.csv"));
++          for (size_t i = 0; i < c.Rows(); ++i)
++              if (c.Int(i, "VisualID")) d.visualSet[c.Int(i, "VisualID")] = c.Int(i, "MissileSetID"); }
++        { Csv c(read("Events.csv"));
++          for (size_t i = 0; i < c.Rows(); ++i)
++          {
++              EventRow r;
++              r.start = c.Int(i, "StartEvent"); r.end = c.Int(i, "EndEvent"); r.target = c.Int(i, "Target");
++              r.kit = c.Int(i, "KitID"); r.missileSlot = c.Int(i, "MissileSlot", -1);
++              if (c.Int(i, "VisualID") && r.start && r.kit) d.events[c.Int(i, "VisualID")].push_back(r);
++          } }
++        { Csv c(read("KitEffects.csv"));
++          for (size_t i = 0; i < c.Rows(); ++i)
++          {
++              KitEffect r;
++              r.type = c.Int(i, "EffectType"); r.ref = c.Int(i, "Ref");
++              r.attachment = c.Int(i, "Attachment", 19); r.scale = c.Float(i, "Scale", 1.0f);
++              if (c.Int(i, "KitID") && r.type && r.ref) d.kits[c.Int(i, "KitID")].push_back(r);
++          } }
++        { Csv c(read("EffectNames.csv"));
++          for (size_t i = 0; i < c.Rows(); ++i)
++          {
++              EffectName r{ c.Text(i, "ModelPath"), c.Float(i, "Scale", 1.0f) };
++              if (c.Int(i, "EffectNameID") && !r.path.empty()) d.effectNames[c.Int(i, "EffectNameID")] = r;
++          } }
++        { Csv c(read("Missiles.csv"));
++          for (size_t i = 0; i < c.Rows(); ++i)
++          {
++              MissileRow r;
++              r.slot = c.Int(i, "Slot"); r.effectName = c.Int(i, "EffectNameID"); r.motion = c.Int(i, "MotionID");
++              r.sound = c.Int(i, "SoundID"); r.impactAttachment = c.Int(i, "ImpactAttachment", 34);
++              if (c.Int(i, "MissileSetID") && r.effectName) d.missiles[c.Int(i, "MissileSetID")].push_back(r);
++          } }
++        return d;
++    }
++}
+--- a/Tools/WxlModuleTest/spellfx_hub_test.cpp
++++ b/Tools/WxlModuleTest/spellfx_hub_test.cpp
+@@ -1,6 +1,8 @@
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h"
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxArea.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h"
+ #include <cassert>
++#include <fstream>
+ #include <cstdio>
+ #include <vector>
+ using namespace spellfx;
+@@ -8,8 +10,44 @@
+ struct Seen { Event e; uint64_t inst; EndReason r; };
+ static void Record(Event e, const Context& c, void* u) { static_cast<std::vector<Seen>*>(u)->push_back({ e, c.instance, c.reason }); }
+ 
++struct Fake : Backend
++{
++    uint32_t next = 0, models = 0, sounds = 0, stops = 0;
++    uint32_t StartModel(const ModelRequest& r) override { ++models; return r.once ? 0 : ++next; }
++    uint32_t StartSound(const SoundRequest& r) override { ++sounds; return r.once ? 0 : ++next; }
++    void Stop(uint32_t) override { ++stops; }
++    uint32_t Random() override { return 0; }
++};
++
++// the shipped placeholder tables, with their commented spell row switched on
++static void TestDispatcher()
++{
++    Data data = LoadData([](const char* name) {
++        std::ifstream in(std::string("SpellFx/") + name);
++        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++        const size_t at = text.find("#90073");
++        if (at != std::string::npos) text.erase(at, 1);
++        return text;
++    });
++    assert(data.spells.count(90073) && data.kits.size() == 3 && data.missiles[100].size() == 1);
++
++    Fake fake; Dispatcher d(data, fake); Hub hub;
++    hub.Subscribe([](Event e, const Context& c, void* u) { static_cast<Dispatcher*>(u)->OnEvent(e, c); }, &d);
++    Context c; c.spellId = 90073; c.caster = 1; c.target = 2;
++
++    hub.Begin(Phase::Precast, 1, 0, 1, c);
++    assert(fake.models == 2 && fake.sounds == 1 && d.ActiveCount() == 3);
++    hub.End(Phase::Precast, 1, 0, EndReason::Finished, 1);
++    assert(fake.stops == 3 && d.ActiveCount() == 0);
++    hub.Emit(Event::Cast, c);
++    hub.Emit(Event::Impact, c);
++    assert(fake.models == 3 && fake.sounds == 3 && d.ActiveCount() == 0);
++    assert(d.Missiles(1, 90073).size() == 1 && !d.Handles(133));
++}
++
+ int main()
+ {
++    TestDispatcher();
+     Hub hub; std::vector<Seen> s; hub.Subscribe(&Record, &s);
+     Context c; c.spellId = 133; c.caster = 7;
+ 
+--- /dev/null
++++ b/SpellFx/EffectNames.csv
+@@ -0,0 +1,5 @@
++# Replace the placeholder paths with models in your client (same form as SpellVisualEffectName.dbc).
++EffectNameID;ModelPath;Scale
++1;Spells\PLACEHOLDER_Precast_Hand.mdx;1.0
++2;Spells\PLACEHOLDER_Missile.mdx;1.0
++3;Spells\PLACEHOLDER_Impact.mdx;1.0
+--- /dev/null
++++ b/SpellFx/Spells.csv
+@@ -0,0 +1,4 @@
++# Which spells this system draws. Remove the '#' of a row to use it. Copy this folder next to the client's exe.
++# A row with any ConditionID other than 0 is never chosen yet. PickMode (between rows of equal priority): random or alternate.
++SpellID;VisualID;Priority;Weight;ConditionID1;ConditionID2;ConditionID3;PickMode
++#90073;500;0;1;0;0;0;random
+--- /dev/null
++++ b/SpellFx/Events.csv
+@@ -0,0 +1,6 @@
++# Target: 1 caster, 2 target (each unit hit), 3 area position, 4 target but not caster. EndEvent 13 = play once.
++# MissileSlot (events 4, 5, 6): empty = every missile.
++VisualID;StartEvent;EndEvent;Target;KitID;MissileSlot
++500;1;2;1;1000;
++500;3;13;1;1001;
++500;6;13;2;1002;
+--- /dev/null
++++ b/SpellFx/Visuals.csv
+@@ -0,0 +1,2 @@
++VisualID;MissileSetID
++500;100
+--- /dev/null
++++ b/SpellFx/Missiles.csv
+@@ -0,0 +1,3 @@
++# One row per missile model of a set; all rows launch together. MotionID: SpellMissileMotion.dbc (0 = straight).
++MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment
++100;0;2;0;900004;34
+--- /dev/null
++++ b/SpellFx/Conditions.csv
+@@ -0,0 +1,2 @@
++# Placeholder: not read yet.
++ConditionID;Type;Unit;RefSpellID
+--- /dev/null
++++ b/SpellFx/KitEffects.csv
+@@ -0,0 +1,9 @@
++# EffectType 2: model (Ref = EffectNameID). EffectType 5: sound (Ref = SoundEntries.dbc ID).
++# Attachment (M2): 19 base, 20 head, 34 chest, 21 left hand, 22 right hand, 17 breath.
++KitID;EffectType;Ref;Attachment;Scale
++1000;2;1;21;1.0
++1000;2;1;22;1.0
++1000;5;900001;;
++1001;5;900002;;
++1002;2;3;34;1.0
++1002;5;900003;;
+--- a/WoW/Source/Magic/MagicClient/SpellFx/README.md
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -1,7 +1,8 @@
+ # Spell FX hooks
+ 
+-The client reports the moments of a spell's life as events, numbered as retail's `SpellVisualEvent.StartEvent / EndEvent`. The hooks only report.
+-They draw nothing and change no native behaviour; the native visuals still play.
++The client reports the moments of a spell's life as events, numbered as retail's `SpellVisualEvent.StartEvent / EndEvent`
++(1 to 12; 14 to 17 have this client's own meaning). The hooks only report.
++The hooks themselves only report. The dispatcher below listens to them and draws your own visuals.
+ 
+ ## Files
+ 
+@@ -9,8 +10,46 @@
+ |---|---|
+ | `SpellFxHub.h` | Events, context, start/end pairing, listeners. No engine headers. |
+ | `SpellFxHooks.h/.cpp` | The functions the client calls, `Subscribe`, and the log listener. |
++| `SpellFxArea.h` | Which spells count as area (14) or zone (16) spells. |
++| `SpellFxData.h` | The sidecar tables and CSV reader. |
++| `SpellFxDispatcher.h` | Picks the visual, matches events to kits, tracks what to stop. |
++| `SpellFxRuntime.h/.cpp` | The client side: models, sounds, stock suppression, missiles. |
+ | `Tools/WxlModuleTest/run_spellfx_tests.sh` | Tests the hub off the client. |
+ 
++## The dispatcher
++
++Copy the `SpellFx` folder (at the repository root) next to the client's exe. It is read once, at first use: restart to reload.
++
++`WXLSetup.ini`:
++
++```ini
++[SpellFx]
++Enabled=1         ; 0 = no dispatcher
++SuppressStock=1   ; 0 = stock visuals and missiles stay, yours play on top
++Folder=SpellFx
++```
++
++| File | Columns |
++|---|---|
++| `Spells.csv` | `SpellID;VisualID;Priority;Weight;ConditionID1;ConditionID2;ConditionID3;PickMode` |
++| `Visuals.csv` | `VisualID;MissileSetID` |
++| `Events.csv` | `VisualID;StartEvent;EndEvent;Target;KitID;MissileSlot` |
++| `KitEffects.csv` | `KitID;EffectType;Ref;Attachment;Scale` |
++| `EffectNames.csv` | `EffectNameID;ModelPath;Scale` |
++| `Missiles.csv` | `MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment` |
++| `Conditions.csv` | placeholder, not read |
++
++* **Choosing a visual:** all three conditions of a row must hold. Conditions are not written yet, so a row with any non-zero ID is never chosen.
++  Among the rest the highest `Priority` wins; ties go by `PickMode` (`random` by `Weight`, or `alternate`). The choice is made at precast, or at cast.
++* **Effect types:** 2 (model) and 5 (sound). Others are ignored.
++* **Targets:** 1 caster, 2 target (each unit hit on Cast), 3 position, 4 target but not caster. 5 is not supported.
++* **EndEvent** 0, 13 or 15 plays once. Anything else keeps the effect until that event. A looping sound needs such an end event.
++* **Suppression** covers the whole spell: stock models, sounds, shakes, chain effects, ground art and missiles. Stock animations stay.
++  List a triggered spell (25346) separately from its channel (25345).
++* **Missiles** need a spell speed above 0. `MotionID` 0 flies straight; the motion's `MissileCount` multiplies the row. They leave at once,
++  without waiting for the cast animation's release point. The launch point is the client's default for the caster.
++* **Not covered:** trajectory (arcing, player-aimed) casts keep their stock missile, without its kits.
++
+ ## Listening
+ 
+ ```cpp
+@@ -28,9 +67,23 @@
+ * Every Start is followed by one End with the same `instance` and the same stored context, plus a `reason`.
+   Keep what you create in a map keyed by `instance`, and remove it on the End.
+ * `Cast` and `Impact` have no End.
++* `AreaHitStart` and `AreaHitEnd` arrive back to back.
+ * A repeat of a running Start (same spell) is ignored. Another spell in the same place (an aura slot) ends the old one as `Replaced`.
+ * A listener gets only events that happen after it subscribes.
+ 
++## Context
++
++| Field | Meaning |
++|---|---|
++| `spellId` | The spell that raised the event (a triggered spell has its own id). |
++| `caster`, `target` | GUIDs; 0 = none or unknown. |
++| `hasPosition`, `position` | A world position, when the event has one. |
++| `durationMs` | `PrecastStart`: the cast time. |
++| `missileIndex` | Which missile, for travel and missile impacts. |
++| `hits`, `hitCount`, `misses`, `missCount` | `Cast` only; the arrays are valid during the callback. |
++| `instance` | Pairs a Start with its End. |
++| `reason` | End events: 1 Finished, 2 Interrupted, 3 Replaced, 4 Removed, 5 WorldLeave. |
++
+ ## Events
+ 
+ | No. | Event | Raised from | `caster` / `target` | Notes |
+@@ -68,10 +121,28 @@
+ * 16 depends on the server putting an aura on each unit in the zone. A zone that only deals damage raises 14-like hits or nothing.
+ * The caster of an area aura holds it too, so also raises 16.
+ 
++## Writing rows against these events
++
++* **Triggered spells use their own id.** A channel's visuals go on the channel spell; its per-tick hits and missiles on the triggered spell.
++
++| Spell | Channel or zone (events 11/12, 16/17) | Per tick (3, 6, 14) |
++|---|---|---|
++| Arcane Missiles | 25345 | 25346 (4 missiles) |
++| Mind Flay | 48156 | 58381 |
++| Mind Sear | 48045 | 49821 |
++| Blizzard | 10 | 42208 |
++| Consecration | 26573 | none: only the aura is reported |
++
++* **Several missiles give several impacts**, one each. Decide per row whether an effect plays for each or once.
++* **An area spell gives one Impact and one AreaHit per unit.** Place a single ground burst on `Cast` (3).
++* **The caster can be among the units hit** (a channel spell with an effect on itself). Filter by target type where needed.
++* **Zone ticks raise 14 too** (Blizzard), alongside the 16 the unit already has.
++
+ ## Known limits
+ 
+-* **Missiles come from the native visual.** A spell with a speed but no native missile raises no TravelStart, TravelEnd or Impact.
+-  Your sidecar system needs a native missile on such spells, or must launch its own later.
++* **Travel events need a missile**: a stock one, or a row in `Missiles.csv` for a listed spell.
++* `ChannelEnd` reports `Finished` for an interrupted channel too; only death and replacement differ.
++* A new stack or a refresh of an aura raises nothing.
+ * A channel's target is the one at the start; a later change of channel object is not reported.
+ * A unit that comes into view already channelling or casting may not raise a Start.
+ * For other units the client may not report a cast that stopped. Give precast effects a time limit from `durationMs` too.
+@@ -89,7 +160,7 @@
+ Log=1
+ ```
+ 
+-Category `SPELLFX`: `number name spell inst caster target reason hits missile`.
++Category `SPELLFX`: `number name spell inst caster target reason hits missile pos hasPosition x y z`.
+ 
+ ## In-game check
+ 
+@@ -98,6 +169,14 @@
+ | Cast a spell with a cast time and a projectile | 1, 2 (reason 1), 3, 4, 5, 6 |
+ | Move during the cast | 1, 2 (reason 2), nothing else |
+ | Instant buff, then cancel it | 3, 6, 7, then 8 |
+-| Channel, then interrupt it | 11, then 12 |
++| Channel, then interrupt it | 11, then 12 (reason 1) |
+ | Persistent ground spell (Blizzard, Consecration) | 9, then 10 |
++| A creature enters a ground area, then leaves | 7 and 16, then 8 and 17 |
++| Instant area spell hits a unit | 3, 6, 14, 15 |
+ | Teleport while buffed | End events with reason 5 |
++
++## Tested so far (from WXL.log)
++
++* Seen and matching: 1 to 12, and 14 to 17. Missile sets, triggered channel spells, leaving view and leaving the world.
++* 16/17 with a unit leaving early: Blizzard and Consecration.
++* Not yet seen: a unit re-entering the same zone, area auras (paladin), unit death during a cast or channel, bouncing missiles.
