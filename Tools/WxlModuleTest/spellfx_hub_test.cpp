@@ -12,9 +12,12 @@ static void Record(Event e, const Context& c, void* u) { static_cast<std::vector
 
 struct Fake : Backend
 {
-    uint32_t next = 0, models = 0, sounds = 0, stops = 0;
+    uint32_t next = 0, models = 0, sounds = 0, stops = 0, procs = 0, anims = 0, shakes = 0;
     uint32_t StartModel(const ModelRequest& r) override { ++models; return r.once ? 0 : ++next; }
     uint32_t StartSound(const SoundRequest& r) override { ++sounds; return r.once ? 0 : ++next; }
+    uint32_t StartProcedure(const ProcedureRequest& r) override { ++procs; return r.once ? 0 : ++next; }
+    uint32_t StartAnimation(const AnimationRequest& r) override { ++anims; return r.once ? 0 : ++next; }
+    void PlayShake(const ShakeRequest&) override { ++shakes; }
     void Stop(uint32_t) override { ++stops; }
     uint32_t Random() override { return 0; }
 };
@@ -43,6 +46,25 @@ static void TestDispatcher()
     hub.Emit(Event::Impact, c);
     assert(fake.models == 3 && fake.sounds == 3 && d.ActiveCount() == 0);
     assert(d.Missiles(1, 90073).size() == 1 && !d.Handles(133));
+
+    // effect type 1 starts a procedure and its end event stops it
+    assert(data.procedures.size() == 4 && data.procedures[2].proc == 14 && data.procedures[2].param[2] == 0.5f);
+    data.kits[1000] = { { 1, 1, 19, 1.0f } };
+    Fake f2; Dispatcher d2(data, f2); Context start = c; start.instance = 9;
+    d2.OnEvent(Event::PrecastStart, start);
+    assert(f2.procs == 1 && d2.ActiveCount() == 1);
+    d2.OnEvent(Event::PrecastEnd, start);
+    assert(f2.stops == 1 && d2.ActiveCount() == 0);
+
+    // animations are held until the end event; shakes need no stop
+    assert(!d2.Animates(90073));
+    data.kits[1000] = { { 6, 51, 19, 1.0f }, { 3, 2, 19, 1.0f } };
+    Fake f3; Dispatcher d3(data, f3);
+    assert(d3.Animates(90073));
+    d3.OnEvent(Event::PrecastStart, start);
+    assert(f3.anims == 1 && f3.shakes == 1 && d3.ActiveCount() == 1);
+    d3.OnEvent(Event::PrecastEnd, start);
+    assert(f3.stops == 1);
 }
 
 int main()

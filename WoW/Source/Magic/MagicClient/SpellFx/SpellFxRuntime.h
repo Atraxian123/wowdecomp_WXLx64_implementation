@@ -14,8 +14,14 @@ namespace spellfx
     /// True when the stock visual of this spell must not be drawn ([SpellFx] SuppressStock, and the spell is in Spells.csv).
     bool SuppressStock(uint32_t spellId);
 
-    /// The kit with its models, sound, shake and procedures removed; its animations stay.
-    const SpellVisualKitRec* StripKit(const SpellVisualKitRec* kit);
+    /// The kit with its models, sound, shake and procedures removed, and its animations when asked.
+    const SpellVisualKitRec* StripKit(const SpellVisualKitRec* kit, bool dropAnimations);
+
+    /// True when the spell is suppressed and has its own animation rows.
+    bool OwnsAnimations(uint32_t spellId);
+
+    /// The animation an effect row is holding on this unit.
+    bool HeldAnimation(uint64_t unit, uint32_t* animationId);
 
     /// The missiles to launch for this cast; empty for a spell that is not ours.
     struct LaunchMissile { MissileRow row; const char* modelPath; float scale; };

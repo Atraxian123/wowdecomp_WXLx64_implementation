@@ -1,0 +1,7 @@
+# The CharProc slots of SpellVisualKit.dbc, one procedure per row. Use from KitEffects.csv: EffectType 1, Ref = ProcedureID.
+# Colours are 0xRRGGBB written as a decimal number. Test each row in game.
+ProcedureID;CharProc;CharParamZero;CharParamOne;CharParamTwo;CharParamThree;Comment
+1;1;16711680;0;0;0;red tint
+2;14;0.5;0;0.5;0;half transparent, 0.5 s fade
+3;11;0;0;0;0;freeze the animation
+4;13;16777215;0;0.3;0;white flash for 0.3 s

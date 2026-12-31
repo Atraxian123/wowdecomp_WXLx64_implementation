@@ -14,19 +14,64 @@ The hooks themselves only report. The dispatcher below listens to them and draws
 | `SpellFxData.h` | The sidecar tables and CSV reader. |
 | `SpellFxDispatcher.h` | Picks the visual, matches events to kits, tracks what to stop. |
 | `SpellFxRuntime.h/.cpp` | The client side: models, sounds, stock suppression, missiles. |
-| `Tools/WxlModuleTest/run_spellfx_tests.sh` | Tests the hub off the client. |
+| `Tools/WxlModuleTest/run_spellfx_tests.sh` | Tests the hub and dispatcher off the client. |
 
 ## The dispatcher
 
-Copy the `SpellFx` folder (at the repository root) next to the client's exe. It is read once, at first use: restart to reload.
+The dispatcher reads the CSVs, picks a visual for the spell, and plays its rows when the events arrive.
 
-`WXLSetup.ini`:
+### Effects added
+
+| Type | Effect | `Ref` is | Other columns used | Ends on its own | Confirmed in game |
+|---|---|---|---|---|---|
+| 1 | Procedure | `ProcedureID` in `SpellVisualProcedures.csv` | | some (see below) | not yet |
+| 2 | Model | `EffectNameID` in `EffectNames.csv` | `Attachment`, `Scale` | with `EndEvent` 0, 13, 15 | not reported per effect |
+| 3 | Camera shake | `SpellEffectCameraShakes.dbc` ID | | yes | not yet |
+| 5 | Sound | `SoundEntries.dbc` ID | | with `EndEvent` 0, 13, 15 | not reported per effect |
+| 6 | Animation | `AnimationData.dbc` ID | | with `EndEvent` 0, 13, 15 | not yet |
+
+Also added: replacement missiles (`Missiles.csv`) and suppression of the stock visual.
+
+Not added: retail types 4, 7 to 14 and 16 to 20 (unit sounds, dissolve, edge glow, beams, decals and so on), conditions,
+target type 5, start and end time offsets.
+
+### Building the client
+
+From a Developer PowerShell, in the repository root:
+
+```powershell
+cmake -S . -B build/x64 -G "Visual Studio 17 2022" -A x64
+cmake --build build/x64 --config Release --target WowClient --parallel
+```
+
+The client is written to `bin/Win/WowClient64.exe`. New `.cpp` files in `SpellFx` are picked up by CMake on their own.
+The CSVs are not compiled: they are read at run time, so editing one only needs a client restart.
+
+The logic (not the client code) can be tested with `sh Tools/WxlModuleTest/run_spellfx_tests.sh` (needs `g++`).
+
+### Installing
+
+1. Copy the `SpellFx` folder next to the client's exe (`bin/Win/SpellFx/`).
+2. Add to `WXLSetup.ini`:
 
 ```ini
 [SpellFx]
 Enabled=1         ; 0 = no dispatcher
 SuppressStock=1   ; 0 = stock visuals and missiles stay, yours play on top
 Folder=SpellFx
+Log=1             ; needs [Log] Enabled=1
+```
+
+### Filling in the CSVs
+
+Cells are separated by `;`. A line starting with `#` is ignored. Columns are found by name, and a missing one takes its default.
+
+```
+Spells.csv (SpellID -> VisualID)
+  Events.csv (VisualID: when, on whom -> KitID)
+    KitEffects.csv (KitID: what -> Ref)
+  Visuals.csv (VisualID -> MissileSetID)
+    Missiles.csv (MissileSetID: one row per missile)
 ```
 
 | File | Columns |
@@ -36,19 +81,173 @@ Folder=SpellFx
 | `Events.csv` | `VisualID;StartEvent;EndEvent;Target;KitID;MissileSlot` |
 | `KitEffects.csv` | `KitID;EffectType;Ref;Attachment;Scale` |
 | `EffectNames.csv` | `EffectNameID;ModelPath;Scale` |
-| `Missiles.csv` | `MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment` |
+| `Missiles.csv` | `MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment;LaunchAttachment;FollowHeight;FollowDropSpeed;FollowApproach;FollowFlags` |
+| `SpellVisualProcedures.csv` | `ProcedureID;CharProc;CharParamZero;CharParamOne;CharParamTwo;CharParamThree` |
 | `Conditions.csv` | placeholder, not read |
 
-* **Choosing a visual:** all three conditions of a row must hold. Conditions are not written yet, so a row with any non-zero ID is never chosen.
-  Among the rest the highest `Priority` wins; ties go by `PickMode` (`random` by `Weight`, or `alternate`). The choice is made at precast, or at cast.
-* **Effect types:** 2 (model) and 5 (sound). Others are ignored.
-* **Targets:** 1 caster, 2 target (each unit hit on Cast), 3 position, 4 target but not caster. 5 is not supported.
-* **EndEvent** 0, 13 or 15 plays once. Anything else keeps the effect until that event. A looping sound needs such an end event.
-* **Suppression** covers the whole spell: stock models, sounds, shakes, chain effects, ground art and missiles. Stock animations stay.
-  List a triggered spell (25346) separately from its channel (25345).
-* **Missiles** need a spell speed above 0. `MotionID` 0 flies straight; the motion's `MissileCount` multiplies the row. They leave at once,
-  without waiting for the cast animation's release point. The launch point is the client's default for the caster.
-* **Not covered:** trajectory (arcing, player-aimed) casts keep their stock missile, without its kits.
+### The files, one by one
+
+An ID is a number you choose, except where it points into a `.dbc`. A row that lacks a required value is skipped without a message.
+
+#### Spells.csv
+
+Says which spells the dispatcher draws, and with which visual. Several rows may share a `SpellID`.
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `SpellID` | `Spell.dbc` ID | required |
+| `VisualID` | your visual, used by `Visuals.csv` and `Events.csv` | required |
+| `Priority` | the highest one wins | 0 |
+| `Weight` | share of a `random` pick between equal priorities | 1 |
+| `ConditionID1` to `3` | rows of `Conditions.csv`; all must hold. Not written yet: any non-zero value disables the row | 0 |
+| `PickMode` | `random` or `alternate`; read from the first of the tied rows | random |
+
+#### Visuals.csv
+
+Gives a visual its missiles. A visual with no missiles needs no row.
+
+| Column | Meaning |
+|---|---|
+| `VisualID` | the visual |
+| `MissileSetID` | a set in `Missiles.csv` |
+
+#### Events.csv
+
+The timeline of a visual: which kit plays, when and on whom. One row per moment.
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `VisualID` | the visual | required |
+| `StartEvent` | event number that starts the kit | required |
+| `EndEvent` | event number that stops it; 0 or 13 = play once | 0 |
+| `Target` | 1 to 4, see above; without it nothing plays | 0 |
+| `KitID` | a kit in `KitEffects.csv` | required |
+| `MissileSlot` | only for this missile (events 4, 5, 6) | every missile |
+
+#### KitEffects.csv
+
+What a kit does. Rows with the same `KitID` play together.
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `KitID` | the kit | required |
+| `EffectType` | 1, 2, 3, 5 or 6 | required |
+| `Ref` | what the type points to, see "Effects added" | required (0 is valid for type 6: Stand) |
+| `Attachment` | M2 attachment, type 2 only | 19 |
+| `Scale` | multiplies the model's scale, type 2 only | 1.0 |
+
+#### EffectNames.csv
+
+The models, used by type 2 rows and by missiles.
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `EffectNameID` | your ID | required |
+| `ModelPath` | path inside the client data, as in `SpellVisualEffectName.dbc` | required |
+| `Scale` | base size | 1.0 |
+
+#### Missiles.csv
+
+One row per missile model. All rows of a set launch together.
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `MissileSetID` | the set | required |
+| `Slot` | number that `MissileSlot` in `Events.csv` refers to | 0 |
+| `EffectNameID` | the model | required |
+| `MotionID` | `SpellMissileMotion.dbc` ID | 0 (straight) |
+| `SoundID` | `SoundEntries.dbc` ID carried by the missile | 0 (silent) |
+| `ImpactAttachment` | M2 attachment on the target it flies to | 34 |
+| `LaunchAttachment` | M2 attachment on the caster it leaves from | client default |
+| `FollowHeight`, `FollowDropSpeed`, `FollowApproach`, `FollowFlags` | ground following, as `SpellVisual.dbc` `MissileFollowGround…` | none |
+
+#### SpellVisualProcedures.csv
+
+One `CharProc` slot of `SpellVisualKit.dbc` per row, used by type 1 rows.
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `ProcedureID` | your ID | required |
+| `CharProc` | procedure number, see "Procedure (1)" | required |
+| `CharParamZero` to `CharParamThree` | its parameters | 0 |
+| `Comment` | your note; not read | |
+
+#### Conditions.csv
+
+A placeholder. The planned columns are `ConditionID;Type;Unit;RefSpellID`; nothing reads the file yet.
+
+### Events, targets and attachments
+
+**Events.**
+
+| Target | Meaning |
+|---|---|
+| 1 | caster |
+| 2 | target (on Cast: each unit hit) |
+| 3 | the event's position; nothing happens if it has none |
+| 4 | target, unless it is the caster |
+
+Common pairs: precast `1;2`, cast `3;13`, impact `6;13`, aura `7;8`, ground area `9;10`, channel `11;12`, inside a zone `16;17`.
+A position exists for ground-targeted precasts and casts, for missile impacts and for areas.
+`MissileSlot` filters events 4, 5 and 6; empty means every missile.
+
+**Kits.** A kit may have several rows; all play together. M2 attachments: 19 base, 20 head, 34 chest, 21 left hand, 22 right hand, 17 breath.
+
+### Notes per effect
+
+**Model (2).** With an end event the model stays until it, so use a looping model.
+
+**Camera shake (3).** Runs once. With target 2 it starts once per unit hit.
+
+**Sound (5).** A looping sound needs an end event, or it is not played.
+
+**Animation (6).** With an end event it is held (use a looping animation). Movement and death take priority, and a held animation
+does not show on a mounted unit. A suppressed spell with any type 6 row drops all of its stock animations.
+
+**Procedure (1).** Acts on a unit, never on a position. Parameter meanings are read from the client code and are not yet tested.
+
+| CharProc | Effect | Parameters (Zero, One, Two, Three) | Needs an end event |
+|---|---|---|---|
+| 0, 12 | chain or beam | as in `SpellVisualKit.dbc` | yes |
+| 1 | tint | colour | yes |
+| 6 | world lighting | colour, strength or time | no |
+| 8 | weapon trail | colour, -, duration, alpha | no |
+| 11 | freeze animation | time | yes |
+| 13 | colour flash | colour, delay (s), duration (s) | no |
+| 14 | transparency | alpha 0 to 1, -, fade (s) | yes |
+| 15 | timed fade | alpha factor, type, end alpha, hold | no |
+| 16 | mount transition | as in `SpellVisualKit.dbc` | yes |
+| 17 | item visual | -, item ID | yes |
+
+Colours are `0xRRGGBB` written as a decimal number. 9 (Blizzard) is not supported. One spell has one tint and one transparency per unit.
+
+**Missiles.** The spell needs a speed above 0. All rows of a set launch together; the motion's `MissileCount` multiplies each row.
+`MotionID` 0 flies straight. `LaunchAttachment` empty means the default launch point. The `Follow` columns take the values of
+`SpellVisual.dbc`'s `MissileFollowGround` fields. Missiles leave at once, without waiting for the cast animation.
+
+### Suppression
+
+It covers the whole spell: stock models, sounds, shakes, procedures, ground art and missiles. Stock animations stay, unless the
+spell has a type 6 row. List a triggered spell (25346) separately from its channel (25345). Trajectory (arcing, player-aimed)
+casts keep their stock missile.
+
+### Example
+
+A projectile spell (Fireball, 90073):
+
+```
+Spells.csv      90073;500;0;1;0;0;0;random
+Visuals.csv     500;100
+Events.csv      500;1;2;1;1000;
+                500;3;13;1;1001;
+                500;6;13;2;1002;
+KitEffects.csv  1000;2;1;21;1.0      model in the left hand while casting
+                1000;6;51;;          precast animation
+                1001;6;53;;          cast animation
+                1002;2;3;34;1.0      impact model on the chest
+                1002;5;900003;;      impact sound
+Missiles.csv    100;0;2;0;900004;34;;;;;
+```
 
 ## Listening
 

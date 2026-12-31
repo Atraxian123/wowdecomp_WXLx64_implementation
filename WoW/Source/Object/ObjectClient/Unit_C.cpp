@@ -1,4 +1,5 @@
 #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHooks.h"
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
 #include "Unit_C.h"
 #include "Engine/Source/Model2/M2ExtraLights.h"
 #include <cmath>
@@ -2522,7 +2523,7 @@ int32_t CGUnit_C::GetSpellVisualKitAnim(uint32_t* anim, uint32_t* kitFlags) {
 
     const SpellVisualRec* visual = GetSpellVisual(&spellRec);
 
-    if (!visual) {
+    if (!visual || spellfx::OwnsAnimations(spellRec.m_id)) {   // SpellFx: its own rows animate the unit
         return 0;
     }
 
@@ -2732,6 +2733,21 @@ int32_t CGUnit_C::ChooseStandStateAnim(uint32_t mask, uint32_t* anim) {
 uint32_t CGUnit_C::ChooseAnimation(uint32_t mask, uint32_t* animFlags, int32_t* usedDefault) {
     uint32_t anim = ANIM_COUNT;
 
+    // SpellFx: a held animation ranks where the stock cast animations do (below death and movement)
+    auto wxlHeld = [&]() -> bool {
+        uint32_t held = 0;
+
+        if (this->m_mountModel || !spellfx::HeldAnimation(this->m_obj->m_guid.m_guid, &held)) {
+            return false;
+        }
+
+        if (mask & 0x10) {
+            anim = held;
+        }
+
+        return true;
+    };
+
     if (this->ChooseDeathAnim(mask, &anim, animFlags) || this->ChooseSpecialIdleAnim(mask, &anim) || (this->m_vehiclePassenger && this->m_vehiclePassenger->PickHighPriorityAnimation(mask, &anim))) {
         return anim;
     }
@@ -2741,7 +2757,7 @@ uint32_t CGUnit_C::ChooseAnimation(uint32_t mask, uint32_t* animFlags, int32_t* 
         return anim;
     }
 
-    if (this->ChooseSubmergeAnim(mask, &anim) || this->ChooseFallAnim(&anim) || this->ChooseMovementAnim(mask, &anim) || this->ChooseLootAnim(mask, &anim) || this->ChooseSpellVisualKitAnim(mask, &anim, animFlags) || this->ChooseCombatAnim(mask, &anim, animFlags) || this->ChooseShuffleAnim(mask, &anim) || this->ChooseRangedLoadAnim(mask, &anim) || this->ChooseStandStateAnim(mask, &anim) || this->ChooseEmoteAnim(mask, &anim) || (this->m_vehiclePassenger && this->m_vehiclePassenger->ChooseSeatExitAnim(mask, &anim))) {
+    if (this->ChooseSubmergeAnim(mask, &anim) || this->ChooseFallAnim(&anim) || this->ChooseMovementAnim(mask, &anim) || this->ChooseLootAnim(mask, &anim) || wxlHeld() || this->ChooseSpellVisualKitAnim(mask, &anim, animFlags) || this->ChooseCombatAnim(mask, &anim, animFlags) || this->ChooseShuffleAnim(mask, &anim) || this->ChooseRangedLoadAnim(mask, &anim) || this->ChooseStandStateAnim(mask, &anim) || this->ChooseEmoteAnim(mask, &anim) || (this->m_vehiclePassenger && this->m_vehiclePassenger->ChooseSeatExitAnim(mask, &anim))) {
         return anim;
     }
 
@@ -18415,7 +18431,14 @@ void CGUnit_C::ReleaseMissiles(const C3Vector& position) {
 
         C3Vector overridePosition = C3Vector();
 
-        if (this->OverrideMissileFirePos(&overridePosition, &spell)) {
+        // SpellFx: a Missiles.csv launch attachment
+        const int32_t wxlLaunch = this->m_missiles->m_wxlFxSlot >= 0 ? this->m_missiles->m_wxlLaunchAttachment : -1;
+
+        if (wxlLaunch >= 0 && this->m_worldModel && this->m_worldModel->IsLoaded(0, 0) && this->m_worldModel->HasAttachment(wxlLaunch)) {
+            const C3Vector offset(0.0f, 0.0f, 0.0f);
+            overridePosition = this->GetAttachmentPosition(wxlLaunch, &offset);
+            this->m_missiles->FireMissiles(&overridePosition);
+        } else if (this->OverrideMissileFirePos(&overridePosition, &spell)) {
             this->m_missiles->FireMissiles(&overridePosition);
         } else {
             this->m_missiles->FireMissiles(&position);
@@ -18977,7 +19000,8 @@ void CGUnit_C::PlayParryAnimation() {
 // VERIFY: bb462764 manual
 // OFFSET: 0x00732FF0
 void CGUnit_C::WxlCreateSpellFxMissile(const WOWGUID& target, const C3Vector* dest, const WOWGUID& transport, int32_t castCount, int32_t spellId, int32_t hit, uint32_t missReason,
-                                       uint32_t reflectResult, const char* modelPath, float scale, int32_t motionId, int32_t soundId, int32_t impactAttachment, int32_t slot) {
+                                       uint32_t reflectResult, const char* modelPath, float scale, const spellfx::MissileRow& row) {
+    const int32_t motionId = static_cast<int32_t>(row.motion);
     SpellRec spell;
 
     if (!g_spellDB.GetRecord(spellId, &spell)) {
@@ -18991,7 +19015,8 @@ void CGUnit_C::WxlCreateSpellFxMissile(const WOWGUID& target, const C3Vector* de
     }
 
     CMissile* missile = CMissile::NewMissile();
-    missile->m_wxlFxSlot = slot;
+    missile->m_wxlFxSlot = row.slot;
+    missile->m_wxlLaunchAttachment = row.launchAttachment;
     missile->m_model = model;
     missile->m_scale = scale;
     missile->m_casterGuid = this->m_obj->m_guid;
@@ -19002,7 +19027,7 @@ void CGUnit_C::WxlCreateSpellFxMissile(const WOWGUID& target, const C3Vector* de
     missile->m_baseSpeed = spell.m_speed;
     missile->m_hitResult = missReason;
     missile->m_missReason = reflectResult;
-    missile->m_soundKitID = soundId;
+    missile->m_soundKitID = static_cast<int32_t>(row.sound);
     missile->m_currentTarget = 0;
     missile->m_flags &= ~0x200u;
 
@@ -19015,11 +19040,26 @@ void CGUnit_C::WxlCreateSpellFxMissile(const WOWGUID& target, const C3Vector* de
         missile->m_transportGuid = transport;
         missile->m_attachmentID = -1;
     } else {
-        missile->m_attachmentID = impactAttachment;
+        missile->m_attachmentID = row.impactAttachment;
         missile->m_attachOffset = C3Vector(0.0f, 0.0f, 0.0f);
 
         if (CGObject_C* object = ClntObjMgrObjectPtr(target, TYPEMASK_OBJECT, __FILE__, __LINE__)) {
             missile->m_impactPos = object->GetPosition();
+        }
+    }
+
+    // ground following, in the units of the SpellVisual.dbc columns (thousandths); same limits as a stock missile
+    if (row.followFlags || row.followHeight) {
+        const float height = row.followHeight * 0.001f;
+        const float rate = row.followDropSpeed * 0.001f;
+        const float approach = row.followApproach * 0.001f;
+        missile->m_groundOffset = height <= 0.25f ? 0.25f : height;
+        missile->m_followGroundRate = rate <= 0.01f ? 0.01f : rate;
+        missile->m_followGroundStart = approach < 0.0f ? 0.0f : (approach >= 1.0f ? 1.0f : approach);
+        missile->m_motionFlags = row.followFlags;
+
+        if (row.followFlags & 1) {
+            missile->m_flags |= 0x7800;
         }
     }
 

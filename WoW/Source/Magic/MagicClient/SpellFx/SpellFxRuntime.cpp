@@ -4,10 +4,14 @@
 #include "Engine/Source/Storm/H/storm.h"
 #include "Engine/Source/WXL/Ini.h"
 #include "Engine/Source/WXL/Log.h"
+#include "WoW/Source/DB/DBClient/DBClient.h"
+#include "WoW/Source/DB/Rec/SpellRec.h"
 #include "WoW/Source/DB/Rec/SpellVisualEffectNameRec.h"
 #include "WoW/Source/DB/Rec/SpellVisualKitRec.h"
+#include "WoW/Source/Magic/MagicClient/SpellVisuals.h"
 #include "WoW/Source/Object/ObjectClient/Effect_C.h"
 #include "WoW/Source/Object/ObjectClient/Object_C.h"
+#include "WoW/Source/Object/ObjectClient/Unit_C.h"
 #include "WoW/Source/ObjectMgrClient/ObjectMgrClient.h"
 #include "WoW/Source/SoundInterface/SoundInterface2.h"
 
@@ -34,7 +38,18 @@ namespace spellfx
             uint32_t rec = 0;
             int attachment = 0;
             SE2SoundKitObject* object = nullptr;
+            int proc = -1;                          // >= 0: a procedure
+            const SpellVisualKitRec* kit = nullptr;
         };
+
+        // held animations, oldest first; the newest one of a unit wins
+        struct Held { uint32_t handle; uint64_t unit; uint32_t animationId; };
+        std::vector<Held> s_held;
+
+        CGUnit_C* FindUnit(uint64_t guid)
+        {
+            return static_cast<CGUnit_C*>(ClntObjMgrObjectPtr(WOWGUID{ guid }, TYPEMASK_UNIT, __FILE__, __LINE__));
+        }
 
         class ClientBackend : public Backend
         {
@@ -116,8 +131,81 @@ namespace spellfx
                 return m_next;
             }
 
+            // Runs the client's own procedure code on a kit that holds only this one slot.
+            uint32_t StartProcedure(const ProcedureRequest& r) override
+            {
+                const Procedure& p = r.procedure;
+
+                // these last until removed, so a row without an end event would leave them on the unit
+                const bool lasting = p.proc == 0 || p.proc == 1 || p.proc == 11 || p.proc == 12 || p.proc == 14 || p.proc == 16 || p.proc == 17;
+                if (lasting && r.once) {
+                    wxl::LogCat("SPELLFX", "procedure %u needs a row with an end event: not played (spell %u)", p.id, r.spellId);
+                    return 0;
+                }
+
+                CGUnit_C* unit = static_cast<CGUnit_C*>(ClntObjMgrObjectPtr(WOWGUID{ r.unit }, TYPEMASK_UNIT, __FILE__, __LINE__));
+                SpellRec spell;
+                memset(&spell, 0, sizeof(spell));
+                if (!unit || !g_spellDB.GetRecord(static_cast<int32_t>(r.spellId), &spell)) return 0;
+
+                SpellVisualKitRec& kit = m_procKits[p.id];     // map nodes do not move: effects keep the pointer
+                memset(&kit, 0, sizeof(kit));
+                kit.m_id = kRecIdBase + static_cast<int32_t>(p.id);
+                for (int i = 0; i < 4; ++i) kit.m_charProc[i] = -1;
+                kit.m_charProc[0] = p.proc;
+                kit.m_charParamZero[0] = p.param[0];
+                kit.m_charParamOne[0] = p.param[1];
+                kit.m_charParamTwo[0] = p.param[2];
+                kit.m_charParamThree[0] = p.param[3];
+
+                unit->CreateProceduralEffect(&spell, nullptr, &kit, 0, 0, WOWGUID{ r.unit });
+
+                if (r.once) return 0;
+                Playing held;
+                held.unit = r.unit; held.spellId = r.spellId; held.proc = p.proc; held.kit = &kit;
+                m_playing[++m_next] = held;
+                return m_next;
+            }
+
+            uint32_t StartAnimation(const AnimationRequest& r) override
+            {
+                CGUnit_C* unit = FindUnit(r.unit);
+                if (!unit) return 0;
+
+                if (r.once) {
+                    unit->PlayBaseAnimation(r.animationId, 0);
+                    return 0;
+                }
+
+                s_held.push_back({ ++m_next, r.unit, r.animationId });
+                unit->UpdateBaseAnimation(0, -1);
+                return m_next;
+            }
+
+            void PlayShake(const ShakeRequest& r) override
+            {
+                C3Vector at(r.position[0], r.position[1], r.position[2]);
+                if (r.unit) {
+                    CGObject_C* object = ClntObjMgrObjectPtr(WOWGUID{ r.unit }, TYPEMASK_OBJECT, __FILE__, __LINE__);
+                    if (!object) return;
+                    at = object->GetPosition();
+                } else if (!r.hasPosition) {
+                    return;
+                }
+
+                SpellVisualsPlayCameraShakeID(static_cast<int32_t>(r.shakeId), &at);
+            }
+
             void Stop(uint32_t handle) override
             {
+                for (auto a = s_held.begin(); a != s_held.end(); ++a) {
+                    if (a->handle != handle) continue;
+                    const uint64_t guid = a->unit;
+                    s_held.erase(a);
+                    if (CGUnit_C* unit = FindUnit(guid)) unit->UpdateBaseAnimation(0, -1);
+                    return;
+                }
+
                 auto it = m_playing.find(handle);
                 if (it == m_playing.end()) return;
                 const Playing p = it->second;
@@ -127,6 +215,21 @@ namespace spellfx
                     SI2::StopSound(p.object, 0, 0.15f, 1);
                     for (auto s = m_held.begin(); s != m_held.end(); ++s) {
                         if (&*s == p.object) { m_held.erase(s); break; }
+                    }
+                    return;
+                }
+
+                if (p.proc >= 0) {
+                    CGUnit_C* unit = static_cast<CGUnit_C*>(ClntObjMgrObjectPtr(WOWGUID{ p.unit }, TYPEMASK_UNIT, __FILE__, __LINE__));
+                    if (!unit) return;
+
+                    if (p.proc == 1) {
+                        unit->ReleaseEffectsBySpell(static_cast<int32_t>(p.spellId));
+                    } else if (p.proc == 14) {
+                        unit->ReleaseAurasBySpell(static_cast<int32_t>(p.spellId));
+                        unit->ApplyModelFade();
+                    } else {
+                        CEffect::WxlDestroyByKit(unit, p.kit);
                     }
                     return;
                 }
@@ -149,6 +252,7 @@ namespace spellfx
             uint32_t m_nextRec = 0;
             uint32_t m_next = 0;
             std::unordered_map<uint32_t, Playing> m_playing;
+            std::map<uint32_t, SpellVisualKitRec> m_procKits;
             std::list<SE2SoundKitObject> m_held, m_oneShots;
         };
 
@@ -197,13 +301,32 @@ namespace spellfx
         return d && d->Handles(spellId) && wxl::ini::GetBool("SpellFx", "SuppressStock", true);
     }
 
-    const SpellVisualKitRec* StripKit(const SpellVisualKitRec* kit)
+    bool OwnsAnimations(uint32_t spellId)
+    {
+        Dispatcher* d = Get();
+        return d && SuppressStock(spellId) && d->Animates(spellId);
+    }
+
+    bool HeldAnimation(uint64_t unit, uint32_t* animationId)
+    {
+        for (size_t i = s_held.size(); i-- > 0;) {
+            if (s_held[i].unit == unit) {
+                *animationId = s_held[i].animationId;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    const SpellVisualKitRec* StripKit(const SpellVisualKitRec* kit, bool dropAnimations)
     {
         // cached: effects may keep the pointer
-        static std::unordered_map<int32_t, SpellVisualKitRec> stripped;
+        static std::unordered_map<int64_t, SpellVisualKitRec> stripped;
         if (!kit) return nullptr;
 
-        auto it = stripped.find(kit->m_id);
+        const int64_t key = static_cast<int64_t>(kit->m_id) * 2 + (dropAnimations ? 1 : 0);
+        auto it = stripped.find(key);
         if (it != stripped.end()) return &it->second;
 
         SpellVisualKitRec copy = *kit;
@@ -211,10 +334,13 @@ namespace spellfx
         copy.m_leftHandEffect = copy.m_rightHandEffect = copy.m_breathEffect = 0;
         copy.m_leftWeaponEffect = copy.m_rightWeaponEffect = copy.m_worldEffect = 0;
         copy.m_specialEffect[0] = copy.m_specialEffect[1] = copy.m_specialEffect[2] = 0;
+        if (dropAnimations) {
+            copy.m_startAnimID = copy.m_animID = -1;
+        }
         copy.m_soundID = 0;
         copy.m_shakeID = 0;
         for (int i = 0; i < 4; ++i) copy.m_charProc[i] = -1;    // 0 is a real procedure (chain effect)
-        return &stripped.emplace(kit->m_id, copy).first->second;
+        return &stripped.emplace(key, copy).first->second;
     }
 
     std::vector<LaunchMissile> MissilesFor(uint64_t caster, uint32_t spellId)

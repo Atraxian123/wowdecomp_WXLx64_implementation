@@ -1,0 +1,263 @@
+--- a/WoW/Source/Object/ObjectClient/Effect_C.h
++++ b/WoW/Source/Object/ObjectClient/Effect_C.h
+@@ -40,6 +40,7 @@
+     void AddLootEffect(CGUnit_C* unit, void (*callback)(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param));
+     static void CleanUpStaticLists();
+     static void WxlDestroyOrphans(const SpellVisualEffectNameRec* effectName);   // SpellFx: stops effects placed at a position
++    static void WxlDestroyByKit(CGObject_C* object, const SpellVisualKitRec* kit);   // SpellFx: stops what a procedure made on a unit
+     static void Destroy();
+     static void DrawFishingString(CM2Model* model, const CM2Lighting* lighting, void* arg);
+ 
+--- a/WoW/Source/Object/ObjectClient/Effect_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Effect_C.cpp
+@@ -94,6 +94,20 @@
+ 
+ // VERIFY: 00dde46e manual
+ // OFFSET: 0x006FA3C0
++void CEffect::WxlDestroyByKit(CGObject_C* object, const SpellVisualKitRec* kit) {
++    CEffect* effect = object->m_effectList;
++
++    while (effect) {
++        CEffect* next = effect->m_next;
++
++        if (effect->m_kitRec == kit) {
++            effect->MoveToDestroyList();
++        }
++
++        effect = next;
++    }
++}
++
+ void CEffect::WxlDestroyOrphans(const SpellVisualEffectNameRec* effectName) {
+     CEffect* effect = s_orphanedEffects;
+ 
+--- a/WoW/Source/Magic/MagicClient/SpellFx/README.md
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -38,10 +38,13 @@
+ | `EffectNames.csv` | `EffectNameID;ModelPath;Scale` |
+ | `Missiles.csv` | `MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment` |
+ | `Conditions.csv` | placeholder, not read |
++| `SpellVisualProcedures.csv` | `ProcedureID;CharProc;CharParamZero;CharParamOne;CharParamTwo;CharParamThree` |
+ 
+ * **Choosing a visual:** all three conditions of a row must hold. Conditions are not written yet, so a row with any non-zero ID is never chosen.
+   Among the rest the highest `Priority` wins; ties go by `PickMode` (`random` by `Weight`, or `alternate`). The choice is made at precast, or at cast.
+-* **Effect types:** 2 (model) and 5 (sound). Others are ignored.
++* **Effect types:** 1 (procedure), 2 (model) and 5 (sound). Others are ignored.
++* **Procedures** act on a unit. 0, 1, 11, 12, 14, 16 and 17 last until removed, so their row needs an end event. 6, 8, 13 and 15 run once
++  and are not stopped. 9 (Blizzard) is not supported. One spell has one tint (1) and one transparency (14) per unit.
+ * **Targets:** 1 caster, 2 target (each unit hit on Cast), 3 position, 4 target but not caster. 5 is not supported.
+ * **EndEvent** 0, 13 or 15 plays once. Anything else keeps the effect until that event. A looping sound needs such an end event.
+ * **Suppression** covers the whole spell: stock models, sounds, shakes, chain effects, ground art and missiles. Stock animations stay.
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
+@@ -29,12 +29,21 @@
+         bool once = false;
+     };
+ 
++    struct ProcedureRequest
++    {
++        uint32_t spellId = 0;
++        uint64_t unit = 0;
++        Procedure procedure;
++        bool once = false;
++    };
++
+     class Backend
+     {
+     public:
+         virtual ~Backend() = default;
+         virtual uint32_t StartModel(const ModelRequest& request) = 0;   // 0 = nothing to stop later
+         virtual uint32_t StartSound(const SoundRequest& request) = 0;
++        virtual uint32_t StartProcedure(const ProcedureRequest& request) = 0;
+         virtual void Stop(uint32_t handle) = 0;
+         virtual uint32_t Random() = 0;
+     };
+@@ -184,7 +193,15 @@
+                 for (const KitEffect& e : kit->second)
+                 {
+                     uint32_t handle = 0;
+-                    if (e.type == 2)
++                    if (e.type == 1)
++                    {
++                        auto found = m_data.procedures.find(e.ref);
++                        if (found == m_data.procedures.end() || !unit) continue;    // procedures act on a unit
++                        ProcedureRequest p;
++                        p.spellId = c.spellId; p.unit = unit; p.procedure = found->second; p.once = once;
++                        handle = m_backend.StartProcedure(p);
++                    }
++                    else if (e.type == 2)
+                     {
+                         const EffectName* name = FindEffectName(e.ref);
+                         if (!name) continue;
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
+@@ -4,10 +4,13 @@
+ #include "Engine/Source/Storm/H/storm.h"
+ #include "Engine/Source/WXL/Ini.h"
+ #include "Engine/Source/WXL/Log.h"
++#include "WoW/Source/DB/DBClient/DBClient.h"
++#include "WoW/Source/DB/Rec/SpellRec.h"
+ #include "WoW/Source/DB/Rec/SpellVisualEffectNameRec.h"
+ #include "WoW/Source/DB/Rec/SpellVisualKitRec.h"
+ #include "WoW/Source/Object/ObjectClient/Effect_C.h"
+ #include "WoW/Source/Object/ObjectClient/Object_C.h"
++#include "WoW/Source/Object/ObjectClient/Unit_C.h"
+ #include "WoW/Source/ObjectMgrClient/ObjectMgrClient.h"
+ #include "WoW/Source/SoundInterface/SoundInterface2.h"
+ 
+@@ -34,6 +37,8 @@
+             uint32_t rec = 0;
+             int attachment = 0;
+             SE2SoundKitObject* object = nullptr;
++            int proc = -1;                          // >= 0: a procedure
++            const SpellVisualKitRec* kit = nullptr;
+         };
+ 
+         class ClientBackend : public Backend
+@@ -116,6 +121,42 @@
+                 return m_next;
+             }
+ 
++            // Runs the client's own procedure code on a kit that holds only this one slot.
++            uint32_t StartProcedure(const ProcedureRequest& r) override
++            {
++                const Procedure& p = r.procedure;
++
++                // these last until removed, so a row without an end event would leave them on the unit
++                const bool lasting = p.proc == 0 || p.proc == 1 || p.proc == 11 || p.proc == 12 || p.proc == 14 || p.proc == 16 || p.proc == 17;
++                if (lasting && r.once) {
++                    wxl::LogCat("SPELLFX", "procedure %u needs a row with an end event: not played (spell %u)", p.id, r.spellId);
++                    return 0;
++                }
++
++                CGUnit_C* unit = static_cast<CGUnit_C*>(ClntObjMgrObjectPtr(WOWGUID{ r.unit }, TYPEMASK_UNIT, __FILE__, __LINE__));
++                SpellRec spell;
++                memset(&spell, 0, sizeof(spell));
++                if (!unit || !g_spellDB.GetRecord(static_cast<int32_t>(r.spellId), &spell)) return 0;
++
++                SpellVisualKitRec& kit = m_procKits[p.id];     // map nodes do not move: effects keep the pointer
++                memset(&kit, 0, sizeof(kit));
++                kit.m_id = kRecIdBase + static_cast<int32_t>(p.id);
++                for (int i = 0; i < 4; ++i) kit.m_charProc[i] = -1;
++                kit.m_charProc[0] = p.proc;
++                kit.m_charParamZero[0] = p.param[0];
++                kit.m_charParamOne[0] = p.param[1];
++                kit.m_charParamTwo[0] = p.param[2];
++                kit.m_charParamThree[0] = p.param[3];
++
++                unit->CreateProceduralEffect(&spell, nullptr, &kit, 0, 0, WOWGUID{ r.unit });
++
++                if (r.once) return 0;
++                Playing held;
++                held.unit = r.unit; held.spellId = r.spellId; held.proc = p.proc; held.kit = &kit;
++                m_playing[++m_next] = held;
++                return m_next;
++            }
++
+             void Stop(uint32_t handle) override
+             {
+                 auto it = m_playing.find(handle);
+@@ -131,6 +172,21 @@
+                     return;
+                 }
+ 
++                if (p.proc >= 0) {
++                    CGUnit_C* unit = static_cast<CGUnit_C*>(ClntObjMgrObjectPtr(WOWGUID{ p.unit }, TYPEMASK_UNIT, __FILE__, __LINE__));
++                    if (!unit) return;
++
++                    if (p.proc == 1) {
++                        unit->ReleaseEffectsBySpell(static_cast<int32_t>(p.spellId));
++                    } else if (p.proc == 14) {
++                        unit->ReleaseAurasBySpell(static_cast<int32_t>(p.spellId));
++                        unit->ApplyModelFade();
++                    } else {
++                        CEffect::WxlDestroyByKit(unit, p.kit);
++                    }
++                    return;
++                }
++
+                 m_live[p.rec] = false;
+                 if (p.unit) {
+                     if (CGObject_C* object = ClntObjMgrObjectPtr(WOWGUID{ p.unit }, TYPEMASK_OBJECT, __FILE__, __LINE__)) {
+@@ -149,6 +205,7 @@
+             uint32_t m_nextRec = 0;
+             uint32_t m_next = 0;
+             std::unordered_map<uint32_t, Playing> m_playing;
++            std::map<uint32_t, SpellVisualKitRec> m_procKits;
+             std::list<SE2SoundKitObject> m_held, m_oneShots;
+         };
+ 
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
+@@ -14,6 +14,7 @@
+     struct EventRow   { uint32_t start = 0, end = 0, target = 0, kit = 0; int missileSlot = -1; };
+     struct KitEffect  { uint32_t type = 0, ref = 0; int attachment = 19; float scale = 1.0f; };
+     struct EffectName { std::string path; float scale = 1.0f; };
++    struct Procedure  { uint32_t id = 0; int proc = -1; float param[4] = { 0, 0, 0, 0 }; };   // one CharProc slot of SpellVisualKit.dbc
+     struct MissileRow { int slot = 0; uint32_t effectName = 0, motion = 0, sound = 0; int impactAttachment = 34; };
+ 
+     struct Data
+@@ -24,6 +25,7 @@
+         std::map<uint32_t, std::vector<KitEffect>>  kits;         // by KitID
+         std::map<uint32_t, EffectName>              effectNames;  // by EffectNameID
+         std::map<uint32_t, std::vector<MissileRow>> missiles;     // by MissileSetID
++        std::map<uint32_t, Procedure>               procedures;   // by ProcedureID
+     };
+ 
+     // ';' separated, the first line that is not empty or a '#' comment names the columns.
+@@ -127,6 +129,15 @@
+               r.sound = c.Int(i, "SoundID"); r.impactAttachment = c.Int(i, "ImpactAttachment", 34);
+               if (c.Int(i, "MissileSetID") && r.effectName) d.missiles[c.Int(i, "MissileSetID")].push_back(r);
+           } }
++        { Csv c(read("SpellVisualProcedures.csv"));
++          for (size_t i = 0; i < c.Rows(); ++i)
++          {
++              Procedure r;
++              r.id = c.Int(i, "ProcedureID"); r.proc = c.Int(i, "CharProc", -1);
++              r.param[0] = c.Float(i, "CharParamZero", 0.0f); r.param[1] = c.Float(i, "CharParamOne", 0.0f);
++              r.param[2] = c.Float(i, "CharParamTwo", 0.0f);  r.param[3] = c.Float(i, "CharParamThree", 0.0f);
++              if (r.id && r.proc >= 0) d.procedures[r.id] = r;
++          } }
+         return d;
+     }
+ }
+--- a/Tools/WxlModuleTest/spellfx_hub_test.cpp
++++ b/Tools/WxlModuleTest/spellfx_hub_test.cpp
+@@ -12,9 +12,10 @@
+ 
+ struct Fake : Backend
+ {
+-    uint32_t next = 0, models = 0, sounds = 0, stops = 0;
++    uint32_t next = 0, models = 0, sounds = 0, stops = 0, procs = 0;
+     uint32_t StartModel(const ModelRequest& r) override { ++models; return r.once ? 0 : ++next; }
+     uint32_t StartSound(const SoundRequest& r) override { ++sounds; return r.once ? 0 : ++next; }
++    uint32_t StartProcedure(const ProcedureRequest& r) override { ++procs; return r.once ? 0 : ++next; }
+     void Stop(uint32_t) override { ++stops; }
+     uint32_t Random() override { return 0; }
+ };
+@@ -43,6 +44,15 @@
+     hub.Emit(Event::Impact, c);
+     assert(fake.models == 3 && fake.sounds == 3 && d.ActiveCount() == 0);
+     assert(d.Missiles(1, 90073).size() == 1 && !d.Handles(133));
++
++    // effect type 1 starts a procedure and its end event stops it
++    assert(data.procedures.size() == 4 && data.procedures[2].proc == 14 && data.procedures[2].param[2] == 0.5f);
++    data.kits[1000] = { { 1, 1, 19, 1.0f } };
++    Fake f2; Dispatcher d2(data, f2); Context start = c; start.instance = 9;
++    d2.OnEvent(Event::PrecastStart, start);
++    assert(f2.procs == 1 && d2.ActiveCount() == 1);
++    d2.OnEvent(Event::PrecastEnd, start);
++    assert(f2.stops == 1 && d2.ActiveCount() == 0);
+ }
+ 
+ int main()
+--- /dev/null
++++ b/SpellFx/SpellVisualProcedures.csv
+@@ -0,0 +1,7 @@
++# The CharProc slots of SpellVisualKit.dbc, one procedure per row. Use from KitEffects.csv: EffectType 1, Ref = ProcedureID.
++# Colours are 0xRRGGBB written as a decimal number. Test each row in game.
++ProcedureID;CharProc;CharParamZero;CharParamOne;CharParamTwo;CharParamThree;Comment
++1;1;16711680;0;0;0;red tint
++2;14;0.5;0;0.5;0;half transparent, 0.5 s fade
++3;11;0;0;0;0;freeze the animation
++4;13;16777215;0;0.3;0;white flash for 0.3 s

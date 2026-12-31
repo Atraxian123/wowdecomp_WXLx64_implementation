@@ -29,12 +29,39 @@ namespace spellfx
         bool once = false;
     };
 
+    struct ProcedureRequest
+    {
+        uint32_t spellId = 0;
+        uint64_t unit = 0;
+        Procedure procedure;
+        bool once = false;
+    };
+
+    struct AnimationRequest
+    {
+        uint32_t spellId = 0;
+        uint64_t unit = 0;
+        uint32_t animationId = 0;          // AnimationData.dbc
+        bool once = false;
+    };
+
+    struct ShakeRequest
+    {
+        uint64_t unit = 0;                 // 0 = at `position`
+        bool hasPosition = false;
+        float position[3] = { 0, 0, 0 };
+        uint32_t shakeId = 0;              // SpellEffectCameraShakes.dbc
+    };
+
     class Backend
     {
     public:
         virtual ~Backend() = default;
         virtual uint32_t StartModel(const ModelRequest& request) = 0;   // 0 = nothing to stop later
         virtual uint32_t StartSound(const SoundRequest& request) = 0;
+        virtual uint32_t StartProcedure(const ProcedureRequest& request) = 0;
+        virtual uint32_t StartAnimation(const AnimationRequest& request) = 0;
+        virtual void PlayShake(const ShakeRequest& request) = 0;   // ends by itself
         virtual void Stop(uint32_t handle) = 0;
         virtual uint32_t Random() = 0;
     };
@@ -46,6 +73,24 @@ namespace spellfx
 
         // The spell has at least one row whose conditions hold: it is ours to draw.
         bool Handles(uint32_t spellId) const { return !Eligible(spellId).empty(); }
+
+        // Some row of the spell's visuals plays an animation: the stock animations then give way.
+        bool Animates(uint32_t spellId) const
+        {
+            for (const SpellRow* spell : Eligible(spellId))
+            {
+                auto rows = m_data.events.find(spell->visual);
+                if (rows == m_data.events.end()) continue;
+                for (const EventRow& row : rows->second)
+                {
+                    auto kit = m_data.kits.find(row.kit);
+                    if (kit == m_data.kits.end()) continue;
+                    for (const KitEffect& e : kit->second)
+                        if (e.type == 6) return true;
+                }
+            }
+            return false;
+        }
 
         // The missiles of the visual chosen for this caster's cast.
         std::vector<MissileRow> Missiles(uint64_t caster, uint32_t spellId)
@@ -184,7 +229,29 @@ namespace spellfx
                 for (const KitEffect& e : kit->second)
                 {
                     uint32_t handle = 0;
-                    if (e.type == 2)
+                    if (e.type == 1)
+                    {
+                        auto found = m_data.procedures.find(e.ref);
+                        if (found == m_data.procedures.end() || !unit) continue;    // procedures act on a unit
+                        ProcedureRequest p;
+                        p.spellId = c.spellId; p.unit = unit; p.procedure = found->second; p.once = once;
+                        handle = m_backend.StartProcedure(p);
+                    }
+                    else if (e.type == 3)
+                    {
+                        ShakeRequest q;
+                        q.unit = unit; q.shakeId = e.ref; q.hasPosition = c.hasPosition;
+                        for (int i = 0; i < 3; ++i) q.position[i] = c.position[i];
+                        m_backend.PlayShake(q);
+                    }
+                    else if (e.type == 6)
+                    {
+                        if (!unit) continue;
+                        AnimationRequest a;
+                        a.spellId = c.spellId; a.unit = unit; a.animationId = e.ref; a.once = once;
+                        handle = m_backend.StartAnimation(a);
+                    }
+                    else if (e.type == 2)
                     {
                         const EffectName* name = FindEffectName(e.ref);
                         if (!name) continue;

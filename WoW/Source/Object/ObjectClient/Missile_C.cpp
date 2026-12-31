@@ -1038,6 +1038,7 @@ CMissile* CMissile::NewMissile() {
 
     missile->m_memHandle = memHandle;
     missile->m_wxlFxSlot = -1;
+    missile->m_wxlLaunchAttachment = -1;
     missile->m_wxlVisualId = s_wxlSecondVisualId;
     missile->m_wxlImpactKit = s_wxlSecondImpactKit;
     return missile;
@@ -1094,6 +1095,7 @@ CMissile* CMissile::CopyMissile(const CMissile* source) {
     missile->m_random[2] = source->m_random[2];
     missile->m_fizzleTime = source->m_fizzleTime;
     missile->m_wxlFxSlot = source->m_wxlFxSlot;
+    missile->m_wxlLaunchAttachment = source->m_wxlLaunchAttachment;
     missile->m_wxlVisualId = source->m_wxlVisualId;
     missile->m_wxlImpactKit = source->m_wxlImpactKit;
     missile->m_model = World::s_m2Scene->DuplicateModel(source->m_model, 0);

@@ -1,0 +1,20 @@
+--- a/SpellFx/Missiles.csv
++++ b/SpellFx/Missiles.csv
+@@ -1,3 +1,4 @@
+ # One row per missile model of a set; all rows launch together. MotionID: SpellMissileMotion.dbc (0 = straight).
+-MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment
+-100;0;2;0;900004;34
++# LaunchAttachment: M2 attachment, empty = default. Follow*: as SpellVisual.dbc MissileFollowGround*, empty = none.
++MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment;LaunchAttachment;FollowHeight;FollowDropSpeed;FollowApproach;FollowFlags
++100;0;2;0;900004;34;;;;;
+--- a/SpellFx/KitEffects.csv
++++ b/SpellFx/KitEffects.csv
+@@ -7,3 +7,8 @@
+ 1001;5;900002;;
+ 1002;2;3;34;1.0
+ 1002;5;900003;;
++# Also: 1 procedure (Ref = SpellVisualProcedures.csv), 3 camera shake (Ref = SpellEffectCameraShakes.dbc),
++# 6 animation (Ref = AnimationData.dbc). Remove the '#' to use an example.
++#1000;6;51;;
++#1001;6;53;;
++#1002;3;1;;

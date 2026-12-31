@@ -1,0 +1,103 @@
+--- a/WoW/Source/Magic/MagicClient/SpellFx/README.md
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -85,8 +85,98 @@
+ | `SpellVisualProcedures.csv` | `ProcedureID;CharProc;CharParamZero;CharParamOne;CharParamTwo;CharParamThree` |
+ | `Conditions.csv` | placeholder, not read |
+ 
+-**Spells.** A row with any non-zero `ConditionID` is never chosen yet. Among the rest the highest `Priority` wins; ties go by
+-`PickMode` (`random` by `Weight`, or `alternate`). The choice is made at precast, or at cast.
++### The files, one by one
++
++An ID is a number you choose, except where it points into a `.dbc`. A row that lacks a required value is skipped without a message.
++
++#### Spells.csv
++
++Says which spells the dispatcher draws, and with which visual. Several rows may share a `SpellID`.
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `SpellID` | `Spell.dbc` ID | required |
++| `VisualID` | your visual, used by `Visuals.csv` and `Events.csv` | required |
++| `Priority` | the highest one wins | 0 |
++| `Weight` | share of a `random` pick between equal priorities | 1 |
++| `ConditionID1` to `3` | rows of `Conditions.csv`; all must hold. Not written yet: any non-zero value disables the row | 0 |
++| `PickMode` | `random` or `alternate`; read from the first of the tied rows | random |
++
++#### Visuals.csv
++
++Gives a visual its missiles. A visual with no missiles needs no row.
++
++| Column | Meaning |
++|---|---|
++| `VisualID` | the visual |
++| `MissileSetID` | a set in `Missiles.csv` |
++
++#### Events.csv
++
++The timeline of a visual: which kit plays, when and on whom. One row per moment.
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `VisualID` | the visual | required |
++| `StartEvent` | event number that starts the kit | required |
++| `EndEvent` | event number that stops it; 0 or 13 = play once | 0 |
++| `Target` | 1 to 4, see above; without it nothing plays | 0 |
++| `KitID` | a kit in `KitEffects.csv` | required |
++| `MissileSlot` | only for this missile (events 4, 5, 6) | every missile |
++
++#### KitEffects.csv
++
++What a kit does. Rows with the same `KitID` play together.
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `KitID` | the kit | required |
++| `EffectType` | 1, 2, 3, 5 or 6 | required |
++| `Ref` | what the type points to, see "Effects added" | required (0 is valid for type 6: Stand) |
++| `Attachment` | M2 attachment, type 2 only | 19 |
++| `Scale` | multiplies the model's scale, type 2 only | 1.0 |
++
++#### EffectNames.csv
++
++The models, used by type 2 rows and by missiles.
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `EffectNameID` | your ID | required |
++| `ModelPath` | path inside the client data, as in `SpellVisualEffectName.dbc` | required |
++| `Scale` | base size | 1.0 |
++
++#### Missiles.csv
++
++One row per missile model. All rows of a set launch together.
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `MissileSetID` | the set | required |
++| `Slot` | number that `MissileSlot` in `Events.csv` refers to | 0 |
++| `EffectNameID` | the model | required |
++| `MotionID` | `SpellMissileMotion.dbc` ID | 0 (straight) |
++| `SoundID` | `SoundEntries.dbc` ID carried by the missile | 0 (silent) |
++| `ImpactAttachment` | M2 attachment on the target it flies to | 34 |
++| `LaunchAttachment` | M2 attachment on the caster it leaves from | client default |
++| `FollowHeight`, `FollowDropSpeed`, `FollowApproach`, `FollowFlags` | ground following, as `SpellVisual.dbc` `MissileFollowGround…` | none |
++
++#### SpellVisualProcedures.csv
++
++One `CharProc` slot of `SpellVisualKit.dbc` per row, used by type 1 rows.
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `ProcedureID` | your ID | required |
++| `CharProc` | procedure number, see "Procedure (1)" | required |
++| `CharParamZero` to `CharParamThree` | its parameters | 0 |
++| `Comment` | your note; not read | |
++
++#### Conditions.csv
++
++A placeholder. The planned columns are `ConditionID;Type;Unit;RefSpellID`; nothing reads the file yet.
++
++### Events, targets and attachments
+ 
+ **Events.**
+ 

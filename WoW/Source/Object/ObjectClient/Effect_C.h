@@ -40,6 +40,7 @@ class CEffect {
     void AddLootEffect(CGUnit_C* unit, void (*callback)(CM2Model* model, uint32_t boneId, uint32_t sequenceId, int32_t interrupted, uint32_t time, uint64_t param));
     static void CleanUpStaticLists();
     static void WxlDestroyOrphans(const SpellVisualEffectNameRec* effectName);   // SpellFx: stops effects placed at a position
+    static void WxlDestroyByKit(CGObject_C* object, const SpellVisualKitRec* kit);   // SpellFx: stops what a procedure made on a unit
     static void Destroy();
     static void DrawFishingString(CM2Model* model, const CM2Lighting* lighting, void* arg);
 

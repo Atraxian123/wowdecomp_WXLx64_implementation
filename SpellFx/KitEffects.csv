@@ -7,3 +7,8 @@ KitID;EffectType;Ref;Attachment;Scale
 1001;5;900002;;
 1002;2;3;34;1.0
 1002;5;900003;;
+# Also: 1 procedure (Ref = SpellVisualProcedures.csv), 3 camera shake (Ref = SpellEffectCameraShakes.dbc),
+# 6 animation (Ref = AnimationData.dbc). Remove the '#' to use an example.
+#1000;6;51;;
+#1001;6;53;;
+#1002;3;1;;

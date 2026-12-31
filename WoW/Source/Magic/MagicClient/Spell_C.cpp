@@ -2348,18 +2348,18 @@ void PendingSpellCast::OnSpellGo(CDataStore* msg) {
                     if (wxlToPoint) {
                         const C3Vector dest = this->m_data.GetDestLocation();
                         unit->WxlCreateSpellFxMissile(WOWGUID{ 0 }, &dest, this->m_data.m_destTarget, this->m_data.m_castCount, spell.m_id, 1, 1, 0,
-                                                      m.modelPath, m.scale, m.row.motion, m.row.sound, m.row.impactAttachment, m.row.slot);
+                                                      m.modelPath, m.scale, m.row);
                         continue;
                     }
 
                     for (uint32_t i = 0; i < hitCount; i++) {
                         unit->WxlCreateSpellFxMissile(hits.m_data[i], nullptr, WOWGUID{ 0 }, this->m_data.m_castCount, spell.m_id, 1, 1, 0,
-                                                      m.modelPath, m.scale, m.row.motion, m.row.sound, m.row.impactAttachment, m.row.slot);
+                                                      m.modelPath, m.scale, m.row);
                     }
 
                     for (uint32_t i = 0; i < missCount; i++) {
                         unit->WxlCreateSpellFxMissile(misses.m_data[i], nullptr, WOWGUID{ 0 }, this->m_data.m_castCount, spell.m_id, 0, missReasons.m_data[i], reflectResults.m_data[i],
-                                                      m.modelPath, m.scale, m.row.motion, m.row.sound, m.row.impactAttachment, m.row.slot);
+                                                      m.modelPath, m.scale, m.row);
                     }
                 }
 

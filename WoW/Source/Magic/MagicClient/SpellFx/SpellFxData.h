@@ -14,7 +14,9 @@ namespace spellfx
     struct EventRow   { uint32_t start = 0, end = 0, target = 0, kit = 0; int missileSlot = -1; };
     struct KitEffect  { uint32_t type = 0, ref = 0; int attachment = 19; float scale = 1.0f; };
     struct EffectName { std::string path; float scale = 1.0f; };
-    struct MissileRow { int slot = 0; uint32_t effectName = 0, motion = 0, sound = 0; int impactAttachment = 34; };
+    struct Procedure  { uint32_t id = 0; int proc = -1; float param[4] = { 0, 0, 0, 0 }; };   // one CharProc slot of SpellVisualKit.dbc
+    struct MissileRow { int slot = 0; uint32_t effectName = 0, motion = 0, sound = 0; int impactAttachment = 34;
+                        int launchAttachment = -1; int followHeight = 0, followDropSpeed = 0, followApproach = 0, followFlags = 0; };
 
     struct Data
     {
@@ -24,6 +26,7 @@ namespace spellfx
         std::map<uint32_t, std::vector<KitEffect>>  kits;         // by KitID
         std::map<uint32_t, EffectName>              effectNames;  // by EffectNameID
         std::map<uint32_t, std::vector<MissileRow>> missiles;     // by MissileSetID
+        std::map<uint32_t, Procedure>               procedures;   // by ProcedureID
     };
 
     // ';' separated, the first line that is not empty or a '#' comment names the columns.
@@ -111,7 +114,8 @@ namespace spellfx
               KitEffect r;
               r.type = c.Int(i, "EffectType"); r.ref = c.Int(i, "Ref");
               r.attachment = c.Int(i, "Attachment", 19); r.scale = c.Float(i, "Scale", 1.0f);
-              if (c.Int(i, "KitID") && r.type && r.ref) d.kits[c.Int(i, "KitID")].push_back(r);
+              if (c.Int(i, "KitID") && r.type && (r.ref || r.type == 6))     // animation 0 is Stand
+                  d.kits[c.Int(i, "KitID")].push_back(r);
           } }
         { Csv c(read("EffectNames.csv"));
           for (size_t i = 0; i < c.Rows(); ++i)
@@ -125,7 +129,19 @@ namespace spellfx
               MissileRow r;
               r.slot = c.Int(i, "Slot"); r.effectName = c.Int(i, "EffectNameID"); r.motion = c.Int(i, "MotionID");
               r.sound = c.Int(i, "SoundID"); r.impactAttachment = c.Int(i, "ImpactAttachment", 34);
+              r.launchAttachment = c.Int(i, "LaunchAttachment", -1);
+              r.followHeight = c.Int(i, "FollowHeight"); r.followDropSpeed = c.Int(i, "FollowDropSpeed");
+              r.followApproach = c.Int(i, "FollowApproach"); r.followFlags = c.Int(i, "FollowFlags");
               if (c.Int(i, "MissileSetID") && r.effectName) d.missiles[c.Int(i, "MissileSetID")].push_back(r);
+          } }
+        { Csv c(read("SpellVisualProcedures.csv"));
+          for (size_t i = 0; i < c.Rows(); ++i)
+          {
+              Procedure r;
+              r.id = c.Int(i, "ProcedureID"); r.proc = c.Int(i, "CharProc", -1);
+              r.param[0] = c.Float(i, "CharParamZero", 0.0f); r.param[1] = c.Float(i, "CharParamOne", 0.0f);
+              r.param[2] = c.Float(i, "CharParamTwo", 0.0f);  r.param[3] = c.Float(i, "CharParamThree", 0.0f);
+              if (r.id && r.proc >= 0) d.procedures[r.id] = r;
           } }
         return d;
     }

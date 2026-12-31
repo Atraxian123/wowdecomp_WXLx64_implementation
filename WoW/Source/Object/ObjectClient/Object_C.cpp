@@ -1555,7 +1555,7 @@ void CGObject_C::PlaySpellVisualKit(const PlaySpellVisuaKitData& wxlData) {
 
     // SpellFx: a suppressed spell keeps only the animations of its stock kits
     if (data.m_spellRec && data.m_impactVisualKit && spellfx::SuppressStock(data.m_spellRec->m_id)) {
-        data.m_impactVisualKit = const_cast<SpellVisualKitRec*>(spellfx::StripKit(data.m_impactVisualKit));
+        data.m_impactVisualKit = const_cast<SpellVisualKitRec*>(spellfx::StripKit(data.m_impactVisualKit, spellfx::OwnsAnimations(data.m_spellRec->m_id)));
     }
 
     uint32_t flags = 0;

@@ -126,6 +126,7 @@ class CMissile {
     /* 01C4 */ uint32_t unused_01C4;
     /* WXL */ int32_t m_wxlVisualId;   // 0 = the visual the client chooses for the spell; else the SpellVisual row this (second) projectile comes from
     /* WXL */ int32_t m_wxlFxSlot;     // -1 = a stock missile; else the Missiles.csv Slot of a SpellFx missile
+    /* WXL */ int32_t m_wxlLaunchAttachment;   // SpellFx: M2 attachment to launch from, -1 = default
     /* WXL */ int32_t m_wxlImpactKit;  // 0 = that visual's own impact kit; else the SpellVisualKit its impact plays
 
     void AdjustTrajectoryDuration(uint32_t duration);

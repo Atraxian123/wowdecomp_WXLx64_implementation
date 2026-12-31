@@ -20,6 +20,7 @@
 #include "Engine/Source/Tempest/CImVector.h"
 #include "WoW/Source/Game/GameClient/WTOBJECT.h"
 
+namespace spellfx { struct MissileRow; }
 class CGPlayer_C;
 class CGWorldFrame;
 class CGPartyPetState;
@@ -995,7 +996,7 @@ class CGUnit_C : public CGObject_C, public CGUnit {
     void PlayCombatSpellMissEffects(uint32_t reason, const WOWGUID& source);
     // SpellFx: a missile with our model and motion; `dest` = null flies to `target`. Released with ReleaseMissiles().
     void WxlCreateSpellFxMissile(const WOWGUID& target, const C3Vector* dest, const WOWGUID& transport, int32_t castCount, int32_t spellId, int32_t hit, uint32_t missReason,
-                                 uint32_t reflectResult, const char* modelPath, float scale, int32_t motionId, int32_t soundId, int32_t impactAttachment, int32_t slot);
+                                 uint32_t reflectResult, const char* modelPath, float scale, const spellfx::MissileRow& row);
     void CreateMissile(const SpellCastTargetPoint* point, PendingSpellCastData* data, uint32_t ammoDisplayId, uint32_t ammoInventoryType, const SpellVisualRec* visual, int32_t spellId, uint32_t delay);
     void CreateMissile(const TSStackArray<SpellCastTargetPoint>* points, PendingSpellCastData* data, uint32_t ammoDisplayId, uint32_t ammoInventoryType, const SpellVisualRec* visual, int32_t spellId, uint32_t delay);
     CM2Model* CreateItemModel(uint32_t displayId, uint32_t inventoryType, float* scale);
