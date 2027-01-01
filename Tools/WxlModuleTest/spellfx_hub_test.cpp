@@ -67,7 +67,7 @@ static void TestDispatcher()
     d3.OnEvent(Event::PrecastEnd, start);
     assert(f3.stops == 1);
 
-    assert(data.looks.size() == 3 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
+    assert(data.looks.size() == 7 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
     data.kits[1000] = { { 12, 1, 19, 1.0f }, { 7, 1, 19, 1.0f }, { 16, 1, 19, 1.0f } };
     Fake f4; Dispatcher d4(data, f4);
     d4.OnEvent(Event::PrecastStart, start);
@@ -113,6 +113,22 @@ static void TestLooks()
     assert(LookStack::Strength(s.All()[0], 2000) == 1.0f && LookStack::Strength(s.All()[0], 3500) == 0.5f);
     s.Expire(4000);
     assert(s.All().empty());
+    Look v; v.type = 11; v.fadeIn = 1.0f; v.fadeOut = 0.0f; v.cutStart = 0.0f; v.cutEnd = 1.0f;
+    float cut = 0.0f;
+    const uint32_t h = s.Add(9, v, 0, false);
+    assert(!s.Dissolve(9, part::Body, 0, &cut));                           // nothing is cut at the start
+    assert(s.Dissolve(9, part::Body, 500, &cut) && cut == 0.5f);
+    assert(s.Dissolve(9, part::Body, 5000, &cut) && cut == 1.0f);
+    s.Remove(h, 5000);
+    assert(!s.Dissolve(9, part::Body, 5000, &cut));                        // ReturnMs 0: back at once
+    s.Clear();
+    v.cutStart = 1.0f; v.cutEnd = 0.0f; s.Add(9, v, 0, false);             // appear
+    assert(s.Dissolve(9, part::Body, 0, &cut) && cut == 1.0f && !s.Dissolve(9, part::Body, 2000, &cut));
+    s.Clear();
+    Look f; f.type = 101; f.intensity = 0.25f; f.fadeIn = 0.0f; f.parts = part::Body;
+    s.Add(7, f, 0, false);
+    assert(s.ModelFade(7, part::Body, 10).alpha == 0.25f && s.ModelFade(7, part::Body, 10).strength == 1.0f);
+    assert(s.ModelFade(7, part::Mount, 10).strength == 0.0f && s.ModelFade(8, part::Body, 10).strength == 0.0f);
 }
 
 int main()

@@ -37,6 +37,37 @@ namespace spellfx::render
         bool s_pixelFailed = false;
         bool s_subscribed = false;
 
+        // What OnPre did to the batch the client is about to draw, undone or completed in OnBatch.
+        struct Pending
+        {
+            bool constantBlend = false;     // lit: the client's own draw, blended by a constant
+            bool replaced = false;          // ramp: the client's draw is skipped, ours follows
+            DWORD enable = 0, src = 0, dst = 0, op = 0, factor = 0;
+            LookStack::Fade fade;
+            bool dissolve = false;          // the client's draw is skipped; OnBatch redoes it behind a stencil mask
+            float cutoff = 0.0f;
+            int mapping = 0;
+            float tileU = 1.0f, tileV = 1.0f;
+            IDirect3DBaseTexture9* mask = nullptr;
+        };
+        IDirect3DPixelShader9* s_mask = nullptr;
+        bool s_maskFailed = false;
+
+        // Keeps the pixels whose (texture alpha x mask alpha) is above the cutoff. A cutoff below 0 keeps all.
+        const char* const kMask =
+            "sampler2D s0 : register(s0);\n"
+            "sampler2D s1 : register(s1);\n"
+            "float4 cD : register(c0);\n"       // cutoff, mapping, use the batch texture's alpha
+            "float4 cT : register(c1);\n"       // mask tiling
+            "float4 main(float2 uv : TEXCOORD0, float2 uv2 : TEXCOORD3, float2 env : TEXCOORD4) : COLOR0\n"
+            "{\n"
+            "    float2 m = cD.y < 0.5 ? env : (cD.y < 1.5 ? uv : uv2);\n"
+            "    float a = lerp(1.0, tex2D(s0, uv).a, cD.z) * tex2D(s1, m * cT.xy).a;\n"
+            "    clip(cD.x < 0.0 ? 1.0 : a - cD.x - 0.002);\n"
+            "    return 1.0;\n"
+            "}\n";
+        Pending s_pending;
+
         const char* const kPixel =
             "sampler2D s0 : register(s0);\n"
             "float4 cA : register(c0);\n"      // colour A, strength
@@ -45,10 +76,15 @@ namespace spellfx::render
             "float4 cR : register(c3);\n"      // gradient bottom, top, alpha reference
             "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float z : TEXCOORD2) : COLOR0\n"
             "{\n"
-            "    clip(tex2D(s0, uv).a - cR.z);\n"
+            "    float4 t = tex2D(s0, uv);\n"
+            "    clip(t.a - cR.z);\n"
             "    float edge = pow(saturate(rim), max(cB.w, 0.1));\n"
             "    if (cM.x < 0.5) return float4(cA.rgb * cM.w * edge, cA.a);\n"                                   // edge glow, added
             "    if (cM.x < 1.5) return float4(cA.rgb, saturate(cA.a * cM.w * (0.5 + 0.5 * edge)));\n"           // shadowy
+            "    if (cM.x > 2.5) {\n"                                                                              // model fade with a ramp
+            "        float a = cA.a * saturate((z - cM.y) * cM.z / max(cR.x, 0.001));\n"
+            "        return float4(t.rgb, t.a * lerp(1.0, a, cM.w));\n"
+            "    }\n"
             "    float h = saturate(((z - cM.y) * cM.z - cR.x) / max(cR.y - cR.x, 0.001));\n"                    // gradient
             "    return float4(lerp(cA.rgb, cB.rgb, h), saturate(cA.a * cM.w));\n"
             "}\n";
@@ -82,12 +118,13 @@ namespace spellfx::render
             decl->Release();
             if (!ok) return nullptr;
 
-            bool position = false, weights = false, indices = false, normal = false, uv = false;
+            bool position = false, weights = false, indices = false, normal = false, uv = false, uv2 = false;
             BYTE weightType = 0, indexType = 0;
             std::string key;
             for (UINT i = 0; i < n && el[i].Stream != 0xFF; ++i)
             {
                 key += std::to_string(el[i].Usage) + ':' + std::to_string(el[i].UsageIndex) + ':' + std::to_string(el[i].Type) + ';';
+                if (el[i].Usage == D3DDECLUSAGE_TEXCOORD && el[i].UsageIndex == 1) uv2 = true;
                 if (el[i].UsageIndex) continue;
                 if (el[i].Usage == D3DDECLUSAGE_POSITION) position = true;
                 if (el[i].Usage == D3DDECLUSAGE_BLENDWEIGHT) { weights = true; weightType = el[i].Type; }
@@ -104,7 +141,8 @@ namespace spellfx::render
             std::string h = "float4 gBones[225] : register(c31);\nfloat4 gProj[4] : register(c2);\nstruct VIn { float4 pos : POSITION; float4 n : NORMAL;";
             if (skinned) h += " float4 w : BLENDWEIGHT; float4 idx : BLENDINDICES;";
             if (uv) h += " float4 uv : TEXCOORD0;";
-            h += " };\nstruct VOut { float4 pos : POSITION; float2 uv : TEXCOORD0; float rim : TEXCOORD1; float z : TEXCOORD2; };\n"
+            if (uv2) h += " float4 uv2 : TEXCOORD1;";
+            h += " };\nstruct VOut { float4 pos : POSITION; float2 uv : TEXCOORD0; float rim : TEXCOORD1; float z : TEXCOORD2; float2 uv2 : TEXCOORD3; float2 env : TEXCOORD4; };\n"
                  "VOut main(VIn i)\n{\n VOut o;\n float4 p = float4(i.pos.xyz, 1.0);\n float3 vp = 0.0, vn = 0.0;\n";
             if (skinned)
             {
@@ -125,6 +163,8 @@ namespace spellfx::render
             }
             h += " float4 v = float4(vp, 1.0);\n o.pos = float4(dot(v, gProj[0]), dot(v, gProj[1]), dot(v, gProj[2]), dot(v, gProj[3]));\n";
             h += uv ? " o.uv = i.uv.xy;\n" : " o.uv = 0.0;\n";
+            h += uv2 ? " o.uv2 = i.uv2.xy;\n" : " o.uv2 = o.uv;\n";
+            h += " { float3 en = normalize(vn); o.env = float2(en.x, -en.y) * 0.5 + 0.5; }\n";
             h += " o.rim = 1.0 - abs(dot(normalize(vn), normalize(-vp)));\n o.z = i.pos.z;\n return o;\n}\n";
 
             if (ID3DBlob* code = Compile(h, "vs_2_0"))
@@ -173,14 +213,210 @@ namespace spellfx::render
             return 0;
         }
 
+        IDirect3DPixelShader9* MaskShader(IDirect3DDevice9* dev)
+        {
+            if (s_mask || s_maskFailed) return s_mask;
+            if (ID3DBlob* code = Compile(kMask, "ps_2_0"))
+            {
+                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &s_mask);
+                code->Release();
+            }
+            s_maskFailed = !s_mask;
+            return s_mask;
+        }
+
+        bool HasStencil(IDirect3DDevice9* dev)
+        {
+            IDirect3DSurface9* depth = nullptr;
+            if (FAILED(dev->GetDepthStencilSurface(&depth)) || !depth) return false;
+            D3DSURFACE_DESC desc = {};
+            depth->GetDesc(&desc);
+            depth->Release();
+            const bool ok = desc.Format == D3DFMT_D24S8 || desc.Format == D3DFMT_D24X4S4 || desc.Format == D3DFMT_D24FS8 ||
+                            desc.Format == D3DFMT_D15S1 || desc.Format == static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z'));
+            static bool told = false;
+            if (!ok && !told) { told = true; wxl::LogCat("SPELLFX", "dissolve needs a stencil buffer; depth format %d has none", static_cast<int>(desc.Format)); }
+            return ok;
+        }
+
+        // Restores the stencil states on leaving the batch, however it is left.
+        struct StencilScope
+        {
+            static constexpr D3DRENDERSTATETYPE kStates[9] = { D3DRS_STENCILENABLE, D3DRS_STENCILFUNC, D3DRS_STENCILREF, D3DRS_STENCILMASK,
+                D3DRS_STENCILWRITEMASK, D3DRS_STENCILPASS, D3DRS_STENCILFAIL, D3DRS_STENCILZFAIL, D3DRS_TWOSIDEDSTENCILMODE };
+            IDirect3DDevice9* dev = nullptr;
+            DWORD saved[9] = {};
+            void Take(IDirect3DDevice9* d) { dev = d; for (int i = 0; i < 9; ++i) dev->GetRenderState(kStates[i], &saved[i]); }
+            ~StencilScope() { if (dev) for (int i = 0; i < 9; ++i) dev->SetRenderState(kStates[i], saved[i]); }
+        };
+        constexpr D3DRENDERSTATETYPE StencilScope::kStates[9];
+
+        // The skipped batch, drawn by the client's own shaders where the mask keeps it. Leaves the stencil test on for the looks.
+        void DrawDissolved(IDirect3DDevice9* dev, const wxl::events::M2BatchDrawArgs& a, const Pending& p, StencilScope& stencil)
+        {
+            IDirect3DVertexShader9* vs = VertexShader(dev);
+            IDirect3DPixelShader9* ps = MaskShader(dev);
+            IDirect3DVertexShader9* oldVs = nullptr;
+            IDirect3DPixelShader9* oldPs = nullptr;
+            dev->GetVertexShader(&oldVs);
+            dev->GetPixelShader(&oldPs);
+
+            static const D3DRENDERSTATETYPE kStates[] = { D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_ZWRITEENABLE, D3DRS_COLORWRITEENABLE };
+            DWORD saved[4] = {};
+            for (int i = 0; i < 4; ++i) dev->GetRenderState(kStates[i], &saved[i]);
+            float constants[2][4] = {};
+            dev->GetPixelShaderConstantF(0, &constants[0][0], 2);
+
+            IDirect3DBaseTexture9* oldTexture = nullptr;
+            dev->GetTexture(1, &oldTexture);
+            static const D3DSAMPLERSTATETYPE kSampler[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER };
+            static const DWORD kValue[] = { D3DTADDRESS_WRAP, D3DTADDRESS_WRAP, D3DTEXF_LINEAR, D3DTEXF_LINEAR, D3DTEXF_LINEAR };
+            DWORD oldSampler[5] = {};
+            for (int i = 0; i < 5; ++i) { dev->GetSamplerState(1, kSampler[i], &oldSampler[i]); dev->SetSamplerState(1, kSampler[i], kValue[i]); }
+
+            stencil.Take(dev);
+            dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+            dev->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
+            dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+            dev->SetRenderState(D3DRS_STENCILMASK, 0xFF);
+            dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0xFF);
+            dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+            dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+            dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+
+            if (vs && ps)
+            {
+                dev->SetVertexShader(vs);
+                dev->SetPixelShader(ps);
+                dev->SetTexture(1, p.mask);
+                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+                dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+                dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+                dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+
+                // an opaque batch's texture alpha is not opacity: it counts only when the client alpha-tests it
+                float c[2][4] = { { -1.0f, static_cast<float>(p.mapping), saved[1] ? 1.0f : 0.0f, 0.0f }, { p.tileU, p.tileV, 0.0f, 0.0f } };
+                for (int pass = 0; pass < 2; ++pass)        // 0 over the whole batch, then 1 where it stays
+                {
+                    c[0][0] = pass ? p.cutoff : -1.0f;
+                    dev->SetPixelShaderConstantF(0, &c[0][0], 2);
+                    dev->SetRenderState(D3DRS_STENCILREF, pass);
+                    dev->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(a.primType), a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+                }
+            }
+
+            // the client's state back, then its own draw
+            for (int i = 0; i < 4; ++i) dev->SetRenderState(kStates[i], saved[i]);
+            for (int i = 0; i < 5; ++i) dev->SetSamplerState(1, kSampler[i], oldSampler[i]);
+            dev->SetTexture(1, oldTexture);
+            dev->SetPixelShaderConstantF(0, &constants[0][0], 2);
+            dev->SetVertexShader(oldVs);
+            dev->SetPixelShader(oldPs);
+
+            dev->SetRenderState(D3DRS_STENCILFUNC, (vs && ps) ? D3DCMP_EQUAL : D3DCMP_ALWAYS);
+            dev->SetRenderState(D3DRS_STENCILREF, 1);
+            dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
+            dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+            dev->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(a.primType), a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+
+            if (oldTexture) oldTexture->Release();
+            if (oldVs) oldVs->Release();
+            if (oldPs) oldPs->Release();
+        }
+
+        // Before the client draws a batch: dissolving and fading happen here.
+        void OnPre(void*, const void* raw)
+        {
+            s_pending = Pending();
+            if (s_units.empty()) return;
+            const auto& a = *static_cast<const wxl::events::M2BatchDrawPreArgs*>(raw);
+            auto unit = s_units.find(RootOf(a.model));
+            if (unit == s_units.end() || !a.device || !a.skip) return;
+            IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(a.device);
+
+            const Unit& u = unit->second;
+            const uint32_t partBit = PartOf(a.model, u.root, u.mounted, &ModelLink, &HeldAt);
+
+            // dissolve: every batch, blended ones too, since it only limits where the client's draw lands
+            float cutoff = 0.0f;
+            if (const Look* look = s_stack.Dissolve(u.guid, partBit, GetTickCount(), &cutoff))
+            {
+                IDirect3DVertexShader9* old = nullptr;
+                if (FAILED(dev->GetVertexShader(&old)) || !old) return;
+                old->Release();
+                void* mask = MaskTexture(look->texture.c_str());
+                if (mask && HasStencil(dev) && VertexShader(dev) && MaskShader(dev))
+                {
+                    s_pending.dissolve = true;
+                    s_pending.cutoff = cutoff;
+                    s_pending.mapping = look->mapping;
+                    s_pending.tileU = look->tileU;
+                    s_pending.tileV = look->tileV;
+                    s_pending.mask = static_cast<IDirect3DBaseTexture9*>(mask);
+                    *a.skip = true;
+                    return;
+                }
+            }
+
+            // blended batches keep their own blending (an additive card would turn solid or vanish)
+            DWORD blending = FALSE;
+            dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blending);
+            if (blending) return;
+
+            const LookStack::Fade fade = s_stack.ModelFade(u.guid, partBit, GetTickCount());
+            if (fade.strength <= 0.0f) return;
+
+            if (fade.ramp > 0.0f)
+            {
+                // only skip the client's draw when ours can follow
+                IDirect3DVertexShader9* old = nullptr;
+                if (FAILED(dev->GetVertexShader(&old)) || !old) return;
+                old->Release();
+                if (!VertexShader(dev) || !PixelShader(dev)) return;
+                s_pending.replaced = true;
+                s_pending.fade = fade;
+                *a.skip = true;
+                return;
+            }
+
+            dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &s_pending.enable);
+            dev->GetRenderState(D3DRS_SRCBLEND, &s_pending.src);
+            dev->GetRenderState(D3DRS_DESTBLEND, &s_pending.dst);
+            dev->GetRenderState(D3DRS_BLENDOP, &s_pending.op);
+            dev->GetRenderState(D3DRS_BLENDFACTOR, &s_pending.factor);
+            const float left = 1.0f + (fade.alpha - 1.0f) * fade.strength;
+            const int level = static_cast<int>(left * 255.0f + 0.5f);
+            const DWORD v = static_cast<DWORD>(level < 0 ? 0 : (level > 255 ? 255 : level));
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
+            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVBLENDFACTOR);
+            dev->SetRenderState(D3DRS_BLENDFACTOR, D3DCOLOR_ARGB(v, v, v, v));
+            s_pending.constantBlend = true;
+        }
+
         void OnBatch(void*, const void* raw)
         {
+            const Pending pending = s_pending;
+            s_pending = Pending();
             if (s_units.empty()) return;
             const auto& a = *static_cast<const wxl::events::M2BatchDrawArgs*>(raw);
             auto unit = s_units.find(RootOf(a.model));
             if (unit == s_units.end()) return;
 
             IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(a.device);
+
+            if (pending.constantBlend)
+            {
+                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, pending.enable);
+                dev->SetRenderState(D3DRS_SRCBLEND, pending.src);
+                dev->SetRenderState(D3DRS_DESTBLEND, pending.dst);
+                dev->SetRenderState(D3DRS_BLENDOP, pending.op);
+                dev->SetRenderState(D3DRS_BLENDFACTOR, pending.factor);
+            }
+
+            StencilScope stencil;
+            if (pending.dissolve) DrawDissolved(dev, a, pending, stencil);     // the looks below stay out of its holes
 
             // only solid and alpha-tested batches: blended ones are mostly spell models and particles-like cards
             DWORD blending = FALSE;
@@ -232,8 +468,27 @@ namespace spellfx::render
                 const uint32_t now = GetTickCount();
                 const uint32_t batchPart = PartOf(a.model, u.root, u.mounted, &ModelLink, &HeldAt);
 
+                if (pending.replaced)
+                {
+                    // the model itself, unlit, with the client's depth write and no bias
+                    float c[4][4] = {};
+                    c[0][3] = pending.fade.alpha;
+                    c[2][0] = 3.0f; c[2][1] = u.zMin; c[2][2] = inverse; c[2][3] = pending.fade.strength;
+                    c[3][0] = pending.fade.ramp; c[3][2] = tested ? (alphaRef & 0xFF) / 255.0f : 0.0f;
+                    dev->SetPixelShaderConstantF(0, &c[0][0], 4);
+                    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+                    dev->SetRenderState(D3DRS_ZWRITEENABLE, saved[6]);
+                    dev->SetRenderState(D3DRS_DEPTHBIAS, saved[8]);
+                    dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, saved[9]);
+                    dev->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(a.primType), a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+                    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+                    dev->SetRenderState(D3DRS_DEPTHBIAS, biasBits);
+                    dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slopeBits);
+                }
+
                 for (const ActiveLook& active : s_stack.All())
                 {
+                    if (active.look.type == 101 || active.look.type == 11) continue;
                     if (active.unit != u.guid) continue;
                     if (active.look.parts && !(active.look.parts & batchPart)) continue;
                     const float strength = LookStack::Strength(active, now);
@@ -282,6 +537,9 @@ namespace spellfx::render
             if (s_pixel) s_pixel->Release();
             s_pixel = nullptr;
             s_pixelFailed = false;
+            if (s_mask) s_mask->Release();
+            s_mask = nullptr;
+            s_maskFailed = false;
         }
     }
 
@@ -298,6 +556,7 @@ namespace spellfx::render
         if (!s_subscribed)
         {
             s_subscribed = true;
+            wxl::events::Subscribe(wxl::events::Event::OnM2BatchDrawPre, &OnPre, nullptr);
             wxl::events::Subscribe(wxl::events::Event::OnM2BatchDraw, &OnBatch, nullptr);
             wxl::events::Subscribe(wxl::events::Event::OnEndScene, &OnFrameEnd, nullptr);
             wxl::events::Subscribe(wxl::events::Event::OnDeviceLost, &OnDeviceLost, nullptr);

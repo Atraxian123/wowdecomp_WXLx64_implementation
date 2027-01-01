@@ -1,0 +1,497 @@
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxTexture.cpp
+@@ -0,0 +1,44 @@
++// The mask textures of dissolve effects, loaded by the client itself (as WXLApi/GhostHost.cpp loads the ghost overlays).
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h"
++
++#include "Engine/Source/Base/Status.h"
++#include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
++#include "Engine/Source/Gx/CGxTexFlags.h"
++#include "Engine/Source/Gx/Gx.h"
++#include "Engine/Source/Services/Texture.h"
++#include "Engine/Source/Tempest/CiRect.h"
++#include "Engine/Source/WXL/Log.h"
++
++#include <string>
++#include <unordered_map>
++
++namespace spellfx::render
++{
++    void* MaskTexture(const char* path)
++    {
++        struct Mask { CTexture* tex = nullptr; CGxTex* gx = nullptr; bool failed = false; };
++        static std::unordered_map<std::string, Mask> masks;
++
++        if (!path || !*path) return nullptr;
++        Mask& m = masks[path];
++        if (m.failed) return nullptr;
++
++        if (!m.tex) {
++            CGxTexFlags flags;
++            flags.m_filter = GxTex_LinearMipLinear;
++            flags.m_wrapU = 1;
++            flags.m_wrapV = 1;
++            m.tex = TextureCreate(path, flags, &GetGlobalStatusObj(), 0);
++        }
++        if (m.tex && !m.gx) m.gx = TextureGetGxTex(m.tex, 1, nullptr);     // waits for the file the first time
++
++        if (!m.gx) {
++            m.failed = true;
++            wxl::LogCat("SPELLFX", "mask texture '%s' could not be loaded", path);
++            return nullptr;
++        }
++
++        if (!g_theGxDevicePtr->TexIsReadyNow(m.gx)) g_theGxDevicePtr->TexMarkForUpdate(m.gx, CiRect(0, 0, 0, 0), 1);
++        return g_theGxDevicePtr->TexIsReadyNow(m.gx) ? m.gx->m_apiSpecificData : nullptr;
++    }
++}
+--- a/WoW/Source/Magic/MagicClient/SpellFx/README.md
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -30,13 +30,14 @@
+ | 5 | Sound | `SoundEntries.dbc` ID | | with `EndEvent` 0, 13, 15 | not reported per effect |
+ | 6 | Animation | `AnimationData.dbc` ID | | with `EndEvent` 0, 13, 15 | not yet |
+ | 7 | Shadowy | `ID` in `ShadowyEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
++| 11 | Dissolve | `ID` in `DissolveEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ | 12 | Edge glow | `ID` in `EdgeGlowEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ | 16 | Gradient | `ID` in `GradientEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ | 101 | Model fade (ours) | `ID` in `ModelFadeEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ 
+ Also added: replacement missiles (`Missiles.csv`) and suppression of the stock visual.
+ 
+-Not added: retail types 4, 8 to 11, 13, 14 and 17 to 20 (unit sounds, dissolve, beams, decals and so on), conditions,
++Not added: retail types 4, 8 to 10, 13, 14 and 17 to 20 (unit sounds, beams, decals and so on), conditions,
+ target type 5, start and end time offsets.
+ 
+ ### Building the client
+@@ -135,7 +136,7 @@
+ | Column | Meaning | Empty |
+ |---|---|---|
+ | `KitID` | the kit | required |
+-| `EffectType` | 1, 2, 3, 5, 6, 7, 12, 16 or 101 | required |
++| `EffectType` | 1, 2, 3, 5, 6, 7, 11, 12, 16 or 101 | required |
+ | `Ref` | what the type points to, see "Effects added" | required (0 is valid for type 6: Stand) |
+ | `Attachment` | M2 attachment, type 2 only | 19 |
+ | `Scale` | multiplies the model's scale, type 2 only | 1.0 |
+@@ -230,6 +231,32 @@
+ * Blended batches stay as they are. Overlapping surfaces show through each other, and something drawn after the unit may
+   be hidden behind it. For a plain fade of a whole unit, procedure 14 (the client's own transparency) handles that better.
+ 
++#### DissolveEffects.csv
++
++Effect type 11. A mask texture eats the model away: where (model texture alpha x mask alpha) is at or under the cutoff,
++nothing is drawn. The cutoff moves from `CutoffStart` to `CutoffEnd`.
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `ID` | your ID | required |
++| `Texture` | mask `.blp`, client path; its **alpha channel** is the mask | required |
++| `Mapping` | `env` (by the direction the surface faces), `uv1` or `uv2` (the model's UV sets) | `env` |
++| `CutoffStart` | 0 = fully visible | 0 |
++| `CutoffEnd` | 1 = fully gone | 1 |
++| `FadeMs` | time from start to end cutoff | 1000 |
++| `HoldMs` | how long a play-once row stays at the end cutoff | 0 |
++| `ReturnMs` | time back to `CutoffStart` once over; 0 = the model is whole again at once | 0 |
++| `TileU`, `TileV` | how often the mask repeats | 1 |
++| `ApplicationPoint` | as for the looks above | everything |
++
++* To disappear: 0 to 1. To appear: 1 to 0.
++* To stay gone until an event, give the row that end event. With `EndEvent` 13 it lasts `FadeMs` + `HoldMs`.
++* The mask's alpha needs a range of values: a black-and-white alpha makes everything vanish in one step.
++* The client's own shaders draw what is left, so lighting and animation stay. The model texture's alpha counts only on
++  alpha-tested batches (on solid ones it is not opacity).
++* Needs a depth buffer with stencil; without one the log says so and nothing dissolves.
++* While a part dissolves, a model fade (101) on it is ignored.
++
+ #### Conditions.csv
+ 
+ A placeholder. The planned columns are `ConditionID;Type;Unit;RefSpellID`; nothing reads the file yet.
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.cpp
+@@ -44,7 +44,28 @@
+             bool replaced = false;          // ramp: the client's draw is skipped, ours follows
+             DWORD enable = 0, src = 0, dst = 0, op = 0, factor = 0;
+             LookStack::Fade fade;
++            bool dissolve = false;          // the client's draw is skipped; OnBatch redoes it behind a stencil mask
++            float cutoff = 0.0f;
++            int mapping = 0;
++            float tileU = 1.0f, tileV = 1.0f;
++            IDirect3DBaseTexture9* mask = nullptr;
+         };
++        IDirect3DPixelShader9* s_mask = nullptr;
++        bool s_maskFailed = false;
++
++        // Keeps the pixels whose (texture alpha x mask alpha) is above the cutoff. A cutoff below 0 keeps all.
++        const char* const kMask =
++            "sampler2D s0 : register(s0);\n"
++            "sampler2D s1 : register(s1);\n"
++            "float4 cD : register(c0);\n"       // cutoff, mapping, use the batch texture's alpha
++            "float4 cT : register(c1);\n"       // mask tiling
++            "float4 main(float2 uv : TEXCOORD0, float2 uv2 : TEXCOORD3, float2 env : TEXCOORD4) : COLOR0\n"
++            "{\n"
++            "    float2 m = cD.y < 0.5 ? env : (cD.y < 1.5 ? uv : uv2);\n"
++            "    float a = lerp(1.0, tex2D(s0, uv).a, cD.z) * tex2D(s1, m * cT.xy).a;\n"
++            "    clip(cD.x < 0.0 ? 1.0 : a - cD.x - 0.002);\n"
++            "    return 1.0;\n"
++            "}\n";
+         Pending s_pending;
+ 
+         const char* const kPixel =
+@@ -97,12 +118,13 @@
+             decl->Release();
+             if (!ok) return nullptr;
+ 
+-            bool position = false, weights = false, indices = false, normal = false, uv = false;
++            bool position = false, weights = false, indices = false, normal = false, uv = false, uv2 = false;
+             BYTE weightType = 0, indexType = 0;
+             std::string key;
+             for (UINT i = 0; i < n && el[i].Stream != 0xFF; ++i)
+             {
+                 key += std::to_string(el[i].Usage) + ':' + std::to_string(el[i].UsageIndex) + ':' + std::to_string(el[i].Type) + ';';
++                if (el[i].Usage == D3DDECLUSAGE_TEXCOORD && el[i].UsageIndex == 1) uv2 = true;
+                 if (el[i].UsageIndex) continue;
+                 if (el[i].Usage == D3DDECLUSAGE_POSITION) position = true;
+                 if (el[i].Usage == D3DDECLUSAGE_BLENDWEIGHT) { weights = true; weightType = el[i].Type; }
+@@ -119,7 +141,8 @@
+             std::string h = "float4 gBones[225] : register(c31);\nfloat4 gProj[4] : register(c2);\nstruct VIn { float4 pos : POSITION; float4 n : NORMAL;";
+             if (skinned) h += " float4 w : BLENDWEIGHT; float4 idx : BLENDINDICES;";
+             if (uv) h += " float4 uv : TEXCOORD0;";
+-            h += " };\nstruct VOut { float4 pos : POSITION; float2 uv : TEXCOORD0; float rim : TEXCOORD1; float z : TEXCOORD2; };\n"
++            if (uv2) h += " float4 uv2 : TEXCOORD1;";
++            h += " };\nstruct VOut { float4 pos : POSITION; float2 uv : TEXCOORD0; float rim : TEXCOORD1; float z : TEXCOORD2; float2 uv2 : TEXCOORD3; float2 env : TEXCOORD4; };\n"
+                  "VOut main(VIn i)\n{\n VOut o;\n float4 p = float4(i.pos.xyz, 1.0);\n float3 vp = 0.0, vn = 0.0;\n";
+             if (skinned)
+             {
+@@ -140,6 +163,8 @@
+             }
+             h += " float4 v = float4(vp, 1.0);\n o.pos = float4(dot(v, gProj[0]), dot(v, gProj[1]), dot(v, gProj[2]), dot(v, gProj[3]));\n";
+             h += uv ? " o.uv = i.uv.xy;\n" : " o.uv = 0.0;\n";
++            h += uv2 ? " o.uv2 = i.uv2.xy;\n" : " o.uv2 = o.uv;\n";
++            h += " { float3 en = normalize(vn); o.env = float2(en.x, -en.y) * 0.5 + 0.5; }\n";
+             h += " o.rim = 1.0 - abs(dot(normalize(vn), normalize(-vp)));\n o.z = i.pos.z;\n return o;\n}\n";
+ 
+             if (ID3DBlob* code = Compile(h, "vs_2_0"))
+@@ -188,7 +213,118 @@
+             return 0;
+         }
+ 
+-        // Before the client draws a batch: fading happens here.
++        IDirect3DPixelShader9* MaskShader(IDirect3DDevice9* dev)
++        {
++            if (s_mask || s_maskFailed) return s_mask;
++            if (ID3DBlob* code = Compile(kMask, "ps_2_0"))
++            {
++                dev->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()), &s_mask);
++                code->Release();
++            }
++            s_maskFailed = !s_mask;
++            return s_mask;
++        }
++
++        bool HasStencil(IDirect3DDevice9* dev)
++        {
++            IDirect3DSurface9* depth = nullptr;
++            if (FAILED(dev->GetDepthStencilSurface(&depth)) || !depth) return false;
++            D3DSURFACE_DESC desc = {};
++            depth->GetDesc(&desc);
++            depth->Release();
++            const bool ok = desc.Format == D3DFMT_D24S8 || desc.Format == D3DFMT_D24X4S4 || desc.Format == D3DFMT_D24FS8 ||
++                            desc.Format == D3DFMT_D15S1 || desc.Format == static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z'));
++            static bool told = false;
++            if (!ok && !told) { told = true; wxl::LogCat("SPELLFX", "dissolve needs a stencil buffer; depth format %d has none", static_cast<int>(desc.Format)); }
++            return ok;
++        }
++
++        // Restores the stencil states on leaving the batch, however it is left.
++        struct StencilScope
++        {
++            static constexpr D3DRENDERSTATETYPE kStates[9] = { D3DRS_STENCILENABLE, D3DRS_STENCILFUNC, D3DRS_STENCILREF, D3DRS_STENCILMASK,
++                D3DRS_STENCILWRITEMASK, D3DRS_STENCILPASS, D3DRS_STENCILFAIL, D3DRS_STENCILZFAIL, D3DRS_TWOSIDEDSTENCILMODE };
++            IDirect3DDevice9* dev = nullptr;
++            DWORD saved[9] = {};
++            void Take(IDirect3DDevice9* d) { dev = d; for (int i = 0; i < 9; ++i) dev->GetRenderState(kStates[i], &saved[i]); }
++            ~StencilScope() { if (dev) for (int i = 0; i < 9; ++i) dev->SetRenderState(kStates[i], saved[i]); }
++        };
++        constexpr D3DRENDERSTATETYPE StencilScope::kStates[9];
++
++        // The skipped batch, drawn by the client's own shaders where the mask keeps it. Leaves the stencil test on for the looks.
++        void DrawDissolved(IDirect3DDevice9* dev, const wxl::events::M2BatchDrawArgs& a, const Pending& p, StencilScope& stencil)
++        {
++            IDirect3DVertexShader9* vs = VertexShader(dev);
++            IDirect3DPixelShader9* ps = MaskShader(dev);
++            IDirect3DVertexShader9* oldVs = nullptr;
++            IDirect3DPixelShader9* oldPs = nullptr;
++            dev->GetVertexShader(&oldVs);
++            dev->GetPixelShader(&oldPs);
++
++            static const D3DRENDERSTATETYPE kStates[] = { D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_ZWRITEENABLE, D3DRS_COLORWRITEENABLE };
++            DWORD saved[4] = {};
++            for (int i = 0; i < 4; ++i) dev->GetRenderState(kStates[i], &saved[i]);
++            float constants[2][4] = {};
++            dev->GetPixelShaderConstantF(0, &constants[0][0], 2);
++
++            IDirect3DBaseTexture9* oldTexture = nullptr;
++            dev->GetTexture(1, &oldTexture);
++            static const D3DSAMPLERSTATETYPE kSampler[] = { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER };
++            static const DWORD kValue[] = { D3DTADDRESS_WRAP, D3DTADDRESS_WRAP, D3DTEXF_LINEAR, D3DTEXF_LINEAR, D3DTEXF_LINEAR };
++            DWORD oldSampler[5] = {};
++            for (int i = 0; i < 5; ++i) { dev->GetSamplerState(1, kSampler[i], &oldSampler[i]); dev->SetSamplerState(1, kSampler[i], kValue[i]); }
++
++            stencil.Take(dev);
++            dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
++            dev->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
++            dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
++            dev->SetRenderState(D3DRS_STENCILMASK, 0xFF);
++            dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0xFF);
++            dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
++            dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
++            dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
++
++            if (vs && ps)
++            {
++                dev->SetVertexShader(vs);
++                dev->SetPixelShader(ps);
++                dev->SetTexture(1, p.mask);
++                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
++                dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
++                dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
++                dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
++
++                // an opaque batch's texture alpha is not opacity: it counts only when the client alpha-tests it
++                float c[2][4] = { { -1.0f, static_cast<float>(p.mapping), saved[1] ? 1.0f : 0.0f, 0.0f }, { p.tileU, p.tileV, 0.0f, 0.0f } };
++                for (int pass = 0; pass < 2; ++pass)        // 0 over the whole batch, then 1 where it stays
++                {
++                    c[0][0] = pass ? p.cutoff : -1.0f;
++                    dev->SetPixelShaderConstantF(0, &c[0][0], 2);
++                    dev->SetRenderState(D3DRS_STENCILREF, pass);
++                    dev->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(a.primType), a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
++                }
++            }
++
++            // the client's state back, then its own draw
++            for (int i = 0; i < 4; ++i) dev->SetRenderState(kStates[i], saved[i]);
++            for (int i = 0; i < 5; ++i) dev->SetSamplerState(1, kSampler[i], oldSampler[i]);
++            dev->SetTexture(1, oldTexture);
++            dev->SetPixelShaderConstantF(0, &constants[0][0], 2);
++            dev->SetVertexShader(oldVs);
++            dev->SetPixelShader(oldPs);
++
++            dev->SetRenderState(D3DRS_STENCILFUNC, (vs && ps) ? D3DCMP_EQUAL : D3DCMP_ALWAYS);
++            dev->SetRenderState(D3DRS_STENCILREF, 1);
++            dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
++            dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
++            dev->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(a.primType), a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
++
++            if (oldTexture) oldTexture->Release();
++            if (oldVs) oldVs->Release();
++            if (oldPs) oldPs->Release();
++        }
++
++        // Before the client draws a batch: dissolving and fading happen here.
+         void OnPre(void*, const void* raw)
+         {
+             s_pending = Pending();
+@@ -198,13 +334,36 @@
+             if (unit == s_units.end() || !a.device || !a.skip) return;
+             IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(a.device);
+ 
++            const Unit& u = unit->second;
++            const uint32_t partBit = PartOf(a.model, u.root, u.mounted, &ModelLink, &HeldAt);
++
++            // dissolve: every batch, blended ones too, since it only limits where the client's draw lands
++            float cutoff = 0.0f;
++            if (const Look* look = s_stack.Dissolve(u.guid, partBit, GetTickCount(), &cutoff))
++            {
++                IDirect3DVertexShader9* old = nullptr;
++                if (FAILED(dev->GetVertexShader(&old)) || !old) return;
++                old->Release();
++                void* mask = MaskTexture(look->texture.c_str());
++                if (mask && HasStencil(dev) && VertexShader(dev) && MaskShader(dev))
++                {
++                    s_pending.dissolve = true;
++                    s_pending.cutoff = cutoff;
++                    s_pending.mapping = look->mapping;
++                    s_pending.tileU = look->tileU;
++                    s_pending.tileV = look->tileV;
++                    s_pending.mask = static_cast<IDirect3DBaseTexture9*>(mask);
++                    *a.skip = true;
++                    return;
++                }
++            }
++
+             // blended batches keep their own blending (an additive card would turn solid or vanish)
+             DWORD blending = FALSE;
+             dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blending);
+             if (blending) return;
+ 
+-            const Unit& u = unit->second;
+-            const LookStack::Fade fade = s_stack.ModelFade(u.guid, PartOf(a.model, u.root, u.mounted, &ModelLink, &HeldAt), GetTickCount());
++            const LookStack::Fade fade = s_stack.ModelFade(u.guid, partBit, GetTickCount());
+             if (fade.strength <= 0.0f) return;
+ 
+             if (fade.ramp > 0.0f)
+@@ -256,6 +415,9 @@
+                 dev->SetRenderState(D3DRS_BLENDFACTOR, pending.factor);
+             }
+ 
++            StencilScope stencil;
++            if (pending.dissolve) DrawDissolved(dev, a, pending, stencil);     // the looks below stay out of its holes
++
+             // only solid and alpha-tested batches: blended ones are mostly spell models and particles-like cards
+             DWORD blending = FALSE;
+             dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blending);
+@@ -326,7 +488,7 @@
+ 
+                 for (const ActiveLook& active : s_stack.All())
+                 {
+-                    if (active.look.type == 101) continue;
++                    if (active.look.type == 101 || active.look.type == 11) continue;
+                     if (active.unit != u.guid) continue;
+                     if (active.look.parts && !(active.look.parts & batchPart)) continue;
+                     const float strength = LookStack::Strength(active, now);
+@@ -375,6 +537,9 @@
+             if (s_pixel) s_pixel->Release();
+             s_pixel = nullptr;
+             s_pixelFailed = false;
++            if (s_mask) s_mask->Release();
++            s_mask = nullptr;
++            s_maskFailed = false;
+         }
+     }
+ 
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
+@@ -259,7 +259,7 @@
+                         a.spellId = c.spellId; a.unit = unit; a.animationId = e.ref; a.once = once;
+                         handle = m_backend.StartAnimation(a);
+                     }
+-                    else if (e.type == 7 || e.type == 12 || e.type == 16 || e.type == 101)
++                    else if (e.type == 7 || e.type == 11 || e.type == 12 || e.type == 16 || e.type == 101)
+                     {
+                         auto found = m_data.looks.find({ e.type, e.ref });
+                         if (found == m_data.looks.end() || !unit) continue;    // looks are drawn on units
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h
+@@ -3,10 +3,12 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <string>
+ #include <vector>
+ 
+ namespace spellfx
+ {
++    // Dissolve (11): fadeIn = time to go from cutStart to cutEnd, duration = hold, fadeOut = time back.
+     // `type` is the KitEffects EffectType: 7 shadowy, 12 edge glow, 16 gradient, 101 model fade (ours, not a retail type).
+     // Model fade: `intensity` is the opacity left, `bottom` the height ramp (0 = none).
+     struct Look
+@@ -15,6 +17,9 @@
+         uint32_t colorA = 0xFFFFFF;       // glow and shadowy: the colour; gradient: the bottom colour (0xRRGGBB)
+         uint32_t colorB = 0xFFFFFF;       // gradient: the top colour
+         uint32_t parts = 0;               // ApplicationPoint bitmask; 0 = the whole model tree
++        std::string texture;              // dissolve: the mask, whose alpha is compared with the cutoff
++        int mapping = 0;                  // dissolve: 0 environment, 1 first UV set, 2 second UV set
++        float cutStart = 0.0f, cutEnd = 1.0f, tileU = 1.0f, tileV = 1.0f;
+         float intensity = 1.0f;           // glow: brightness; others: opacity
+         float power = 2.0f;               // glow and shadowy: how tightly the effect hugs the edges
+         float bottom = 0.0f, top = 1.0f;  // gradient: heights in the model, 0 = feet, 1 = head
+@@ -141,6 +146,22 @@
+             return best;
+         }
+ 
++        // The dissolve on a part of a unit: of several, the one with the highest cutoff. nullptr = none.
++        const Look* Dissolve(uint64_t unit, uint32_t partBit, uint32_t now, float* cutoff) const
++        {
++            const Look* best = nullptr;
++            float highest = 0.0f;
++            for (const ActiveLook& a : m_looks)
++            {
++                if (a.unit != unit || a.look.type != 11 || (a.look.parts && !(a.look.parts & partBit))) continue;
++                if (a.stopping && Since(now, a.stop) >= static_cast<int32_t>(Ms(a.look.fadeOut))) continue;   // over
++                const float value = a.look.cutStart + (a.look.cutEnd - a.look.cutStart) * Strength(a, now);
++                if (value > highest) { highest = value; best = &a.look; }
++            }
++            if (best && cutoff) *cutoff = highest;
++            return best;
++        }
++
+         // drops the looks that have faded out
+         void Expire(uint32_t now)
+         {
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
+@@ -156,7 +156,7 @@
+               r.param[2] = c.Float(i, "CharParamTwo", 0.0f);  r.param[3] = c.Float(i, "CharParamThree", 0.0f);
+               if (r.id && r.proc >= 0) d.procedures[r.id] = r;
+           } }
+-        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" }, { 101, "ModelFadeEffects.csv" } };
++        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" }, { 101, "ModelFadeEffects.csv" }, { 11, "DissolveEffects.csv" } };
+         for (const auto& kind : looks)
+         {
+             Csv c(read(kind.file));
+@@ -176,6 +176,18 @@
+                     l.intensity = c.Float(i, "Alpha", 0.5f);
+                     l.bottom = c.Float(i, "Ramp", 0.0f);
+                 }
++                if (kind.type == 11)
++                {
++                    l.texture = c.Text(i, "Texture");
++                    const std::string mapping = c.Text(i, "Mapping");
++                    l.mapping = mapping == "uv1" ? 1 : (mapping == "uv2" ? 2 : 0);
++                    l.cutStart = c.Float(i, "CutoffStart", 0.0f); l.cutEnd = c.Float(i, "CutoffEnd", 1.0f);
++                    l.fadeIn = c.Float(i, "FadeMs", 1000.0f) / 1000.0f;
++                    l.duration = c.Float(i, "HoldMs", 0.0f) / 1000.0f;
++                    l.fadeOut = c.Float(i, "ReturnMs", 0.0f) / 1000.0f;
++                    l.tileU = c.Float(i, "TileU", 1.0f); l.tileV = c.Float(i, "TileV", 1.0f);
++                    if (l.texture.empty()) continue;
++                }
+                 if (c.Int(i, "ID")) d.looks[{ kind.type, static_cast<uint32_t>(c.Int(i, "ID")) }] = l;
+             }
+         }
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h
+@@ -16,6 +16,8 @@
+     bool UnitModel(uint64_t unit, const void** root, bool* mounted, float* zMin, float* zMax);
+     /// The model at the top of the attachment chain.
+     const void* RootOf(const void* model);
++    /// The device texture of a client path, or null (SpellFxTexture.cpp).
++    void* MaskTexture(const char* path);
+     /// What a model is attached to; false when it is attached to nothing.
+     bool ModelLink(const void* model, const void** parent, uint32_t* attachId);
+ }
+--- a/Tools/WxlModuleTest/spellfx_hub_test.cpp
++++ b/Tools/WxlModuleTest/spellfx_hub_test.cpp
+@@ -67,7 +67,7 @@
+     d3.OnEvent(Event::PrecastEnd, start);
+     assert(f3.stops == 1);
+ 
+-    assert(data.looks.size() == 5 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
++    assert(data.looks.size() == 7 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
+     data.kits[1000] = { { 12, 1, 19, 1.0f }, { 7, 1, 19, 1.0f }, { 16, 1, 19, 1.0f } };
+     Fake f4; Dispatcher d4(data, f4);
+     d4.OnEvent(Event::PrecastStart, start);
+@@ -113,6 +113,18 @@
+     assert(LookStack::Strength(s.All()[0], 2000) == 1.0f && LookStack::Strength(s.All()[0], 3500) == 0.5f);
+     s.Expire(4000);
+     assert(s.All().empty());
++    Look v; v.type = 11; v.fadeIn = 1.0f; v.fadeOut = 0.0f; v.cutStart = 0.0f; v.cutEnd = 1.0f;
++    float cut = 0.0f;
++    const uint32_t h = s.Add(9, v, 0, false);
++    assert(!s.Dissolve(9, part::Body, 0, &cut));                           // nothing is cut at the start
++    assert(s.Dissolve(9, part::Body, 500, &cut) && cut == 0.5f);
++    assert(s.Dissolve(9, part::Body, 5000, &cut) && cut == 1.0f);
++    s.Remove(h, 5000);
++    assert(!s.Dissolve(9, part::Body, 5000, &cut));                        // ReturnMs 0: back at once
++    s.Clear();
++    v.cutStart = 1.0f; v.cutEnd = 0.0f; s.Add(9, v, 0, false);             // appear
++    assert(s.Dissolve(9, part::Body, 0, &cut) && cut == 1.0f && !s.Dissolve(9, part::Body, 2000, &cut));
++    s.Clear();
+     Look f; f.type = 101; f.intensity = 0.25f; f.fadeIn = 0.0f; f.parts = part::Body;
+     s.Add(7, f, 0, false);
+     assert(s.ModelFade(7, part::Body, 10).alpha == 0.25f && s.ModelFade(7, part::Body, 10).strength == 1.0f);
+--- /dev/null
++++ b/SpellFx/DissolveEffects.csv
+@@ -0,0 +1,4 @@
++# EffectType 11. Replace the placeholder with a .blp whose alpha channel is a noise or gradient mask.
++ID;Texture;Mapping;CutoffStart;CutoffEnd;FadeMs;HoldMs;ReturnMs;TileU;TileV;ApplicationPoint
++1;Textures\PLACEHOLDER_Dissolve.blp;env;0;1;1500;500;0;1;1;0
++2;Textures\PLACEHOLDER_Dissolve.blp;uv1;1;0;1500;0;0;1;1;0

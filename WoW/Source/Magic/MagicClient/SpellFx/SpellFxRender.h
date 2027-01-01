@@ -16,6 +16,8 @@ namespace spellfx::render
     bool UnitModel(uint64_t unit, const void** root, bool* mounted, float* zMin, float* zMax);
     /// The model at the top of the attachment chain.
     const void* RootOf(const void* model);
+    /// The device texture of a client path, or null (SpellFxTexture.cpp).
+    void* MaskTexture(const char* path);
     /// What a model is attached to; false when it is attached to nothing.
     bool ModelLink(const void* model, const void** parent, uint32_t* attachId);
 }

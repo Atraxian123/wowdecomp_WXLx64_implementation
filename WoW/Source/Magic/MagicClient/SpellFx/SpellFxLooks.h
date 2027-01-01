@@ -3,17 +3,23 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace spellfx
 {
-    // `type` is the KitEffects EffectType: 7 shadowy, 12 edge glow, 16 gradient.
+    // Dissolve (11): fadeIn = time to go from cutStart to cutEnd, duration = hold, fadeOut = time back.
+    // `type` is the KitEffects EffectType: 7 shadowy, 12 edge glow, 16 gradient, 101 model fade (ours, not a retail type).
+    // Model fade: `intensity` is the opacity left, `bottom` the height ramp (0 = none).
     struct Look
     {
         uint32_t type = 0;
         uint32_t colorA = 0xFFFFFF;       // glow and shadowy: the colour; gradient: the bottom colour (0xRRGGBB)
         uint32_t colorB = 0xFFFFFF;       // gradient: the top colour
         uint32_t parts = 0;               // ApplicationPoint bitmask; 0 = the whole model tree
+        std::string texture;              // dissolve: the mask, whose alpha is compared with the cutoff
+        int mapping = 0;                  // dissolve: 0 environment, 1 first UV set, 2 second UV set
+        float cutStart = 0.0f, cutEnd = 1.0f, tileU = 1.0f, tileV = 1.0f;
         float intensity = 1.0f;           // glow: brightness; others: opacity
         float power = 2.0f;               // glow and shadowy: how tightly the effect hugs the edges
         float bottom = 0.0f, top = 1.0f;  // gradient: heights in the model, 0 = feet, 1 = head
@@ -122,6 +128,38 @@ namespace spellfx
                 s *= left > 0.0f ? left : 0.0f;
             }
             return s;
+        }
+
+        struct Fade { float alpha = 1.0f, ramp = 0.0f, strength = 0.0f; };
+
+        // The model fade on a part of a unit; of several, the one that currently leaves the least opacity. strength 0 = none.
+        Fade ModelFade(uint64_t unit, uint32_t partBit, uint32_t now) const
+        {
+            Fade best;
+            float least = 1.0f;
+            for (const ActiveLook& a : m_looks)
+            {
+                if (a.unit != unit || a.look.type != 101 || (a.look.parts && !(a.look.parts & partBit))) continue;
+                const float s = Strength(a, now), left = 1.0f + (a.look.intensity - 1.0f) * s;
+                if (s > 0.0f && left < least) { least = left; best = { a.look.intensity, a.look.bottom, s }; }
+            }
+            return best;
+        }
+
+        // The dissolve on a part of a unit: of several, the one with the highest cutoff. nullptr = none.
+        const Look* Dissolve(uint64_t unit, uint32_t partBit, uint32_t now, float* cutoff) const
+        {
+            const Look* best = nullptr;
+            float highest = 0.0f;
+            for (const ActiveLook& a : m_looks)
+            {
+                if (a.unit != unit || a.look.type != 11 || (a.look.parts && !(a.look.parts & partBit))) continue;
+                if (a.stopping && Since(now, a.stop) >= static_cast<int32_t>(Ms(a.look.fadeOut))) continue;   // over
+                const float value = a.look.cutStart + (a.look.cutEnd - a.look.cutStart) * Strength(a, now);
+                if (value > highest) { highest = value; best = &a.look; }
+            }
+            if (best && cutoff) *cutoff = highest;
+            return best;
         }
 
         // drops the looks that have faded out

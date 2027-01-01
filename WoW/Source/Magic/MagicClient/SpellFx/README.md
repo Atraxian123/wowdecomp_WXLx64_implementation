@@ -30,12 +30,14 @@ The dispatcher reads the CSVs, picks a visual for the spell, and plays its rows 
 | 5 | Sound | `SoundEntries.dbc` ID | | with `EndEvent` 0, 13, 15 | not reported per effect |
 | 6 | Animation | `AnimationData.dbc` ID | | with `EndEvent` 0, 13, 15 | not yet |
 | 7 | Shadowy | `ID` in `ShadowyEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+| 11 | Dissolve | `ID` in `DissolveEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
 | 12 | Edge glow | `ID` in `EdgeGlowEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
 | 16 | Gradient | `ID` in `GradientEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+| 101 | Model fade (ours) | `ID` in `ModelFadeEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
 
 Also added: replacement missiles (`Missiles.csv`) and suppression of the stock visual.
 
-Not added: retail types 4, 8 to 11, 13, 14 and 17 to 20 (unit sounds, dissolve, beams, decals and so on), conditions,
+Not added: retail types 4, 8 to 10, 13, 14 and 17 to 20 (unit sounds, beams, decals and so on), conditions,
 target type 5, start and end time offsets.
 
 ### Building the client
@@ -134,7 +136,7 @@ What a kit does. Rows with the same `KitID` play together.
 | Column | Meaning | Empty |
 |---|---|---|
 | `KitID` | the kit | required |
-| `EffectType` | 1, 2, 3, 5, 6, 7, 12 or 16 | required |
+| `EffectType` | 1, 2, 3, 5, 6, 7, 11, 12, 16 or 101 | required |
 | `Ref` | what the type points to, see "Effects added" | required (0 is valid for type 6: Stand) |
 | `Attachment` | M2 attachment, type 2 only | 19 |
 | `Scale` | multiplies the model's scale, type 2 only | 1.0 |
@@ -210,6 +212,50 @@ For example 6 is body and main hand, 44 is both hands and the shield.
 **Stacking.** Looks on a unit are separate passes, drawn in the order they started, each with its own fade (8 per unit at most).
 They are drawn over the solid and alpha-tested parts of the unit, its weapons and its mount. Blended parts are left alone.
 They are units-only, and a gradient cannot make parts of a model see-through.
+
+#### ModelFadeEffects.csv
+
+Effect type 101 makes the model itself see-through, as the ghost module does.
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `ID` | your ID | required |
+| `Alpha` | opacity left, 0 to 1 | 0.5 |
+| `Ramp` | share of the height, from the feet, over which opacity rises from 0 to `Alpha`; 0 = none | 0 |
+| `FadeIn`, `FadeOut`, `Duration` | as for the looks above | 0.3, 0.3, 1.0 |
+| `ApplicationPoint` | as for the looks above | everything |
+
+* Without a ramp the client still draws the model, so lighting and texture animation stay.
+* With a ramp the module's own draw replaces it: the faded part is **unlit** and its textures do not animate.
+* Of several fades on a part, the one leaving the least opacity wins.
+* Blended batches stay as they are. Overlapping surfaces show through each other, and something drawn after the unit may
+  be hidden behind it. For a plain fade of a whole unit, procedure 14 (the client's own transparency) handles that better.
+
+#### DissolveEffects.csv
+
+Effect type 11. A mask texture eats the model away: where (model texture alpha x mask alpha) is at or under the cutoff,
+nothing is drawn. The cutoff moves from `CutoffStart` to `CutoffEnd`.
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `ID` | your ID | required |
+| `Texture` | mask `.blp`, client path; its **alpha channel** is the mask | required |
+| `Mapping` | `env` (by the direction the surface faces), `uv1` or `uv2` (the model's UV sets) | `env` |
+| `CutoffStart` | 0 = fully visible | 0 |
+| `CutoffEnd` | 1 = fully gone | 1 |
+| `FadeMs` | time from start to end cutoff | 1000 |
+| `HoldMs` | how long a play-once row stays at the end cutoff | 0 |
+| `ReturnMs` | time back to `CutoffStart` once over; 0 = the model is whole again at once | 0 |
+| `TileU`, `TileV` | how often the mask repeats | 1 |
+| `ApplicationPoint` | as for the looks above | everything |
+
+* To disappear: 0 to 1. To appear: 1 to 0.
+* To stay gone until an event, give the row that end event. With `EndEvent` 13 it lasts `FadeMs` + `HoldMs`.
+* The mask's alpha needs a range of values: a black-and-white alpha makes everything vanish in one step.
+* The client's own shaders draw what is left, so lighting and animation stay. The model texture's alpha counts only on
+  alpha-tested batches (on solid ones it is not opacity).
+* Needs a depth buffer with stencil; without one the log says so and nothing dissolves.
+* While a part dissolves, a model fade (101) on it is ignored.
 
 #### Conditions.csv
 

@@ -1,0 +1,289 @@
+--- a/WoW/Source/Magic/MagicClient/SpellFx/README.md
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -32,6 +32,7 @@
+ | 7 | Shadowy | `ID` in `ShadowyEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ | 12 | Edge glow | `ID` in `EdgeGlowEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ | 16 | Gradient | `ID` in `GradientEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
++| 101 | Model fade (ours) | `ID` in `ModelFadeEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ 
+ Also added: replacement missiles (`Missiles.csv`) and suppression of the stock visual.
+ 
+@@ -134,7 +135,7 @@
+ | Column | Meaning | Empty |
+ |---|---|---|
+ | `KitID` | the kit | required |
+-| `EffectType` | 1, 2, 3, 5, 6, 7, 12 or 16 | required |
++| `EffectType` | 1, 2, 3, 5, 6, 7, 12, 16 or 101 | required |
+ | `Ref` | what the type points to, see "Effects added" | required (0 is valid for type 6: Stand) |
+ | `Attachment` | M2 attachment, type 2 only | 19 |
+ | `Scale` | multiplies the model's scale, type 2 only | 1.0 |
+@@ -211,6 +212,24 @@
+ They are drawn over the solid and alpha-tested parts of the unit, its weapons and its mount. Blended parts are left alone.
+ They are units-only, and a gradient cannot make parts of a model see-through.
+ 
++#### ModelFadeEffects.csv
++
++Effect type 101 makes the model itself see-through, as the ghost module does.
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `ID` | your ID | required |
++| `Alpha` | opacity left, 0 to 1 | 0.5 |
++| `Ramp` | share of the height, from the feet, over which opacity rises from 0 to `Alpha`; 0 = none | 0 |
++| `FadeIn`, `FadeOut`, `Duration` | as for the looks above | 0.3, 0.3, 1.0 |
++| `ApplicationPoint` | as for the looks above | everything |
++
++* Without a ramp the client still draws the model, so lighting and texture animation stay.
++* With a ramp the module's own draw replaces it: the faded part is **unlit** and its textures do not animate.
++* Of several fades on a part, the one leaving the least opacity wins.
++* Blended batches stay as they are. Overlapping surfaces show through each other, and something drawn after the unit may
++  be hidden behind it. For a plain fade of a whole unit, procedure 14 (the client's own transparency) handles that better.
++
+ #### Conditions.csv
+ 
+ A placeholder. The planned columns are `ConditionID;Type;Unit;RefSpellID`; nothing reads the file yet.
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.cpp
+@@ -37,6 +37,16 @@
+         bool s_pixelFailed = false;
+         bool s_subscribed = false;
+ 
++        // What OnPre did to the batch the client is about to draw, undone or completed in OnBatch.
++        struct Pending
++        {
++            bool constantBlend = false;     // lit: the client's own draw, blended by a constant
++            bool replaced = false;          // ramp: the client's draw is skipped, ours follows
++            DWORD enable = 0, src = 0, dst = 0, op = 0, factor = 0;
++            LookStack::Fade fade;
++        };
++        Pending s_pending;
++
+         const char* const kPixel =
+             "sampler2D s0 : register(s0);\n"
+             "float4 cA : register(c0);\n"      // colour A, strength
+@@ -45,10 +55,15 @@
+             "float4 cR : register(c3);\n"      // gradient bottom, top, alpha reference
+             "float4 main(float2 uv : TEXCOORD0, float rim : TEXCOORD1, float z : TEXCOORD2) : COLOR0\n"
+             "{\n"
+-            "    clip(tex2D(s0, uv).a - cR.z);\n"
++            "    float4 t = tex2D(s0, uv);\n"
++            "    clip(t.a - cR.z);\n"
+             "    float edge = pow(saturate(rim), max(cB.w, 0.1));\n"
+             "    if (cM.x < 0.5) return float4(cA.rgb * cM.w * edge, cA.a);\n"                                   // edge glow, added
+             "    if (cM.x < 1.5) return float4(cA.rgb, saturate(cA.a * cM.w * (0.5 + 0.5 * edge)));\n"           // shadowy
++            "    if (cM.x > 2.5) {\n"                                                                              // model fade with a ramp
++            "        float a = cA.a * saturate((z - cM.y) * cM.z / max(cR.x, 0.001));\n"
++            "        return float4(t.rgb, t.a * lerp(1.0, a, cM.w));\n"
++            "    }\n"
+             "    float h = saturate(((z - cM.y) * cM.z - cR.x) / max(cR.y - cR.x, 0.001));\n"                    // gradient
+             "    return float4(lerp(cA.rgb, cB.rgb, h), saturate(cA.a * cM.w));\n"
+             "}\n";
+@@ -173,8 +188,58 @@
+             return 0;
+         }
+ 
++        // Before the client draws a batch: fading happens here.
++        void OnPre(void*, const void* raw)
++        {
++            s_pending = Pending();
++            if (s_units.empty()) return;
++            const auto& a = *static_cast<const wxl::events::M2BatchDrawPreArgs*>(raw);
++            auto unit = s_units.find(RootOf(a.model));
++            if (unit == s_units.end() || !a.device || !a.skip) return;
++            IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(a.device);
++
++            // blended batches keep their own blending (an additive card would turn solid or vanish)
++            DWORD blending = FALSE;
++            dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blending);
++            if (blending) return;
++
++            const Unit& u = unit->second;
++            const LookStack::Fade fade = s_stack.ModelFade(u.guid, PartOf(a.model, u.root, u.mounted, &ModelLink, &HeldAt), GetTickCount());
++            if (fade.strength <= 0.0f) return;
++
++            if (fade.ramp > 0.0f)
++            {
++                // only skip the client's draw when ours can follow
++                IDirect3DVertexShader9* old = nullptr;
++                if (FAILED(dev->GetVertexShader(&old)) || !old) return;
++                old->Release();
++                if (!VertexShader(dev) || !PixelShader(dev)) return;
++                s_pending.replaced = true;
++                s_pending.fade = fade;
++                *a.skip = true;
++                return;
++            }
++
++            dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &s_pending.enable);
++            dev->GetRenderState(D3DRS_SRCBLEND, &s_pending.src);
++            dev->GetRenderState(D3DRS_DESTBLEND, &s_pending.dst);
++            dev->GetRenderState(D3DRS_BLENDOP, &s_pending.op);
++            dev->GetRenderState(D3DRS_BLENDFACTOR, &s_pending.factor);
++            const float left = 1.0f + (fade.alpha - 1.0f) * fade.strength;
++            const int level = static_cast<int>(left * 255.0f + 0.5f);
++            const DWORD v = static_cast<DWORD>(level < 0 ? 0 : (level > 255 ? 255 : level));
++            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
++            dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
++            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
++            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVBLENDFACTOR);
++            dev->SetRenderState(D3DRS_BLENDFACTOR, D3DCOLOR_ARGB(v, v, v, v));
++            s_pending.constantBlend = true;
++        }
++
+         void OnBatch(void*, const void* raw)
+         {
++            const Pending pending = s_pending;
++            s_pending = Pending();
+             if (s_units.empty()) return;
+             const auto& a = *static_cast<const wxl::events::M2BatchDrawArgs*>(raw);
+             auto unit = s_units.find(RootOf(a.model));
+@@ -182,6 +247,15 @@
+ 
+             IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(a.device);
+ 
++            if (pending.constantBlend)
++            {
++                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, pending.enable);
++                dev->SetRenderState(D3DRS_SRCBLEND, pending.src);
++                dev->SetRenderState(D3DRS_DESTBLEND, pending.dst);
++                dev->SetRenderState(D3DRS_BLENDOP, pending.op);
++                dev->SetRenderState(D3DRS_BLENDFACTOR, pending.factor);
++            }
++
+             // only solid and alpha-tested batches: blended ones are mostly spell models and particles-like cards
+             DWORD blending = FALSE;
+             dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blending);
+@@ -232,8 +306,27 @@
+                 const uint32_t now = GetTickCount();
+                 const uint32_t batchPart = PartOf(a.model, u.root, u.mounted, &ModelLink, &HeldAt);
+ 
++                if (pending.replaced)
++                {
++                    // the model itself, unlit, with the client's depth write and no bias
++                    float c[4][4] = {};
++                    c[0][3] = pending.fade.alpha;
++                    c[2][0] = 3.0f; c[2][1] = u.zMin; c[2][2] = inverse; c[2][3] = pending.fade.strength;
++                    c[3][0] = pending.fade.ramp; c[3][2] = tested ? (alphaRef & 0xFF) / 255.0f : 0.0f;
++                    dev->SetPixelShaderConstantF(0, &c[0][0], 4);
++                    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
++                    dev->SetRenderState(D3DRS_ZWRITEENABLE, saved[6]);
++                    dev->SetRenderState(D3DRS_DEPTHBIAS, saved[8]);
++                    dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, saved[9]);
++                    dev->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(a.primType), a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
++                    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
++                    dev->SetRenderState(D3DRS_DEPTHBIAS, biasBits);
++                    dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, slopeBits);
++                }
++
+                 for (const ActiveLook& active : s_stack.All())
+                 {
++                    if (active.look.type == 101) continue;
+                     if (active.unit != u.guid) continue;
+                     if (active.look.parts && !(active.look.parts & batchPart)) continue;
+                     const float strength = LookStack::Strength(active, now);
+@@ -298,6 +391,7 @@
+         if (!s_subscribed)
+         {
+             s_subscribed = true;
++            wxl::events::Subscribe(wxl::events::Event::OnM2BatchDrawPre, &OnPre, nullptr);
+             wxl::events::Subscribe(wxl::events::Event::OnM2BatchDraw, &OnBatch, nullptr);
+             wxl::events::Subscribe(wxl::events::Event::OnEndScene, &OnFrameEnd, nullptr);
+             wxl::events::Subscribe(wxl::events::Event::OnDeviceLost, &OnDeviceLost, nullptr);
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
+@@ -259,7 +259,7 @@
+                         a.spellId = c.spellId; a.unit = unit; a.animationId = e.ref; a.once = once;
+                         handle = m_backend.StartAnimation(a);
+                     }
+-                    else if (e.type == 7 || e.type == 12 || e.type == 16)
++                    else if (e.type == 7 || e.type == 12 || e.type == 16 || e.type == 101)
+                     {
+                         auto found = m_data.looks.find({ e.type, e.ref });
+                         if (found == m_data.looks.end() || !unit) continue;    // looks are drawn on units
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h
+@@ -7,7 +7,8 @@
+ 
+ namespace spellfx
+ {
+-    // `type` is the KitEffects EffectType: 7 shadowy, 12 edge glow, 16 gradient.
++    // `type` is the KitEffects EffectType: 7 shadowy, 12 edge glow, 16 gradient, 101 model fade (ours, not a retail type).
++    // Model fade: `intensity` is the opacity left, `bottom` the height ramp (0 = none).
+     struct Look
+     {
+         uint32_t type = 0;
+@@ -124,6 +125,22 @@
+             return s;
+         }
+ 
++        struct Fade { float alpha = 1.0f, ramp = 0.0f, strength = 0.0f; };
++
++        // The model fade on a part of a unit; of several, the one that currently leaves the least opacity. strength 0 = none.
++        Fade ModelFade(uint64_t unit, uint32_t partBit, uint32_t now) const
++        {
++            Fade best;
++            float least = 1.0f;
++            for (const ActiveLook& a : m_looks)
++            {
++                if (a.unit != unit || a.look.type != 101 || (a.look.parts && !(a.look.parts & partBit))) continue;
++                const float s = Strength(a, now), left = 1.0f + (a.look.intensity - 1.0f) * s;
++                if (s > 0.0f && left < least) { least = left; best = { a.look.intensity, a.look.bottom, s }; }
++            }
++            return best;
++        }
++
+         // drops the looks that have faded out
+         void Expire(uint32_t now)
+         {
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
+@@ -156,7 +156,7 @@
+               r.param[2] = c.Float(i, "CharParamTwo", 0.0f);  r.param[3] = c.Float(i, "CharParamThree", 0.0f);
+               if (r.id && r.proc >= 0) d.procedures[r.id] = r;
+           } }
+-        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" } };
++        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" }, { 101, "ModelFadeEffects.csv" } };
+         for (const auto& kind : looks)
+         {
+             Csv c(read(kind.file));
+@@ -171,6 +171,11 @@
+                 l.power = c.Float(i, "Power", 2.0f);
+                 l.bottom = c.Float(i, "Bottom", 0.0f); l.top = c.Float(i, "Top", 1.0f);
+                 l.fadeIn = c.Float(i, "FadeIn", 0.3f); l.fadeOut = c.Float(i, "FadeOut", 0.3f); l.duration = c.Float(i, "Duration", 1.0f);
++                if (kind.type == 101)
++                {
++                    l.intensity = c.Float(i, "Alpha", 0.5f);
++                    l.bottom = c.Float(i, "Ramp", 0.0f);
++                }
+                 if (c.Int(i, "ID")) d.looks[{ kind.type, static_cast<uint32_t>(c.Int(i, "ID")) }] = l;
+             }
+         }
+--- a/Tools/WxlModuleTest/spellfx_hub_test.cpp
++++ b/Tools/WxlModuleTest/spellfx_hub_test.cpp
+@@ -67,7 +67,7 @@
+     d3.OnEvent(Event::PrecastEnd, start);
+     assert(f3.stops == 1);
+ 
+-    assert(data.looks.size() == 3 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
++    assert(data.looks.size() == 5 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
+     data.kits[1000] = { { 12, 1, 19, 1.0f }, { 7, 1, 19, 1.0f }, { 16, 1, 19, 1.0f } };
+     Fake f4; Dispatcher d4(data, f4);
+     d4.OnEvent(Event::PrecastStart, start);
+@@ -113,6 +113,10 @@
+     assert(LookStack::Strength(s.All()[0], 2000) == 1.0f && LookStack::Strength(s.All()[0], 3500) == 0.5f);
+     s.Expire(4000);
+     assert(s.All().empty());
++    Look f; f.type = 101; f.intensity = 0.25f; f.fadeIn = 0.0f; f.parts = part::Body;
++    s.Add(7, f, 0, false);
++    assert(s.ModelFade(7, part::Body, 10).alpha == 0.25f && s.ModelFade(7, part::Body, 10).strength == 1.0f);
++    assert(s.ModelFade(7, part::Mount, 10).strength == 0.0f && s.ModelFade(8, part::Body, 10).strength == 0.0f);
+ }
+ 
+ int main()
+--- /dev/null
++++ b/SpellFx/ModelFadeEffects.csv
+@@ -0,0 +1,4 @@
++# EffectType 101: the model becomes see-through. Alpha: opacity left. Ramp: 0..1 of the height, fading in from the feet.
++ID;Alpha;Ramp;FadeIn;FadeOut;Duration;ApplicationPoint
++1;0.5;0.0;0.5;0.5;1.0;0
++2;0.6;0.5;0.5;0.5;1.0;0

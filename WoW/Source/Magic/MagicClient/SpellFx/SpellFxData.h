@@ -156,7 +156,7 @@ namespace spellfx
               r.param[2] = c.Float(i, "CharParamTwo", 0.0f);  r.param[3] = c.Float(i, "CharParamThree", 0.0f);
               if (r.id && r.proc >= 0) d.procedures[r.id] = r;
           } }
-        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" } };
+        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" }, { 101, "ModelFadeEffects.csv" }, { 11, "DissolveEffects.csv" } };
         for (const auto& kind : looks)
         {
             Csv c(read(kind.file));
@@ -171,6 +171,23 @@ namespace spellfx
                 l.power = c.Float(i, "Power", 2.0f);
                 l.bottom = c.Float(i, "Bottom", 0.0f); l.top = c.Float(i, "Top", 1.0f);
                 l.fadeIn = c.Float(i, "FadeIn", 0.3f); l.fadeOut = c.Float(i, "FadeOut", 0.3f); l.duration = c.Float(i, "Duration", 1.0f);
+                if (kind.type == 101)
+                {
+                    l.intensity = c.Float(i, "Alpha", 0.5f);
+                    l.bottom = c.Float(i, "Ramp", 0.0f);
+                }
+                if (kind.type == 11)
+                {
+                    l.texture = c.Text(i, "Texture");
+                    const std::string mapping = c.Text(i, "Mapping");
+                    l.mapping = mapping == "uv1" ? 1 : (mapping == "uv2" ? 2 : 0);
+                    l.cutStart = c.Float(i, "CutoffStart", 0.0f); l.cutEnd = c.Float(i, "CutoffEnd", 1.0f);
+                    l.fadeIn = c.Float(i, "FadeMs", 1000.0f) / 1000.0f;
+                    l.duration = c.Float(i, "HoldMs", 0.0f) / 1000.0f;
+                    l.fadeOut = c.Float(i, "ReturnMs", 0.0f) / 1000.0f;
+                    l.tileU = c.Float(i, "TileU", 1.0f); l.tileV = c.Float(i, "TileV", 1.0f);
+                    if (l.texture.empty()) continue;
+                }
                 if (c.Int(i, "ID")) d.looks[{ kind.type, static_cast<uint32_t>(c.Int(i, "ID")) }] = l;
             }
         }

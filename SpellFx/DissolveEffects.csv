@@ -1,0 +1,4 @@
+# EffectType 11. Replace the placeholder with a .blp whose alpha channel is a noise or gradient mask.
+ID;Texture;Mapping;CutoffStart;CutoffEnd;FadeMs;HoldMs;ReturnMs;TileU;TileV;ApplicationPoint
+1;Textures\PLACEHOLDER_Dissolve.blp;env;0;1;1500;500;0;1;1;0
+2;Textures\PLACEHOLDER_Dissolve.blp;uv1;1;0;1500;0;0;1;1;0

@@ -259,7 +259,7 @@ namespace spellfx
                         a.spellId = c.spellId; a.unit = unit; a.animationId = e.ref; a.once = once;
                         handle = m_backend.StartAnimation(a);
                     }
-                    else if (e.type == 7 || e.type == 12 || e.type == 16)
+                    else if (e.type == 7 || e.type == 11 || e.type == 12 || e.type == 16 || e.type == 101)
                     {
                         auto found = m_data.looks.find({ e.type, e.ref });
                         if (found == m_data.looks.end() || !unit) continue;    // looks are drawn on units
