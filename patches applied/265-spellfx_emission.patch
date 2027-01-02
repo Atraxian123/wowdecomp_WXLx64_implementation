@@ -1,0 +1,675 @@
+--- a/WoW/Source/Object/ObjectClient/Unit_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Unit_C.cpp
+@@ -19008,6 +19008,13 @@
+         return;
+     }
+ 
++    // a barrage of a spell without flight time brings its own speed
++    const float speed = row.speed > 0.0f ? row.speed : spell.m_speed;
++
++    if (speed <= 0.0f) {
++        return;
++    }
++
+     CM2Model* model = World::s_m2Scene->CreateModel(modelPath, 0x40);
+ 
+     if (!model) {
+@@ -19023,8 +19030,8 @@
+     missile->m_targetGuid = dest ? WOWGUID{ 0 } : target;
+     missile->m_spellID = spell.m_id;
+     missile->m_castID = castCount;
+-    missile->m_speed = spell.m_speed;
+-    missile->m_baseSpeed = spell.m_speed;
++    missile->m_speed = speed;
++    missile->m_baseSpeed = speed;
+     missile->m_hitResult = missReason;
+     missile->m_missReason = reflectResult;
+     missile->m_soundKitID = static_cast<int32_t>(row.sound);
+--- a/WoW/Source/Magic/MagicClient/SpellFx/README.md
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -36,12 +36,15 @@
+ | 10 | Unit sound | sound kind 0 to 13 | | yes | not yet |
+ | 19 | Screen effect | `ScreenEffect.dbc` ID | | no, needs an end event | not yet |
+ | 20 | Ground decal | `ID` in `DecalEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
++| 8 | Emission | `ID` in `EmissionEffects.csv` | | play-once: after `DurationMs` | not yet |
++| 9 | Outline | `ID` in `OutlineEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
++| 17 | Barrage | `ID` in `BarrageEffects.csv` | | play-once: after `Count` shots | not yet |
+ | 16 | Gradient | `ID` in `GradientEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ | 101 | Model fade (ours) | `ID` in `ModelFadeEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ 
+ Also added: replacement missiles (`Missiles.csv`) and suppression of the stock visual.
+ 
+-Not added: retail types 4, 8, 9, 14, 17 and 18, target type 5.
++Not added: retail types 4, 14 and 18, target type 5.
+ 
+ ### Building the client
+ 
+@@ -144,7 +147,7 @@
+ | Column | Meaning | Empty |
+ |---|---|---|
+ | `KitID` | the kit | required |
+-| `EffectType` | 1, 2, 3, 5, 6, 7, 10, 11, 12, 13, 16, 19, 20 or 101 | required |
++| `EffectType` | 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 19, 20 or 101 | required |
+ | `Ref` | what the type points to, see "Effects added" | required (0 is valid for type 6: Stand) |
+ | `Attachment` | M2 attachment, type 2 only | 19 |
+ | `Scale` | multiplies the model's scale, type 2 only | 1.0 |
+@@ -289,6 +292,48 @@
+   3 injury critical, 4 stun, 5 stand, 7 wing flap, 8 alert, 9 crushing blow, 10 wing glide, 11 jump start, 12 jump end, 13 fall injury.
+ * **Screen effect (19):** only when the row's target is you. Needs an end event. The newest one wins.
+ 
++#### OutlineEffects.csv
++
++Effect type 9. Columns: `ID;Color;Width;Opacity;FadeIn;FadeOut;Duration;ApplicationPoint`. `Width` is in screen pixels (2),
++`Opacity` 0 to 1 (1). Outlines stack like the other looks. Two-sided parts get none, hard edges can leave small gaps, and a
++part that is dissolving loses its outline.
++
++#### EmissionEffects.csv
++
++Effect type 8: models spawned again and again around a unit or a position.
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `ID`, `EffectNameID` | your id; the model | required |
++| `Radius` | yards | the spell's radius, else 5 |
++| `IntervalMs` | time between spawns, at least 50 | 250 |
++| `Count` | models per spawn, 1 to 10 | 1 |
++| `DurationMs` | how long a play-once row emits; for `wave`, the time to reach the edge | 2000 |
++| `Pattern` | `random` (anywhere in the circle), `ring` (evenly on the edge), `wave` (a ring growing outward) | `random` |
++| `Scale` | multiplies the model's scale | 1 |
++| `SoundID` | `SoundEntries.dbc` ID, once per spawn | none |
++
++A row with an end event emits until it. Models sit at the height of the centre, so on slopes they can float or sink.
++At most 32 emissions and barrages run at once.
++
++#### BarrageEffects.csv
++
++Effect type 17: a stream of missiles from the caster. They are visual only: damage still comes from the server.
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `ID`, `EffectNameID` | your id; the missile model | required |
++| `Count` | shots of a play-once row, 1 to 50 | 8 |
++| `IntervalMs` | time between shots, at least 30 | 120 |
++| `Spread` | yards around the target or position where shots land; 0 = they home on the unit | 3 |
++| `Speed` | yards per second; needed for a spell without flight time | the spell's |
++| `MotionID`, `SoundID` | as in `Missiles.csv` | 0 |
++| `LaunchAttachment`, `ImpactAttachment` | M2 attachments | default, 34 |
++| `Slot` | what `MissileSlot` sees for these shots | 100 |
++
++Each shot raises events 4, 5 and 6, so rows on those play per shot. A barrage row cannot sit on events 4 to 6.
++A row with an end event fires until it.
++
+ #### Conditions.csv
+ 
+ Rows of one `ConditionID` with the same `ElseGroup` must all hold; any one group is enough. A `Spells.csv` row needs all of its
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.cpp
+@@ -81,6 +81,7 @@
+             "    float edge = pow(saturate(rim), max(cB.w, 0.1));\n"
+             "    if (cM.x < 0.5) return float4(cA.rgb * cM.w * edge, cA.a);\n"                                   // edge glow, added
+             "    if (cM.x < 1.5) return float4(cA.rgb, saturate(cA.a * cM.w * (0.5 + 0.5 * edge)));\n"           // shadowy
++            "    if (cM.x > 3.5) return float4(cA.rgb, saturate(cA.a * cM.w));\n"          // outline
+             "    if (cM.x > 2.5) {\n"                                                                              // model fade with a ramp
+             "        float a = cA.a * saturate((z - cM.y) * cM.z / max(cR.x, 0.001));\n"
+             "        return float4(t.rgb, t.a * lerp(1.0, a, cM.w));\n"
+@@ -108,7 +109,7 @@
+         }
+ 
+         // The vertex shader for the bound declaration: skinning as the client does it.
+-        IDirect3DVertexShader9* VertexShader(IDirect3DDevice9* dev)
++        IDirect3DVertexShader9* VertexShader(IDirect3DDevice9* dev, bool outline = false)
+         {
+             IDirect3DVertexDeclaration9* decl = nullptr;
+             if (FAILED(dev->GetVertexDeclaration(&decl)) || !decl) return nullptr;
+@@ -134,11 +135,12 @@
+             }
+             if (!position || !normal) return nullptr;
+ 
++            if (outline) key += 'o';
+             Shader& shader = s_vertex[key];
+             if (shader.vs || shader.failed) return shader.vs;
+ 
+             const bool skinned = weights && indices;
+-            std::string h = "float4 gBones[225] : register(c31);\nfloat4 gProj[4] : register(c2);\nstruct VIn { float4 pos : POSITION; float4 n : NORMAL;";
++            std::string h = "float4 gBones[225] : register(c31);\nfloat4 gProj[4] : register(c2);\nfloat4 gOutline : register(c6);\nstruct VIn { float4 pos : POSITION; float4 n : NORMAL;";
+             if (skinned) h += " float4 w : BLENDWEIGHT; float4 idx : BLENDINDICES;";
+             if (uv) h += " float4 uv : TEXCOORD0;";
+             if (uv2) h += " float4 uv2 : TEXCOORD1;";
+@@ -162,6 +164,9 @@
+                      " vn = float3(dot(i.n.xyz, gBones[0].xyz), dot(i.n.xyz, gBones[1].xyz), dot(i.n.xyz, gBones[2].xyz));\n";
+             }
+             h += " float4 v = float4(vp, 1.0);\n o.pos = float4(dot(v, gProj[0]), dot(v, gProj[1]), dot(v, gProj[2]), dot(v, gProj[3]));\n";
++            if (outline)      // push each vertex outward on screen by gOutline (clip units per axis)
++                h += " { float4 d = float4(normalize(vn), 0.0); float2 s = float2(dot(d, gProj[0]), dot(d, gProj[1]));\n"
++                     "   s *= rsqrt(max(dot(s, s), 0.000001)); o.pos.xy += s * gOutline.xy * o.pos.w; }\n";
+             h += uv ? " o.uv = i.uv.xy;\n" : " o.uv = 0.0;\n";
+             h += uv2 ? " o.uv2 = i.uv2.xy;\n" : " o.uv2 = o.uv;\n";
+             h += " { float3 en = normalize(vn); o.env = float2(en.x, -en.y) * 0.5 + 0.5; }\n";
+@@ -395,6 +400,71 @@
+             s_pending.constantBlend = true;
+         }
+ 
++        uint32_t batchOf(const Unit& u, const void* model) { return PartOf(model, u.root, u.mounted, &ModelLink, &HeldAt); }
++
++        // Outlines: the batch again, grown outward, back faces only, so only the rim beyond the model shows.
++        void DrawOutlines(IDirect3DDevice9* dev, const wxl::events::M2BatchDrawArgs& a, const Unit& u, uint32_t partBit,
++                          IDirect3DVertexShader9* clientVs, IDirect3DPixelShader9* clientPs)
++        {
++            const uint32_t now = GetTickCount();
++            bool any = false;
++            for (const ActiveLook& active : s_stack.All())
++                any = any || (active.unit == u.guid && active.look.type == 9 && (!active.look.parts || (active.look.parts & partBit)));
++            if (!any) return;
++
++            DWORD cull = D3DCULL_NONE;
++            dev->GetRenderState(D3DRS_CULLMODE, &cull);
++            if (cull == D3DCULL_NONE) return;          // two-sided cards would cover themselves
++
++            IDirect3DVertexShader9* vs = VertexShader(dev, true);
++            IDirect3DPixelShader9* ps = PixelShader(dev);
++            D3DVIEWPORT9 view = {};
++            if (!vs || !ps || FAILED(dev->GetViewport(&view)) || !view.Width || !view.Height) return;
++
++            static const D3DRENDERSTATETYPE kStates[] = { D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND,
++                                                          D3DRS_BLENDOP, D3DRS_CULLMODE };
++            DWORD saved[6] = {};
++            for (int i = 0; i < 6; ++i) dev->GetRenderState(kStates[i], &saved[i]);
++            float oldC6[4] = {}, constants[4][4] = {};
++            dev->GetVertexShaderConstantF(6, oldC6, 1);
++            dev->GetPixelShaderConstantF(0, &constants[0][0], 4);
++            DWORD alphaRef = 0;
++            dev->GetRenderState(D3DRS_ALPHAREF, &alphaRef);
++
++            dev->SetVertexShader(vs);
++            dev->SetPixelShader(ps);
++            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
++            dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
++            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
++            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
++            dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
++            dev->SetRenderState(D3DRS_CULLMODE, cull == D3DCULL_CW ? D3DCULL_CCW : D3DCULL_CW);
++
++            for (const ActiveLook& active : s_stack.All())
++            {
++                const Look& look = active.look;
++                if (active.unit != u.guid || look.type != 9 || (look.parts && !(look.parts & partBit))) continue;
++                const float strength = LookStack::Strength(active, now);
++                if (strength <= 0.0f) continue;
++
++                const float width[4] = { 2.0f * look.radius / view.Width, 2.0f * look.radius / view.Height, 0.0f, 0.0f };
++                float c[4][4] = {};
++                Color(look.colorA, c[0]);
++                c[0][3] = strength;
++                c[2][0] = 4.0f; c[2][3] = look.intensity;
++                c[3][2] = saved[1] ? (alphaRef & 0xFF) / 255.0f : 0.0f;
++                dev->SetVertexShaderConstantF(6, width, 1);
++                dev->SetPixelShaderConstantF(0, &c[0][0], 4);
++                dev->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(a.primType), a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
++            }
++
++            for (int i = 0; i < 6; ++i) dev->SetRenderState(kStates[i], saved[i]);
++            dev->SetVertexShaderConstantF(6, oldC6, 1);
++            dev->SetPixelShaderConstantF(0, &constants[0][0], 4);
++            dev->SetVertexShader(clientVs);
++            dev->SetPixelShader(clientPs);
++        }
++
+         void OnBatch(void*, const void* raw)
+         {
+             const Pending pending = s_pending;
+@@ -488,7 +558,7 @@
+ 
+                 for (const ActiveLook& active : s_stack.All())
+                 {
+-                    if (active.look.type == 101 || active.look.type == 11) continue;
++                    if (active.look.type == 101 || active.look.type == 11 || active.look.type == 9) continue;
+                     if (active.unit != u.guid) continue;
+                     if (active.look.parts && !(active.look.parts & batchPart)) continue;
+                     const float strength = LookStack::Strength(active, now);
+@@ -515,6 +585,8 @@
+                 dev->SetPixelShader(oldPs);
+             }
+ 
++            if (!pending.dissolve) DrawOutlines(dev, a, unit->second, batchOf(unit->second, a.model), oldVs, oldPs);
++
+             if (oldVs) oldVs->Release();
+             if (oldPs) oldPs->Release();
+         }
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
+@@ -4,6 +4,7 @@
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h"
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxHub.h"
+ 
++#include <cmath>
+ #include <utility>
+ 
+ namespace spellfx
+@@ -96,6 +97,11 @@
+         virtual void Stop(uint32_t handle) = 0;
+         virtual uint32_t Random() = 0;
+         virtual uint32_t Now() = 0;        // milliseconds
++        virtual bool Position(uint64_t unit, float (&out)[3]) = 0;
++        virtual float SpellRadius(uint32_t spellId) = 0;      // yards; 0 = the spell has none
++        // one cosmetic missile; `destination` null = it homes on `target`
++        virtual void FireMissile(uint64_t caster, uint32_t spellId, uint64_t target, const float* destination, const MissileRow& row,
++                                 const char* modelPath, float scale) = 0;
+         /// A fact about a unit for the conditions; false = this client cannot know it.
+         virtual bool Ask(Query query, uint64_t unit, long argument, long& answer) = 0;
+     };
+@@ -222,9 +228,22 @@
+                 if (Due(now, m_waiting[i].startAt)) { due.push_back(m_waiting[i]); m_waiting.erase(m_waiting.begin() + i); }
+                 else ++i;
+             for (const Waiting& w : due) Launch(w);
++
++            for (size_t i = 0; i < m_repeaters.size();)
++            {
++                Repeater& r = m_repeaters[i];
++                if (!r.held && (r.barrage ? r.left <= 0 : Due(now, r.until))) { m_repeaters.erase(m_repeaters.begin() + i); continue; }
++                if (Due(now, r.next))
++                {
++                    r.next = now + static_cast<uint32_t>(r.interval);      // no catching up after a stall
++                    Repeat(r, now);
++                }
++                ++i;
++            }
+         }
+ 
+         size_t WaitingCount() const { return m_waiting.size(); }
++        size_t RepeaterCount() const { return m_repeaters.size(); }
+ 
+         void DropUnit(uint64_t unit)
+         {
+@@ -235,6 +254,8 @@
+                 for (uint64_t u : w.units) involved = involved || u == unit;
+                 if (involved) m_waiting.erase(m_waiting.begin() + i);
+             }
++            for (size_t i = m_repeaters.size(); i-- > 0;)
++                if (m_repeaters[i].unit == unit || m_repeaters[i].caster == unit) m_repeaters.erase(m_repeaters.begin() + i);
+             for (size_t i = m_active.size(); i-- > 0;)
+                 if (m_active[i].unit == unit) Remove(i);
+             for (auto it = m_lasting.begin(); it != m_lasting.end();)
+@@ -244,7 +265,7 @@
+         void Reset()
+         {
+             while (!m_active.empty()) Remove(m_active.size() - 1);
+-            m_choice.clear(); m_pending.clear(); m_turn.clear(); m_lasting.clear(); m_waiting.clear();
++            m_choice.clear(); m_pending.clear(); m_turn.clear(); m_lasting.clear(); m_waiting.clear(); m_repeaters.clear();
+         }
+ 
+         size_t ActiveCount() const { return m_active.size(); }
+@@ -256,6 +277,17 @@
+             uint32_t start, end; uint64_t instance, caster, unit; uint32_t spellId, handle;
+             uint32_t endOffset = 0, stopAt = 0; bool stopping = false;
+         };
++        static constexpr uint32_t kRepeater = 0x20000000u;    // handles of our own timers, below the backend's flags
++        static constexpr size_t kRepeaters = 32;
++
++        struct Repeater      // an emission or a barrage
++        {
++            uint32_t handle = 0; bool barrage = false, held = false;
++            uint32_t spellId = 0; uint64_t caster = 0, unit = 0;       // unit 0 = at `position`
++            float position[3] = { 0, 0, 0 };
++            Emission emission; Barrage shot;
++            int interval = 250, left = 0; uint32_t start = 0, next = 0, until = 0;
++        };
+         struct Waiting       // a row that has met its event and waits for its offset
+         {
+             EventRow row; Event event; Context context; std::vector<uint64_t> units; bool atPlace = false;
+@@ -449,7 +481,28 @@
+                 for (const KitEffect& e : kit->second)
+                 {
+                     uint32_t handle = 0;
+-                    if (e.type == 10)
++                    if (e.type == 8)
++                    {
++                        auto found = m_data.emissions.find(e.ref);
++                        if (found == m_data.emissions.end()) continue;
++                        Repeater r;
++                        r.held = !once; r.spellId = c.spellId; r.caster = c.caster; r.unit = unit; r.emission = found->second;
++                        r.interval = r.emission.interval; r.until = m_backend.Now() + static_cast<uint32_t>(r.emission.duration);
++                        for (int i = 0; i < 3; ++i) r.position[i] = c.position[i];
++                        handle = AddRepeater(r);
++                    }
++                    else if (e.type == 17)
++                    {
++                        // its own missiles raise events 4 to 6: a barrage row there would feed itself
++                        auto found = m_data.barrages.find(e.ref);
++                        if (found == m_data.barrages.end() || !c.caster || (row.start >= 4 && row.start <= 6)) continue;
++                        Repeater r;
++                        r.barrage = true; r.held = !once; r.spellId = c.spellId; r.caster = c.caster; r.unit = unit; r.shot = found->second;
++                        r.interval = r.shot.interval; r.left = r.shot.count;
++                        for (int i = 0; i < 3; ++i) r.position[i] = c.position[i];
++                        handle = AddRepeater(r);
++                    }
++                    else if (e.type == 10)
+                     {
+                         if (unit) m_backend.PlayUnitSound(unit, e.ref);
+                     }
+@@ -488,7 +541,7 @@
+                         a.spellId = c.spellId; a.unit = unit; a.animationId = e.ref; a.once = once;
+                         handle = m_backend.StartAnimation(a);
+                     }
+-                    else if (e.type == 7 || e.type == 11 || e.type == 12 || e.type == 16 || e.type == 101)
++                    else if (e.type == 7 || e.type == 9 || e.type == 11 || e.type == 12 || e.type == 16 || e.type == 101)
+                     {
+                         auto found = m_data.looks.find({ e.type, e.ref });
+                         if (found == m_data.looks.end() || !unit) continue;    // looks are drawn on units
+@@ -568,7 +621,87 @@
+         {
+             const uint32_t handle = m_active[i].handle;
+             m_active.erase(m_active.begin() + i);
+-            m_backend.Stop(handle);
++            if ((handle & 0xE0000000u) != kRepeater) { m_backend.Stop(handle); return; }
++            for (size_t r = m_repeaters.size(); r-- > 0;)
++                if (m_repeaters[r].handle == handle) m_repeaters.erase(m_repeaters.begin() + r);
++        }
++
++        float Chance() { return static_cast<float>(m_backend.Random() % 10000) / 10000.0f; }
++
++        // a point within `radius` of `at`, spread evenly over the disc (or on its edge)
++        void Scatter(const float (&at)[3], float radius, bool edge, float (&out)[3])
++        {
++            const float angle = Chance() * 6.2831853f, r = edge ? radius : radius * std::sqrt(Chance());
++            out[0] = at[0] + r * std::cos(angle);
++            out[1] = at[1] + r * std::sin(angle);
++            out[2] = at[2];
++        }
++
++        uint32_t AddRepeater(Repeater r)
++        {
++            if (m_repeaters.size() >= kRepeaters) return 0;
++            r.handle = kRepeater | (++m_nextRepeater & 0x0FFFFFFFu);
++            r.start = m_backend.Now();
++            r.next = r.start;            // the first one on the next frame
++            m_repeaters.push_back(r);
++            return r.handle;
++        }
++
++        void Repeat(Repeater& r, uint32_t now)
++        {
++            float centre[3] = { r.position[0], r.position[1], r.position[2] };
++            if (r.unit && !m_backend.Position(r.unit, centre)) return;
++
++            if (r.barrage)
++            {
++                const EffectName* name = FindEffectName(r.shot.effectName);
++                if (!name || (!r.held && r.left-- <= 0)) return;
++                MissileRow row;
++                row.slot = r.shot.slot; row.effectName = r.shot.effectName; row.motion = r.shot.motion; row.sound = r.shot.sound;
++                row.speed = r.shot.speed; row.launchAttachment = r.shot.launch; row.impactAttachment = r.shot.impact;
++                if (r.unit && r.shot.spread <= 0.0f) m_backend.FireMissile(r.caster, r.spellId, r.unit, nullptr, row, name->path.c_str(), name->scale);
++                else
++                {
++                    float to[3];
++                    Scatter(centre, r.shot.spread, false, to);
++                    m_backend.FireMissile(r.caster, r.spellId, 0, to, row, name->path.c_str(), name->scale);
++                }
++                return;
++            }
++
++            const Emission& e = r.emission;
++            const EffectName* name = FindEffectName(e.effectName);
++            if (!name) return;
++            float radius = e.radius > 0.0f ? e.radius : m_backend.SpellRadius(r.spellId);
++            if (radius <= 0.0f) radius = 5.0f;
++            if (e.pattern == "wave")      // a ring that grows from the centre over the duration, then starts again
++            {
++                const uint32_t length = e.duration > 0 ? static_cast<uint32_t>(e.duration) : 1000u;
++                radius *= static_cast<float>((now - r.start) % length + 1) / static_cast<float>(length);
++            }
++            const float turn = Chance() * 6.2831853f;
++            for (int i = 0; i < e.count; ++i)
++            {
++                float at[3];
++                if (e.pattern == "ring" || e.pattern == "wave")
++                {   // evenly round the circle
++                    const float angle = turn + 6.2831853f * static_cast<float>(i) / static_cast<float>(e.count);
++                    at[0] = centre[0] + radius * std::cos(angle); at[1] = centre[1] + radius * std::sin(angle); at[2] = centre[2];
++                }
++                else Scatter(centre, radius, false, at);
++
++                ModelRequest m;
++                m.spellId = r.spellId; m.path = name->path.c_str(); m.scale = name->scale * e.scale; m.once = true;
++                for (int k = 0; k < 3; ++k) m.position[k] = at[k];
++                m_backend.StartModel(m);
++                if (e.sound && i == 0)
++                {
++                    SoundRequest s;
++                    s.spellId = r.spellId; s.soundId = e.sound; s.once = true; s.hasPosition = true;
++                    for (int k = 0; k < 3; ++k) s.position[k] = at[k];
++                    m_backend.StartSound(s);
++                }
++            }
+         }
+ 
+         Data m_data;
+@@ -579,5 +712,7 @@
+         std::map<CastKey, uint32_t> m_turn;
+         std::map<uint64_t, Lasting> m_lasting;      // by hub instance
+         std::vector<Waiting> m_waiting;             // oldest first
++        std::vector<Repeater> m_repeaters;
++        uint32_t m_nextRepeater = 0;
+     };
+ }
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h
+@@ -9,6 +9,7 @@
+ namespace spellfx
+ {
+     // Dissolve (11): fadeIn = time to go from cutStart to cutEnd, duration = hold, fadeOut = time back.
++    // Outline (9): `radius` is the width in pixels, `intensity` the opacity.
+     // `type` is the KitEffects EffectType: 7 shadowy, 12 edge glow, 16 gradient, 101 model fade (ours, not a retail type).
+     // Model fade: `intensity` is the opacity left, `bottom` the height ramp (0 = none).
+     struct Look
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
+@@ -8,6 +8,7 @@
+ #include "Engine/Source/WXL/Ini.h"
+ #include "Engine/Source/WXL/Log.h"
+ #include "WoW/Source/DB/DBClient/DBClient.h"
++#include "WoW/Source/DB/Rec/SpellRadiusRec.h"
+ #include "WoW/Source/DB/Rec/SpellRec.h"
+ #include "WoW/Source/DB/Rec/SpellVisualEffectNameRec.h"
+ #include "WoW/Source/DB/Rec/SpellVisualKitRec.h"
+@@ -357,6 +358,46 @@
+             uint32_t Random() override { return static_cast<uint32_t>(rand()); }
+             uint32_t Now() override { return render::Now(); }
+ 
++            bool Position(uint64_t guid, float (&out)[3]) override
++            {
++                CGObject_C* object = ClntObjMgrObjectPtr(WOWGUID{ guid }, TYPEMASK_OBJECT, __FILE__, __LINE__);
++                if (!object) return false;
++                const C3Vector at = object->GetPosition();
++                out[0] = at.x;
++                out[1] = at.y;
++                out[2] = at.z;
++                return true;
++            }
++
++            float SpellRadius(uint32_t spellId) override
++            {
++                SpellRec spell;
++                memset(&spell, 0, sizeof(spell));
++                if (!g_spellDB.GetRecord(static_cast<int32_t>(spellId), &spell)) return 0.0f;
++
++                float largest = 0.0f;
++                for (int i = 0; i < 3; ++i) {
++                    if (!spell.m_effectRadiusIndex[i]) continue;
++                    const SpellRadiusRec* radius = g_spellRadiusDB.GetRecord(spell.m_effectRadiusIndex[i]);
++                    if (radius && radius->m_radius > largest) largest = radius->m_radius;
++                }
++                return largest;
++            }
++
++            void FireMissile(uint64_t casterGuid, uint32_t spellId, uint64_t target, const float* destination, const MissileRow& row,
++                             const char* modelPath, float scale) override
++            {
++                CGUnit_C* caster = FindUnit(casterGuid);
++                if (!caster || (!destination && !FindUnit(target))) return;
++
++                C3Vector to(0.0f, 0.0f, 0.0f);
++                if (destination) to = C3Vector(destination[0], destination[1], destination[2]);
++
++                caster->WxlCreateSpellFxMissile(WOWGUID{ target }, destination ? &to : nullptr, WOWGUID{ 0 }, 0, static_cast<int32_t>(spellId), 1, 1, 0,
++                                                modelPath, scale, row);
++                caster->ReleaseMissiles();
++            }
++
+             bool Ask(Query query, uint64_t guid, long argument, long& answer) override
+             {
+                 CGUnit_C* unit = FindUnit(guid);
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
+@@ -20,8 +20,12 @@
+     // One line of Conditions.csv. Rows of an id with the same `group` must all hold; any one group is enough.
+     enum class Query : uint32_t { AuraStacks, HealthPct, Class, Race, Gender, Relation, Item, Spell, Unknown };
+     struct Condition  { Query query = Query::Unknown; bool onTarget = false, negate = false; long value1 = 0, value2 = 0; std::string compare; uint32_t group = 0; };
++    struct Emission   { uint32_t effectName = 0, sound = 0; float radius = 0.0f, scale = 1.0f; int interval = 250, count = 1, duration = 2000;
++                        std::string pattern; };                       // radius 0 = the spell's own
++    struct Barrage    { uint32_t effectName = 0, motion = 0, sound = 0; int count = 8, interval = 120, slot = 100;
++                        float spread = 3.0f, speed = 0.0f; int launch = -1, impact = 34; };
+     struct MissileRow { int slot = 0; uint32_t effectName = 0, motion = 0, sound = 0; int impactAttachment = 34;
+-                        int launchAttachment = -1; int followHeight = 0, followDropSpeed = 0, followApproach = 0, followFlags = 0; };
++                        int launchAttachment = -1; float speed = 0.0f; int followHeight = 0, followDropSpeed = 0, followApproach = 0, followFlags = 0; };
+ 
+     struct Data
+     {
+@@ -32,6 +36,8 @@
+         std::map<uint32_t, EffectName>              effectNames;  // by EffectNameID
+         std::map<uint32_t, std::vector<MissileRow>> missiles;     // by MissileSetID
+         std::map<uint32_t, Procedure>               procedures;   // by ProcedureID
++        std::map<uint32_t, Emission>                emissions;    // by ID
++        std::map<uint32_t, Barrage>                 barrages;     // by ID
+         std::map<uint32_t, std::vector<Condition>>  conditions;   // by ConditionID
+         std::map<std::pair<uint32_t, uint32_t>, Look> looks;      // by (EffectType, ID)
+     };
+@@ -182,7 +188,7 @@
+               r.negate = c.Int(i, "Negate") != 0; r.group = c.Int(i, "ElseGroup");
+               if (c.Int(i, "ConditionID")) d.conditions[c.Int(i, "ConditionID")].push_back(r);
+           } }
+-        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" }, { 101, "ModelFadeEffects.csv" }, { 11, "DissolveEffects.csv" }, { 20, "DecalEffects.csv" } };
++        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" }, { 101, "ModelFadeEffects.csv" }, { 11, "DissolveEffects.csv" }, { 20, "DecalEffects.csv" }, { 9, "OutlineEffects.csv" } };
+         for (const auto& kind : looks)
+         {
+             Csv c(read(kind.file));
+@@ -221,9 +227,39 @@
+                     l.intensity = c.Float(i, "Opacity", 1.0f);
+                     if (l.texture.empty() || l.radius <= 0.0f) continue;
+                 }
++                if (kind.type == 9)
++                {
++                    l.intensity = c.Float(i, "Opacity", 1.0f);
++                    l.radius = c.Float(i, "Width", 2.0f);
++                    if (l.radius <= 0.0f) continue;
++                }
+                 if (c.Int(i, "ID")) d.looks[{ kind.type, static_cast<uint32_t>(c.Int(i, "ID")) }] = l;
+             }
+         }
++        { Csv c(read("EmissionEffects.csv"));
++          for (size_t i = 0; i < c.Rows(); ++i)
++          {
++              Emission r;
++              r.effectName = c.Int(i, "EffectNameID"); r.sound = c.Int(i, "SoundID");
++              r.radius = c.Float(i, "Radius", 0.0f); r.scale = c.Float(i, "Scale", 1.0f);
++              r.interval = c.Int(i, "IntervalMs", 250); r.count = c.Int(i, "Count", 1); r.duration = c.Int(i, "DurationMs", 2000);
++              r.pattern = c.Text(i, "Pattern");
++              if (r.interval < 50) r.interval = 50;               // bounds: every spawn is a model
++              if (r.count < 1) r.count = 1; else if (r.count > 10) r.count = 10;
++              if (c.Int(i, "ID") && r.effectName) d.emissions[c.Int(i, "ID")] = r;
++          } }
++        { Csv c(read("BarrageEffects.csv"));
++          for (size_t i = 0; i < c.Rows(); ++i)
++          {
++              Barrage r;
++              r.effectName = c.Int(i, "EffectNameID"); r.motion = c.Int(i, "MotionID"); r.sound = c.Int(i, "SoundID");
++              r.count = c.Int(i, "Count", 8); r.interval = c.Int(i, "IntervalMs", 120); r.slot = c.Int(i, "Slot", 100);
++              r.spread = c.Float(i, "Spread", 3.0f); r.speed = c.Float(i, "Speed", 0.0f);
++              r.launch = c.Int(i, "LaunchAttachment", -1); r.impact = c.Int(i, "ImpactAttachment", 34);
++              if (r.interval < 30) r.interval = 30;
++              if (r.count < 1) r.count = 1; else if (r.count > 50) r.count = 50;
++              if (c.Int(i, "ID") && r.effectName) d.barrages[c.Int(i, "ID")] = r;
++          } }
+         return d;
+     }
+ }
+--- a/Tools/WxlModuleTest/spellfx_hub_test.cpp
++++ b/Tools/WxlModuleTest/spellfx_hub_test.cpp
+@@ -25,7 +25,10 @@
+     void PlayShake(const ShakeRequest&) override { ++shakes; }
+     void Stop(uint32_t) override { ++stops; }
+     uint32_t Random() override { return 0; }
+-    uint32_t clock = 0;
++    uint32_t clock = 0, missiles = 0;
++    bool Position(uint64_t, float (&o)[3]) override { o[0] = o[1] = o[2] = 0; return true; }
++    float SpellRadius(uint32_t) override { return 8.0f; }
++    void FireMissile(uint64_t, uint32_t, uint64_t, const float*, const MissileRow&, const char*, float) override { ++missiles; }
+     uint32_t Now() override { return clock; }
+     long stacks = 0, relation = 8; bool knows = false;
+     bool Ask(Query q, uint64_t, long, long& a) override
+@@ -81,7 +84,7 @@
+     d3.OnEvent(Event::PrecastEnd, start);
+     assert(f3.stops == 1);
+ 
+-    assert(data.looks.size() == 8 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
++    assert(data.looks.size() == 9 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
+     data.kits[1000] = { { 12, 1, 19, 1.0f }, { 7, 1, 19, 1.0f }, { 16, 1, 19, 1.0f } };
+     Fake f4; Dispatcher d4(data, f4);
+     d4.OnEvent(Event::PrecastStart, start);
+@@ -210,8 +213,37 @@
+     d.OnEvent(Event::Cast, c); f.clock = 2300; d.Advance(); assert(f.sounds == 2);
+ }
+ 
++static void TestRepeaters()
++{
++    Data data = LoadData([](const char* name) -> std::string {
++        const std::string n = name;
++        if (n == "Spells.csv") return "SpellID;VisualID\n50;1\n";
++        if (n == "Events.csv") return "VisualID;StartEvent;EndEvent;Target;KitID\n1;9;10;3;1\n1;3;13;2;2\n1;6;13;2;2\n";
++        if (n == "KitEffects.csv") return "KitID;EffectType;Ref\n1;8;1\n2;17;1\n";
++        if (n == "EffectNames.csv") return "EffectNameID;ModelPath\n1;a.mdx\n";
++        if (n == "EmissionEffects.csv") return "ID;EffectNameID;IntervalMs;Count;Pattern\n1;1;100;3;ring\n";
++        if (n == "BarrageEffects.csv") return "ID;EffectNameID;Count;IntervalMs\n1;1;3;100\n";
++        return "";
++    });
++    Fake f; Dispatcher d(data, f);
++    Context area; area.spellId = 50; area.caster = 7; area.hasPosition = true; area.instance = 1;
++    d.OnEvent(Event::AreaStart, area);
++    for (f.clock = 0; f.clock <= 250; f.clock += 10) d.Advance();
++    assert(f.models == 9);                                   // at 0, 100 and 200, three each
++    d.OnEvent(Event::AreaEnd, area);
++    assert(d.RepeaterCount() == 0 && d.ActiveCount() == 0 && f.stops == 0);
++
++    Context cast; cast.spellId = 50; cast.caster = 7; cast.target = 9;
++    d.OnEvent(Event::Cast, cast);
++    for (f.clock = 1000; f.clock <= 2000; f.clock += 10) d.Advance();
++    assert(f.missiles == 3 && d.RepeaterCount() == 0);
++    d.OnEvent(Event::Impact, cast);                          // never from a missile event
++    assert(d.RepeaterCount() == 0);
++}
++
+ int main()
+ {
++    TestRepeaters();
+     TestOffsets();
+     TestConditions();
+     TestLooks();
+--- /dev/null
++++ b/SpellFx/EmissionEffects.csv
+@@ -0,0 +1,4 @@
++# EffectType 8. Radius empty = the spell radius.
++ID;EffectNameID;Radius;IntervalMs;Count;DurationMs;Pattern;Scale;SoundID
++1;3;;200;2;3000;random;0.5;
++2;3;8;150;8;1200;wave;0.3;
+--- /dev/null
++++ b/SpellFx/OutlineEffects.csv
+@@ -0,0 +1,3 @@
++# EffectType 9. Width in screen pixels.
++ID;Color;Width;Opacity;FadeIn;FadeOut;Duration;ApplicationPoint
++1;0x00FF80;2;1.0;0.3;0.3;1.5;0
+--- /dev/null
++++ b/SpellFx/BarrageEffects.csv
+@@ -0,0 +1,3 @@
++# EffectType 17. Speed is needed for spells without flight time.
++ID;EffectNameID;Count;IntervalMs;Spread;Speed;MotionID;SoundID;LaunchAttachment;ImpactAttachment;Slot
++1;2;10;100;4;25;0;;;34;100

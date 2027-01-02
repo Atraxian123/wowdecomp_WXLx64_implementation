@@ -1,0 +1,335 @@
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h
+@@ -23,7 +23,7 @@
+     /// Chooses the visual of a cast before the client draws its precast.
+     void Decide(uint64_t caster, uint32_t spellId, uint64_t target);
+ 
+-    /// Once a frame: re-checks the conditions of lasting effects, a few times a second.
++    /// Once a frame: runs the offset timers, and re-checks the conditions of lasting effects.
+     void Tick();
+ 
+     /// The animation an effect row is holding on this unit.
+--- a/WoW/Source/Magic/MagicClient/SpellFx/README.md
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -41,7 +41,7 @@
+ 
+ Also added: replacement missiles (`Missiles.csv`) and suppression of the stock visual.
+ 
+-Not added: retail types 4, 8, 9, 14, 17 and 18, target type 5, start and end time offsets.
++Not added: retail types 4, 8, 9, 14, 17 and 18, target type 5.
+ 
+ ### Building the client
+ 
+@@ -86,7 +86,7 @@
+ |---|---|
+ | `Spells.csv` | `SpellID;VisualID;Priority;Weight;ConditionID1;ConditionID2;ConditionID3;PickMode` |
+ | `Visuals.csv` | `VisualID;MissileSetID` |
+-| `Events.csv` | `VisualID;StartEvent;EndEvent;Target;KitID;MissileSlot` |
++| `Events.csv` | `VisualID;StartEvent;EndEvent;Target;KitID;MissileSlot;StartOffsetMs;EndOffsetMs` |
+ | `KitEffects.csv` | `KitID;EffectType;Ref;Attachment;Scale` |
+ | `EffectNames.csv` | `EffectNameID;ModelPath;Scale` |
+ | `Missiles.csv` | `MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment;LaunchAttachment;FollowHeight;FollowDropSpeed;FollowApproach;FollowFlags` |
+@@ -131,6 +131,11 @@
+ | `Target` | 1 to 4, see above; without it nothing plays | 0 |
+ | `KitID` | a kit in `KitEffects.csv` | required |
+ | `MissileSlot` | only for this missile (events 4, 5, 6) | every missile |
++| `StartOffsetMs` | wait this long after `StartEvent` | 0 |
++| `EndOffsetMs` | keep the effect this long after `EndEvent` (not for play-once rows) | 0 |
++
++**Offsets.** They cannot be negative. A delayed play-once row of a lasting moment (precast, travel, aura, area, channel, zone)
++is dropped if that moment ends first. A delayed held row is dropped if it would stop before it started.
+ 
+ #### KitEffects.csv
+ 
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
+@@ -95,6 +95,7 @@
+         virtual void PlayShake(const ShakeRequest& request) = 0;   // ends by itself
+         virtual void Stop(uint32_t handle) = 0;
+         virtual uint32_t Random() = 0;
++        virtual uint32_t Now() = 0;        // milliseconds
+         /// A fact about a unit for the conditions; false = this client cannot know it.
+         virtual bool Ask(Query query, uint64_t unit, long argument, long& answer) = 0;
+     };
+@@ -131,6 +132,8 @@
+                 if (visual == l.visual) continue;
+                 for (size_t i = m_active.size(); i-- > 0;)
+                     if (m_active[i].instance == l.context.instance && m_active[i].start == static_cast<uint32_t>(l.event)) Remove(i);
++                for (size_t i = m_waiting.size(); i-- > 0;)
++                    if (m_waiting[i].context.instance == l.context.instance && m_waiting[i].event == l.event) m_waiting.erase(m_waiting.begin() + i);
+                 l.visual = visual;
+                 m_choice[{ l.context.caster, l.context.spellId }] = visual;
+                 Run(visual, l.event, l.context);
+@@ -207,8 +210,31 @@
+             Run(visual, event, c);
+         }
+ 
++        // Every frame: starts and stops whatever an offset has held back.
++        void Advance()
++        {
++            const uint32_t now = m_backend.Now();
++            for (size_t i = m_active.size(); i-- > 0;)
++                if (m_active[i].stopping && Due(now, m_active[i].stopAt)) Remove(i);
++
++            std::vector<Waiting> due;
++            for (size_t i = 0; i < m_waiting.size();)
++                if (Due(now, m_waiting[i].startAt)) { due.push_back(m_waiting[i]); m_waiting.erase(m_waiting.begin() + i); }
++                else ++i;
++            for (const Waiting& w : due) Launch(w);
++        }
++
++        size_t WaitingCount() const { return m_waiting.size(); }
++
+         void DropUnit(uint64_t unit)
+         {
++            for (size_t i = m_waiting.size(); i-- > 0;)
++            {
++                const Waiting& w = m_waiting[i];
++                bool involved = w.context.caster == unit || w.context.target == unit;
++                for (uint64_t u : w.units) involved = involved || u == unit;
++                if (involved) m_waiting.erase(m_waiting.begin() + i);
++            }
+             for (size_t i = m_active.size(); i-- > 0;)
+                 if (m_active[i].unit == unit) Remove(i);
+             for (auto it = m_lasting.begin(); it != m_lasting.end();)
+@@ -218,14 +244,23 @@
+         void Reset()
+         {
+             while (!m_active.empty()) Remove(m_active.size() - 1);
+-            m_choice.clear(); m_pending.clear(); m_turn.clear(); m_lasting.clear();
++            m_choice.clear(); m_pending.clear(); m_turn.clear(); m_lasting.clear(); m_waiting.clear();
+         }
+ 
+         size_t ActiveCount() const { return m_active.size(); }
+ 
+     private:
+         using CastKey = std::pair<uint64_t, uint32_t>;
+-        struct Active { uint32_t start, end; uint64_t instance, caster, unit; uint32_t spellId, handle; };
++        struct Active
++        {
++            uint32_t start, end; uint64_t instance, caster, unit; uint32_t spellId, handle;
++            uint32_t endOffset = 0, stopAt = 0; bool stopping = false;
++        };
++        struct Waiting       // a row that has met its event and waits for its offset
++        {
++            EventRow row; Event event; Context context; std::vector<uint64_t> units; bool atPlace = false;
++            uint32_t startAt = 0, stopAt = 0; bool stopping = false;
++        };
+ 
+         struct Lasting { Event event; Context context; uint32_t visual; };
+ 
+@@ -364,16 +399,38 @@
+             return out;
+         }
+ 
++        // The units are taken when the event arrives (the Context's lists do not outlive it).
+         void Start(const EventRow& row, Event event, const Context& c)
+         {
++            Waiting w;
++            w.row = row; w.event = event; w.context = c;
++            w.context.hits = w.context.misses = nullptr;
++            w.context.hitCount = w.context.missCount = 0;
++            w.units = Units(row.target, event, c);
++            w.atPlace = row.target == 3 && c.hasPosition;
++            if (w.atPlace) w.units.assign(1, 0);
++
++            if (!row.startOffset) { Launch(w); return; }
++            w.startAt = m_backend.Now() + static_cast<uint32_t>(row.startOffset);
++            m_waiting.push_back(w);
++        }
++
++        void Launch(const Waiting& w)
++        {
++            const EventRow& row = w.row;
++            const Context& c = w.context;
++            const std::vector<uint64_t>& units = w.units;
++            const bool atPlace = w.atPlace;
+             auto kit = m_data.kits.find(row.kit);
+             if (kit == m_data.kits.end()) return;
+             // ends that never stop anything: none, one shot, and the AreaHit end that arrives at once
+             const bool once = row.end == 0 || row.end == 13 || row.end == 15;
+-
+-            std::vector<uint64_t> units = Units(row.target, event, c);
+-            const bool atPlace = row.target == 3 && c.hasPosition;
+-            if (atPlace) units.assign(1, 0);
++            auto hold = [&](uint64_t unit, uint32_t handle) {
++                Active a{ row.start, row.end, c.instance, c.caster, unit, c.spellId, handle };
++                a.endOffset = static_cast<uint32_t>(row.endOffset);
++                a.stopAt = w.stopAt; a.stopping = w.stopping;      // its end came while it was still waiting
++                m_active.push_back(a);
++            };
+ 
+             // a beam is one effect from the caster through all the row's targets
+             for (const KitEffect& e : kit->second)
+@@ -385,7 +442,7 @@
+                 for (int i = 0; i < 3; ++i) b.position[i] = c.position[i];
+                 if (!atPlace && b.targets.empty()) continue;
+                 const uint32_t handle = m_backend.StartBeam(b);
+-                if (handle && !once) m_active.push_back({ row.start, row.end, c.instance, c.caster, c.caster, c.spellId, handle });
++                if (handle && !once) hold(c.caster, handle);
+             }
+ 
+             for (uint64_t unit : units)
+@@ -457,20 +514,53 @@
+                         for (int i = 0; i < 3; ++i) s.position[i] = c.position[i];
+                         handle = m_backend.StartSound(s);
+                     }
+-                    if (handle && !once) m_active.push_back({ row.start, row.end, c.instance, c.caster, unit, c.spellId, handle });
++                    if (handle && !once) hold(unit, handle);
+                 }
+         }
+ 
++        static bool Due(uint32_t now, uint32_t at) { return static_cast<int32_t>(now - at) >= 0; }
++
++        // Is this the event that ends an effect started by `start`, for this instance or this unit?
++        static bool Ends(uint32_t e, const Context& c, uint32_t start, uint32_t end, uint64_t instance, uint64_t caster, uint64_t unit,
++                         uint32_t spellId)
++        {
++            if (end != e) return false;
++            const bool paired = e == start + 1 && (start == 1 || start == 4 || start == 7 || start == 9 || start == 11 || start == 16);
++            if (paired) return instance == c.instance;      // the End of the very instance that started it
++            const bool holder = e != 8 && e != 17 ? true : (unit == c.target || unit == c.caster);
++            return caster == c.caster && spellId == c.spellId && holder;
++        }
++
+         void StopFor(Event event, const Context& c)
+         {
+             const uint32_t e = static_cast<uint32_t>(event);
++            const uint32_t now = m_backend.Now();
++
+             for (size_t i = m_active.size(); i-- > 0;)
+             {
+-                const Active& a = m_active[i];
+-                if (a.end != e) continue;
+-                const bool paired = e == a.start + 1 && (a.start == 1 || a.start == 4 || a.start == 7 || a.start == 9 || a.start == 11 || a.start == 16);   // the End of the very instance that started it
+-                const bool holder = e != 8 && e != 17 ? true : (a.unit == c.target || a.unit == a.caster);
+-                if (paired ? a.instance == c.instance : (a.caster == c.caster && a.spellId == c.spellId && holder)) Remove(i);
++                Active& a = m_active[i];
++                if (a.stopping || !Ends(e, c, a.start, a.end, a.instance, a.caster, a.unit, a.spellId)) continue;
++                if (!a.endOffset) Remove(i);
++                else { a.stopping = true; a.stopAt = now + a.endOffset; }
++            }
++
++            const bool phaseEnd = e == 2 || e == 5 || e == 8 || e == 10 || e == 12 || e == 17;
++            for (size_t i = m_waiting.size(); i-- > 0;)
++            {
++                Waiting& w = m_waiting[i];
++                const uint32_t start = static_cast<uint32_t>(w.event);
++                const bool once = w.row.end == 0 || w.row.end == 13 || w.row.end == 15;
++                if (once)
++                {   // its moment is over before it could play
++                    if (phaseEnd && e == start + 1 && w.context.instance == c.instance) m_waiting.erase(m_waiting.begin() + i);
++                    continue;
++                }
++                const uint64_t unit = w.units.empty() ? 0 : w.units[0];     // as for a running effect
++                if (w.stopping || !Ends(e, c, start, w.row.end, w.context.instance, w.context.caster, unit, w.context.spellId))
++                    continue;
++                w.stopping = true;
++                w.stopAt = now + static_cast<uint32_t>(w.row.endOffset);
++                if (Due(w.startAt, w.stopAt)) m_waiting.erase(m_waiting.begin() + i);     // it would stop before it started
+             }
+         }
+ 
+@@ -488,5 +578,6 @@
+         std::map<CastKey, bool> m_pending;
+         std::map<CastKey, uint32_t> m_turn;
+         std::map<uint64_t, Lasting> m_lasting;      // by hub instance
++        std::vector<Waiting> m_waiting;             // oldest first
+     };
+ }
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
+@@ -355,6 +355,7 @@
+             }
+ 
+             uint32_t Random() override { return static_cast<uint32_t>(rand()); }
++            uint32_t Now() override { return render::Now(); }
+ 
+             bool Ask(Query query, uint64_t guid, long argument, long& answer) override
+             {
+@@ -493,10 +494,13 @@
+     void Tick()
+     {
+         static uint32_t last = 0;
++        Dispatcher* d = Get();
++        if (!d) return;
++        d->Advance();                     // offsets: every frame
+         const uint32_t now = render::Now();
+-        if (now - last < 150) return;
++        if (now - last < 150) return;     // conditions: a few times a second
+         last = now;
+-        if (Dispatcher* d = Get()) d->Tick();
++        d->Tick();
+     }
+ 
+     bool ScreenOverride(int32_t* screenEffectId)
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
+@@ -13,7 +13,7 @@
+ namespace spellfx
+ {
+     struct SpellRow   { uint32_t visual = 0; int priority = 0; int weight = 1; uint32_t condition[3] = { 0, 0, 0 }; std::string pickMode; };
+-    struct EventRow   { uint32_t start = 0, end = 0, target = 0, kit = 0; int missileSlot = -1; };
++    struct EventRow   { uint32_t start = 0, end = 0, target = 0, kit = 0; int missileSlot = -1; int startOffset = 0, endOffset = 0; };   // offsets in ms
+     struct KitEffect  { uint32_t type = 0, ref = 0; int attachment = 19; float scale = 1.0f; };
+     struct EffectName { std::string path; float scale = 1.0f; };
+     struct Procedure  { uint32_t id = 0; int proc = -1; float param[4] = { 0, 0, 0, 0 }; };   // one CharProc slot of SpellVisualKit.dbc
+@@ -123,6 +123,9 @@
+               EventRow r;
+               r.start = c.Int(i, "StartEvent"); r.end = c.Int(i, "EndEvent"); r.target = c.Int(i, "Target");
+               r.kit = c.Int(i, "KitID"); r.missileSlot = c.Int(i, "MissileSlot", -1);
++              r.startOffset = c.Int(i, "StartOffsetMs"); r.endOffset = c.Int(i, "EndOffsetMs");
++              if (r.startOffset < 0) r.startOffset = 0;        // an effect cannot start before its event is known
++              if (r.endOffset < 0) r.endOffset = 0;
+               if (c.Int(i, "VisualID") && r.start && r.kit) d.events[c.Int(i, "VisualID")].push_back(r);
+           } }
+         { Csv c(read("KitEffects.csv"));
+--- a/Tools/WxlModuleTest/spellfx_hub_test.cpp
++++ b/Tools/WxlModuleTest/spellfx_hub_test.cpp
+@@ -25,6 +25,8 @@
+     void PlayShake(const ShakeRequest&) override { ++shakes; }
+     void Stop(uint32_t) override { ++stops; }
+     uint32_t Random() override { return 0; }
++    uint32_t clock = 0;
++    uint32_t Now() override { return clock; }
+     long stacks = 0, relation = 8; bool knows = false;
+     bool Ask(Query q, uint64_t, long, long& a) override
+     {
+@@ -180,8 +182,37 @@
+     f.relation = 2; d.Decide(7, 70, 9); assert(!d.Handles(70, 7));
+ }
+ 
++static void TestOffsets()
++{
++    Data data = LoadData([](const char* name) -> std::string {
++        const std::string n = name;
++        if (n == "Spells.csv") return "SpellID;VisualID\n50;1\n";
++        if (n == "Events.csv") return "VisualID;StartEvent;EndEvent;Target;KitID;StartOffsetMs;EndOffsetMs\n"
++            "1;1;2;1;1;500;200\n1;1;13;1;2;800;0\n1;3;13;1;2;300;0\n";
++        if (n == "KitEffects.csv") return "KitID;EffectType;Ref\n1;5;11\n2;5;12\n";
++        return "";
++    });
++    Fake f; Dispatcher d(data, f);
++    Context c; c.spellId = 50; c.caster = 7; c.instance = 1;
++
++    d.OnEvent(Event::PrecastStart, c); d.Advance();
++    assert(f.sounds == 0 && d.WaitingCount() == 2);
++    f.clock = 500; d.Advance(); assert(f.sounds == 1 && d.ActiveCount() == 1);
++    f.clock = 600; c.reason = EndReason::Interrupted; d.OnEvent(Event::PrecastEnd, c);
++    assert(f.stops == 0 && d.WaitingCount() == 0);                       // the late once row is dropped
++    f.clock = 799; d.Advance(); assert(f.stops == 0);
++    f.clock = 800; d.Advance(); assert(f.stops == 1 && d.ActiveCount() == 0);
++
++    f.clock = 1000; c.instance = 2; d.OnEvent(Event::PrecastStart, c);
++    f.clock = 1100; d.OnEvent(Event::PrecastEnd, c);                     // would stop at 1300, before its start at 1500
++    f.clock = 2000; d.Advance(); assert(f.sounds == 1 && d.WaitingCount() == 0);
++
++    d.OnEvent(Event::Cast, c); f.clock = 2300; d.Advance(); assert(f.sounds == 2);
++}
++
+ int main()
+ {
++    TestOffsets();
+     TestConditions();
+     TestLooks();
+     TestParts();

@@ -1,0 +1,3 @@
+# EffectType 20: a texture on the ground. Replace the placeholder with a .blp that has a transparent border.
+ID;Texture;Radius;Color;Opacity;Spin;FadeIn;FadeOut;Duration
+1;Textures\PLACEHOLDER_Decal.blp;6;0xFFC040;0.8;30;0.3;0.5;3.0

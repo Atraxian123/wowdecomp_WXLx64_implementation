@@ -18,6 +18,7 @@ namespace wxl::api::spellareahost
     int      ObjectPose(uint64_t, float*, float*) { return 0; }
     void*    CreateTexture(const uint32_t*, uint32_t, const char*) { return nullptr; }
     void     Draw(const WxlSpellAreaDraw*) {}
+    void     DrawTexture(const WxlSpellAreaDraw*, void*) {}
     void     SetRenderer(WxlSpellAreaRenderFn, void*) {}
     uint32_t CastEvents(uint64_t, WxlSpellAreaCastEvent*, uint32_t) { return 0; }
     int      Triggers(uint32_t, WxlSpellAreaTriggers*) { return 0; }
@@ -368,10 +369,15 @@ namespace wxl::api::spellareahost
 
     void Draw(const WxlSpellAreaDraw* d)
     {
-        if (!d || d->structSize < offsetof(WxlSpellAreaDraw, projectFlags) + sizeof(d->projectFlags) || !d->texture || !(d->half > 0.0f)) return;
+        if (!d || d->structSize < offsetof(WxlSpellAreaDraw, projectFlags) + sizeof(d->projectFlags) || !d->texture) return;
         auto* entry = static_cast<TexEntry*>(d->texture);
-        CGxTex* texture = entry->tex ? TextureGetGxTex(entry->tex, 0, nullptr) : nullptr;
-        if (!texture) return;
+        DrawTexture(d, entry->tex ? TextureGetGxTex(entry->tex, 0, nullptr) : nullptr);
+    }
+
+    void DrawTexture(const WxlSpellAreaDraw* d, void* gxTexture)
+    {
+        CGxTex* texture = static_cast<CGxTex*>(gxTexture);
+        if (!d || !texture || !(d->half > 0.0f)) return;
 
         CImVector color;
         color.b = d->b;

@@ -18,6 +18,10 @@ namespace spellfx::render
     const void* RootOf(const void* model);
     /// The device texture of a client path, or null (SpellFxTexture.cpp).
     void* MaskTexture(const char* path);
+    /// The client's texture of a path, clamped, for a ground decal; null until it can be loaded.
+    void* DecalTexture(const char* path);
+    /// The clock the looks and decals run on, in milliseconds.
+    uint32_t Now();
     /// What a model is attached to; false when it is attached to nothing.
     bool ModelLink(const void* model, const void** parent, uint32_t* attachId);
 }

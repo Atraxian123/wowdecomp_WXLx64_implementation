@@ -14,6 +14,8 @@
 
 namespace wxl::api::spellareahost
 {
+    /// As Draw, with a loaded CGxTex* instead of d->texture (SpellFx ground decals).
+    void     DrawTexture(const WxlSpellAreaDraw* d, void* gxTexture);
     uint32_t DynamicObjects(WxlSpellAreaDynObject* out, uint32_t max);
     uint32_t Casters(WxlSpellAreaCaster* out, uint32_t max);
     int      Effects(uint32_t spellId, uint64_t casterGuid, WxlSpellAreaEffects* out);

@@ -1,6 +1,6 @@
 # Target: 1 caster, 2 target (each unit hit), 3 area position, 4 target but not caster. EndEvent 13 = play once.
 # MissileSlot (events 4, 5, 6): empty = every missile.
-VisualID;StartEvent;EndEvent;Target;KitID;MissileSlot
-500;1;2;1;1000;
-500;3;13;1;1001;
-500;6;13;2;1002;
+VisualID;StartEvent;EndEvent;Target;KitID;MissileSlot;StartOffsetMs;EndOffsetMs
+500;1;2;1;1000;;0;0
+500;3;13;1;1001;;0;0
+500;6;13;2;1002;;0;0

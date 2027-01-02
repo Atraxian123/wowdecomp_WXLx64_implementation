@@ -81,6 +81,7 @@ namespace spellfx::render
             "    float edge = pow(saturate(rim), max(cB.w, 0.1));\n"
             "    if (cM.x < 0.5) return float4(cA.rgb * cM.w * edge, cA.a);\n"                                   // edge glow, added
             "    if (cM.x < 1.5) return float4(cA.rgb, saturate(cA.a * cM.w * (0.5 + 0.5 * edge)));\n"           // shadowy
+            "    if (cM.x > 3.5) return float4(cA.rgb, saturate(cA.a * cM.w));\n"          // outline
             "    if (cM.x > 2.5) {\n"                                                                              // model fade with a ramp
             "        float a = cA.a * saturate((z - cM.y) * cM.z / max(cR.x, 0.001));\n"
             "        return float4(t.rgb, t.a * lerp(1.0, a, cM.w));\n"
@@ -108,7 +109,7 @@ namespace spellfx::render
         }
 
         // The vertex shader for the bound declaration: skinning as the client does it.
-        IDirect3DVertexShader9* VertexShader(IDirect3DDevice9* dev)
+        IDirect3DVertexShader9* VertexShader(IDirect3DDevice9* dev, bool outline = false)
         {
             IDirect3DVertexDeclaration9* decl = nullptr;
             if (FAILED(dev->GetVertexDeclaration(&decl)) || !decl) return nullptr;
@@ -134,11 +135,12 @@ namespace spellfx::render
             }
             if (!position || !normal) return nullptr;
 
+            if (outline) key += 'o';
             Shader& shader = s_vertex[key];
             if (shader.vs || shader.failed) return shader.vs;
 
             const bool skinned = weights && indices;
-            std::string h = "float4 gBones[225] : register(c31);\nfloat4 gProj[4] : register(c2);\nstruct VIn { float4 pos : POSITION; float4 n : NORMAL;";
+            std::string h = "float4 gBones[225] : register(c31);\nfloat4 gProj[4] : register(c2);\nfloat4 gOutline : register(c6);\nstruct VIn { float4 pos : POSITION; float4 n : NORMAL;";
             if (skinned) h += " float4 w : BLENDWEIGHT; float4 idx : BLENDINDICES;";
             if (uv) h += " float4 uv : TEXCOORD0;";
             if (uv2) h += " float4 uv2 : TEXCOORD1;";
@@ -162,6 +164,9 @@ namespace spellfx::render
                      " vn = float3(dot(i.n.xyz, gBones[0].xyz), dot(i.n.xyz, gBones[1].xyz), dot(i.n.xyz, gBones[2].xyz));\n";
             }
             h += " float4 v = float4(vp, 1.0);\n o.pos = float4(dot(v, gProj[0]), dot(v, gProj[1]), dot(v, gProj[2]), dot(v, gProj[3]));\n";
+            if (outline)      // push each vertex outward on screen by gOutline (clip units per axis)
+                h += " { float4 d = float4(normalize(vn), 0.0); float2 s = float2(dot(d, gProj[0]), dot(d, gProj[1]));\n"
+                     "   s *= rsqrt(max(dot(s, s), 0.000001)); o.pos.xy += s * gOutline.xy * o.pos.w; }\n";
             h += uv ? " o.uv = i.uv.xy;\n" : " o.uv = 0.0;\n";
             h += uv2 ? " o.uv2 = i.uv2.xy;\n" : " o.uv2 = o.uv;\n";
             h += " { float3 en = normalize(vn); o.env = float2(en.x, -en.y) * 0.5 + 0.5; }\n";
@@ -395,6 +400,71 @@ namespace spellfx::render
             s_pending.constantBlend = true;
         }
 
+        uint32_t batchOf(const Unit& u, const void* model) { return PartOf(model, u.root, u.mounted, &ModelLink, &HeldAt); }
+
+        // Outlines: the batch again, grown outward, back faces only, so only the rim beyond the model shows.
+        void DrawOutlines(IDirect3DDevice9* dev, const wxl::events::M2BatchDrawArgs& a, const Unit& u, uint32_t partBit,
+                          IDirect3DVertexShader9* clientVs, IDirect3DPixelShader9* clientPs)
+        {
+            const uint32_t now = GetTickCount();
+            bool any = false;
+            for (const ActiveLook& active : s_stack.All())
+                any = any || (active.unit == u.guid && active.look.type == 9 && (!active.look.parts || (active.look.parts & partBit)));
+            if (!any) return;
+
+            DWORD cull = D3DCULL_NONE;
+            dev->GetRenderState(D3DRS_CULLMODE, &cull);
+            if (cull == D3DCULL_NONE) return;          // two-sided cards would cover themselves
+
+            IDirect3DVertexShader9* vs = VertexShader(dev, true);
+            IDirect3DPixelShader9* ps = PixelShader(dev);
+            D3DVIEWPORT9 view = {};
+            if (!vs || !ps || FAILED(dev->GetViewport(&view)) || !view.Width || !view.Height) return;
+
+            static const D3DRENDERSTATETYPE kStates[] = { D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND,
+                                                          D3DRS_BLENDOP, D3DRS_CULLMODE };
+            DWORD saved[6] = {};
+            for (int i = 0; i < 6; ++i) dev->GetRenderState(kStates[i], &saved[i]);
+            float oldC6[4] = {}, constants[4][4] = {};
+            dev->GetVertexShaderConstantF(6, oldC6, 1);
+            dev->GetPixelShaderConstantF(0, &constants[0][0], 4);
+            DWORD alphaRef = 0;
+            dev->GetRenderState(D3DRS_ALPHAREF, &alphaRef);
+
+            dev->SetVertexShader(vs);
+            dev->SetPixelShader(ps);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+            dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            dev->SetRenderState(D3DRS_CULLMODE, cull == D3DCULL_CW ? D3DCULL_CCW : D3DCULL_CW);
+
+            for (const ActiveLook& active : s_stack.All())
+            {
+                const Look& look = active.look;
+                if (active.unit != u.guid || look.type != 9 || (look.parts && !(look.parts & partBit))) continue;
+                const float strength = LookStack::Strength(active, now);
+                if (strength <= 0.0f) continue;
+
+                const float width[4] = { 2.0f * look.radius / view.Width, 2.0f * look.radius / view.Height, 0.0f, 0.0f };
+                float c[4][4] = {};
+                Color(look.colorA, c[0]);
+                c[0][3] = strength;
+                c[2][0] = 4.0f; c[2][3] = look.intensity;
+                c[3][2] = saved[1] ? (alphaRef & 0xFF) / 255.0f : 0.0f;
+                dev->SetVertexShaderConstantF(6, width, 1);
+                dev->SetPixelShaderConstantF(0, &c[0][0], 4);
+                dev->DrawIndexedPrimitive(static_cast<D3DPRIMITIVETYPE>(a.primType), a.baseVertex, a.minIndex, a.numVerts, a.startIndex, a.primCount);
+            }
+
+            for (int i = 0; i < 6; ++i) dev->SetRenderState(kStates[i], saved[i]);
+            dev->SetVertexShaderConstantF(6, oldC6, 1);
+            dev->SetPixelShaderConstantF(0, &constants[0][0], 4);
+            dev->SetVertexShader(clientVs);
+            dev->SetPixelShader(clientPs);
+        }
+
         void OnBatch(void*, const void* raw)
         {
             const Pending pending = s_pending;
@@ -488,7 +558,7 @@ namespace spellfx::render
 
                 for (const ActiveLook& active : s_stack.All())
                 {
-                    if (active.look.type == 101 || active.look.type == 11) continue;
+                    if (active.look.type == 101 || active.look.type == 11 || active.look.type == 9) continue;
                     if (active.unit != u.guid) continue;
                     if (active.look.parts && !(active.look.parts & batchPart)) continue;
                     const float strength = LookStack::Strength(active, now);
@@ -514,6 +584,8 @@ namespace spellfx::render
                 dev->SetVertexShader(oldVs);
                 dev->SetPixelShader(oldPs);
             }
+
+            if (!pending.dissolve) DrawOutlines(dev, a, unit->second, batchOf(unit->second, a.model), oldVs, oldPs);
 
             if (oldVs) oldVs->Release();
             if (oldPs) oldPs->Release();
@@ -550,6 +622,8 @@ namespace spellfx::render
         done = true;
         wxl::events::Subscribe(wxl::events::Event::OnHandItemAttached, &OnHandItem, nullptr);
     }
+
+    uint32_t Now() { return GetTickCount(); }
 
     uint32_t Add(uint64_t unit, const Look& look, bool once)
     {

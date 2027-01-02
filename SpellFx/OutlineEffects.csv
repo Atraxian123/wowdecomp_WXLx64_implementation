@@ -1,0 +1,3 @@
+# EffectType 9. Width in screen pixels.
+ID;Color;Width;Opacity;FadeIn;FadeOut;Duration;ApplicationPoint
+1;0x00FF80;2;1.0;0.3;0.3;1.5;0

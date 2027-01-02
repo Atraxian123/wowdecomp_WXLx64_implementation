@@ -9,6 +9,7 @@
 namespace spellfx
 {
     // Dissolve (11): fadeIn = time to go from cutStart to cutEnd, duration = hold, fadeOut = time back.
+    // Outline (9): `radius` is the width in pixels, `intensity` the opacity.
     // `type` is the KitEffects EffectType: 7 shadowy, 12 edge glow, 16 gradient, 101 model fade (ours, not a retail type).
     // Model fade: `intensity` is the opacity left, `bottom` the height ramp (0 = none).
     struct Look
@@ -20,6 +21,7 @@ namespace spellfx
         std::string texture;              // dissolve: the mask, whose alpha is compared with the cutoff
         int mapping = 0;                  // dissolve: 0 environment, 1 first UV set, 2 second UV set
         float cutStart = 0.0f, cutEnd = 1.0f, tileU = 1.0f, tileV = 1.0f;
+        float radius = 5.0f, spin = 0.0f; // decal: half width in yards, degrees per second
         float intensity = 1.0f;           // glow: brightness; others: opacity
         float power = 2.0f;               // glow and shadowy: how tightly the effect hugs the edges
         float bottom = 0.0f, top = 1.0f;  // gradient: heights in the model, 0 = feet, 1 = head
@@ -86,7 +88,7 @@ namespace spellfx
         return held ? held : PartOfAttachment(attach[item]);
     }
 
-    struct ActiveLook { uint32_t handle = 0; uint64_t unit = 0; Look look; uint32_t start = 0, stop = 0; bool stopping = false; };
+    struct ActiveLook { uint32_t handle = 0; uint64_t unit = 0; Look look; uint32_t start = 0, stop = 0; bool stopping = false; float position[3] = { 0, 0, 0 }; };
 
     // Every look keeps its own strength: looks add up, none takes another's share. Times are milliseconds.
     class LookStack
@@ -98,13 +100,19 @@ namespace spellfx
         {
             size_t count = 0;
             for (const ActiveLook& a : m_looks) if (a.unit == unit) ++count;
-            if (count >= kPerUnit) return 0;
+            if (count >= (unit ? kPerUnit : kPerUnit * 8)) return 0;    // unit 0: places share one list
 
             ActiveLook a;
             a.handle = ++m_next; a.unit = unit; a.look = look; a.start = now;
             if (once) { a.stopping = true; a.stop = now + Ms(look.fadeIn + look.duration); }
             m_looks.push_back(a);
             return a.handle;
+        }
+
+        void Place(uint32_t handle, const float* at)
+        {
+            for (ActiveLook& a : m_looks)
+                if (a.handle == handle) for (int i = 0; i < 3; ++i) a.position[i] = at[i];
         }
 
         // starts the fade out

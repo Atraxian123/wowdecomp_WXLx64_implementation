@@ -14,6 +14,32 @@
 
 namespace spellfx::render
 {
+    void* DecalTexture(const char* path)
+    {
+        struct Decal { CTexture* tex = nullptr; bool failed = false; };
+        static std::unordered_map<std::string, Decal> decals;
+
+        if (!path || !*path) return nullptr;
+        Decal& d = decals[path];
+        if (d.failed) return nullptr;
+
+        if (!d.tex) {
+            CGxTexFlags flags;
+            flags.m_filter = GxTex_LinearMipLinear;
+            flags.m_wrapU = 0;
+            flags.m_wrapV = 0;
+            d.tex = TextureCreate(path, flags, &GetGlobalStatusObj(), 0);
+
+            if (!d.tex) {
+                d.failed = true;
+                wxl::LogCat("SPELLFX", "decal texture '%s' could not be loaded", path);
+                return nullptr;
+            }
+        }
+
+        return TextureGetGxTex(d.tex, 0, nullptr);
+    }
+
     void* MaskTexture(const char* path)
     {
         struct Mask { CTexture* tex = nullptr; CGxTex* gx = nullptr; bool failed = false; };

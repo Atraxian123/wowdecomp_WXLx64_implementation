@@ -13,12 +13,19 @@
 namespace spellfx
 {
     struct SpellRow   { uint32_t visual = 0; int priority = 0; int weight = 1; uint32_t condition[3] = { 0, 0, 0 }; std::string pickMode; };
-    struct EventRow   { uint32_t start = 0, end = 0, target = 0, kit = 0; int missileSlot = -1; };
+    struct EventRow   { uint32_t start = 0, end = 0, target = 0, kit = 0; int missileSlot = -1; int startOffset = 0, endOffset = 0; };   // offsets in ms
     struct KitEffect  { uint32_t type = 0, ref = 0; int attachment = 19; float scale = 1.0f; };
     struct EffectName { std::string path; float scale = 1.0f; };
     struct Procedure  { uint32_t id = 0; int proc = -1; float param[4] = { 0, 0, 0, 0 }; };   // one CharProc slot of SpellVisualKit.dbc
+    // One line of Conditions.csv. Rows of an id with the same `group` must all hold; any one group is enough.
+    enum class Query : uint32_t { AuraStacks, HealthPct, Class, Race, Gender, Relation, Item, Spell, Unknown };
+    struct Condition  { Query query = Query::Unknown; bool onTarget = false, negate = false; long value1 = 0, value2 = 0; std::string compare; uint32_t group = 0; };
+    struct Emission   { uint32_t effectName = 0, sound = 0; float radius = 0.0f, scale = 1.0f; int interval = 250, count = 1, duration = 2000;
+                        std::string pattern; };                       // radius 0 = the spell's own
+    struct Barrage    { uint32_t effectName = 0, motion = 0, sound = 0; int count = 8, interval = 120, slot = 100;
+                        float spread = 3.0f, speed = 0.0f; int launch = -1, impact = 34; };
     struct MissileRow { int slot = 0; uint32_t effectName = 0, motion = 0, sound = 0; int impactAttachment = 34;
-                        int launchAttachment = -1; int followHeight = 0, followDropSpeed = 0, followApproach = 0, followFlags = 0; };
+                        int launchAttachment = -1; float speed = 0.0f; int followHeight = 0, followDropSpeed = 0, followApproach = 0, followFlags = 0; };
 
     struct Data
     {
@@ -29,6 +36,9 @@ namespace spellfx
         std::map<uint32_t, EffectName>              effectNames;  // by EffectNameID
         std::map<uint32_t, std::vector<MissileRow>> missiles;     // by MissileSetID
         std::map<uint32_t, Procedure>               procedures;   // by ProcedureID
+        std::map<uint32_t, Emission>                emissions;    // by ID
+        std::map<uint32_t, Barrage>                 barrages;     // by ID
+        std::map<uint32_t, std::vector<Condition>>  conditions;   // by ConditionID
         std::map<std::pair<uint32_t, uint32_t>, Look> looks;      // by (EffectType, ID)
     };
 
@@ -119,6 +129,9 @@ namespace spellfx
               EventRow r;
               r.start = c.Int(i, "StartEvent"); r.end = c.Int(i, "EndEvent"); r.target = c.Int(i, "Target");
               r.kit = c.Int(i, "KitID"); r.missileSlot = c.Int(i, "MissileSlot", -1);
+              r.startOffset = c.Int(i, "StartOffsetMs"); r.endOffset = c.Int(i, "EndOffsetMs");
+              if (r.startOffset < 0) r.startOffset = 0;        // an effect cannot start before its event is known
+              if (r.endOffset < 0) r.endOffset = 0;
               if (c.Int(i, "VisualID") && r.start && r.kit) d.events[c.Int(i, "VisualID")].push_back(r);
           } }
         { Csv c(read("KitEffects.csv"));
@@ -127,7 +140,7 @@ namespace spellfx
               KitEffect r;
               r.type = c.Int(i, "EffectType"); r.ref = c.Int(i, "Ref");
               r.attachment = c.Int(i, "Attachment", 19); r.scale = c.Float(i, "Scale", 1.0f);
-              if (c.Int(i, "KitID") && r.type && (r.ref || r.type == 6))     // animation 0 is Stand
+              if (c.Int(i, "KitID") && r.type && (r.ref || r.type == 6 || r.type == 10))     // animation 0 is Stand
                   d.kits[c.Int(i, "KitID")].push_back(r);
           } }
         { Csv c(read("EffectNames.csv"));
@@ -156,7 +169,26 @@ namespace spellfx
               r.param[2] = c.Float(i, "CharParamTwo", 0.0f);  r.param[3] = c.Float(i, "CharParamThree", 0.0f);
               if (r.id && r.proc >= 0) d.procedures[r.id] = r;
           } }
-        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" }, { 101, "ModelFadeEffects.csv" }, { 11, "DissolveEffects.csv" } };
+        { Csv c(read("Conditions.csv"));
+          for (size_t i = 0; i < c.Rows(); ++i)
+          {
+              static const char* const types[] = { "aura", "hp_pct", "class", "race", "gender", "relation", "item", "spell" };
+              static const char* const words[] = { "self", "party", "friend", "enemy" };
+              Condition r;
+              const std::string type = c.Text(i, "Type");
+              for (uint32_t t = 0; t < 8; ++t) if (type == types[t]) r.query = static_cast<Query>(t);
+              r.onTarget = c.Text(i, "Target") == "target";
+              r.value1 = static_cast<long>(c.Bits(i, "Value1")); r.value2 = c.Int(i, "Value2", 1);
+              if (r.query == Query::Relation)
+              {
+                  r.value1 = 0;
+                  for (int w = 0; w < 4; ++w) if (c.Text(i, "Value1") == words[w]) r.value1 = 1 << w;
+              }
+              r.compare = c.Text(i, "Compare");
+              r.negate = c.Int(i, "Negate") != 0; r.group = c.Int(i, "ElseGroup");
+              if (c.Int(i, "ConditionID")) d.conditions[c.Int(i, "ConditionID")].push_back(r);
+          } }
+        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" }, { 101, "ModelFadeEffects.csv" }, { 11, "DissolveEffects.csv" }, { 20, "DecalEffects.csv" }, { 9, "OutlineEffects.csv" } };
         for (const auto& kind : looks)
         {
             Csv c(read(kind.file));
@@ -188,9 +220,46 @@ namespace spellfx
                     l.tileU = c.Float(i, "TileU", 1.0f); l.tileV = c.Float(i, "TileV", 1.0f);
                     if (l.texture.empty()) continue;
                 }
+                if (kind.type == 20)
+                {
+                    l.texture = c.Text(i, "Texture");
+                    l.radius = c.Float(i, "Radius", 5.0f); l.spin = c.Float(i, "Spin", 0.0f);
+                    l.intensity = c.Float(i, "Opacity", 1.0f);
+                    if (l.texture.empty() || l.radius <= 0.0f) continue;
+                }
+                if (kind.type == 9)
+                {
+                    l.intensity = c.Float(i, "Opacity", 1.0f);
+                    l.radius = c.Float(i, "Width", 2.0f);
+                    if (l.radius <= 0.0f) continue;
+                }
                 if (c.Int(i, "ID")) d.looks[{ kind.type, static_cast<uint32_t>(c.Int(i, "ID")) }] = l;
             }
         }
+        { Csv c(read("EmissionEffects.csv"));
+          for (size_t i = 0; i < c.Rows(); ++i)
+          {
+              Emission r;
+              r.effectName = c.Int(i, "EffectNameID"); r.sound = c.Int(i, "SoundID");
+              r.radius = c.Float(i, "Radius", 0.0f); r.scale = c.Float(i, "Scale", 1.0f);
+              r.interval = c.Int(i, "IntervalMs", 250); r.count = c.Int(i, "Count", 1); r.duration = c.Int(i, "DurationMs", 2000);
+              r.pattern = c.Text(i, "Pattern");
+              if (r.interval < 50) r.interval = 50;               // bounds: every spawn is a model
+              if (r.count < 1) r.count = 1; else if (r.count > 10) r.count = 10;
+              if (c.Int(i, "ID") && r.effectName) d.emissions[c.Int(i, "ID")] = r;
+          } }
+        { Csv c(read("BarrageEffects.csv"));
+          for (size_t i = 0; i < c.Rows(); ++i)
+          {
+              Barrage r;
+              r.effectName = c.Int(i, "EffectNameID"); r.motion = c.Int(i, "MotionID"); r.sound = c.Int(i, "SoundID");
+              r.count = c.Int(i, "Count", 8); r.interval = c.Int(i, "IntervalMs", 120); r.slot = c.Int(i, "Slot", 100);
+              r.spread = c.Float(i, "Spread", 3.0f); r.speed = c.Float(i, "Speed", 0.0f);
+              r.launch = c.Int(i, "LaunchAttachment", -1); r.impact = c.Int(i, "ImpactAttachment", 34);
+              if (r.interval < 30) r.interval = 30;
+              if (r.count < 1) r.count = 1; else if (r.count > 50) r.count = 50;
+              if (c.Int(i, "ID") && r.effectName) d.barrages[c.Int(i, "ID")] = r;
+          } }
         return d;
     }
 }

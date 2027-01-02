@@ -1,0 +1,655 @@
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h
+@@ -27,6 +27,9 @@
+     struct LaunchMissile { MissileRow row; const char* modelPath; float scale; };
+     std::vector<LaunchMissile> MissilesFor(uint64_t caster, uint32_t spellId);
+ 
++    /// The ScreenEffect.dbc id an effect row is holding on the player's screen.
++    bool ScreenOverride(int32_t* screenEffectId);
++
+     void RuntimeDropUnit(uint64_t unit);
+     void RuntimeReset();
+ }
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDecals.cpp
+@@ -0,0 +1,61 @@
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDecals.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h"
++
++#include "Engine/Source/WXLApi/SpellAreaHost.h"
++
++#include <cstring>
++
++namespace spellfx::decals
++{
++    namespace
++    {
++        LookStack s_decals;
++    }
++
++    uint32_t Add(uint64_t unit, const float* position, const Look& look, bool once)
++    {
++        const uint32_t handle = s_decals.Add(unit, look, render::Now(), once);
++        if (handle && position) s_decals.Place(handle, position);
++        return handle;
++    }
++
++    void Remove(uint32_t handle) { s_decals.Remove(handle, render::Now()); }
++    void Clear() { s_decals.Clear(); }
++
++    void Render(uint32_t triFlags, uint32_t projectFlags)
++    {
++        const uint32_t now = render::Now();
++        s_decals.Expire(now);
++
++        for (const ActiveLook& active : s_decals.All()) {
++            const Look& look = active.look;
++            float position[3] = { active.position[0], active.position[1], active.position[2] };
++            float facing = 0.0f;
++
++            if (active.unit && !wxl::api::spellareahost::ObjectPose(active.unit, position, &facing)) continue;
++
++            const float alpha = look.intensity * LookStack::Strength(active, now);
++            void* texture = render::DecalTexture(look.texture.c_str());
++            if (!texture || alpha <= 0.0f) continue;
++
++            const float turn = look.spin * 3.14159265f / 180.0f * (static_cast<float>(now - active.start) / 1000.0f);
++
++            WxlSpellAreaDraw draw;
++            std::memset(&draw, 0, sizeof(draw));
++            draw.structSize = sizeof(draw);
++            draw.pos[0] = position[0];
++            draw.pos[1] = position[1];
++            draw.pos[2] = position[2];
++            draw.half = look.radius;
++            draw.facing = facing + turn;
++            draw.rotate = 1;
++            draw.r = static_cast<uint8_t>((look.colorA >> 16) & 0xFF);
++            draw.g = static_cast<uint8_t>((look.colorA >> 8) & 0xFF);
++            draw.b = static_cast<uint8_t>(look.colorA & 0xFF);
++            draw.a = static_cast<uint8_t>((alpha > 1.0f ? 1.0f : alpha) * 255.0f + 0.5f);
++            draw.triFlags = triFlags;
++            draw.projectFlags = projectFlags;
++            wxl::api::spellareahost::DrawTexture(&draw, texture);
++        }
++    }
++}
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxTexture.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxTexture.cpp
+@@ -14,6 +14,32 @@
+ 
+ namespace spellfx::render
+ {
++    void* DecalTexture(const char* path)
++    {
++        struct Decal { CTexture* tex = nullptr; bool failed = false; };
++        static std::unordered_map<std::string, Decal> decals;
++
++        if (!path || !*path) return nullptr;
++        Decal& d = decals[path];
++        if (d.failed) return nullptr;
++
++        if (!d.tex) {
++            CGxTexFlags flags;
++            flags.m_filter = GxTex_LinearMipLinear;
++            flags.m_wrapU = 0;
++            flags.m_wrapV = 0;
++            d.tex = TextureCreate(path, flags, &GetGlobalStatusObj(), 0);
++
++            if (!d.tex) {
++                d.failed = true;
++                wxl::LogCat("SPELLFX", "decal texture '%s' could not be loaded", path);
++                return nullptr;
++            }
++        }
++
++        return TextureGetGxTex(d.tex, 0, nullptr);
++    }
++
+     void* MaskTexture(const char* path)
+     {
+         struct Mask { CTexture* tex = nullptr; CGxTex* gx = nullptr; bool failed = false; };
+--- a/WoW/Source/Magic/MagicClient/SpellFx/README.md
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -32,12 +32,16 @@
+ | 7 | Shadowy | `ID` in `ShadowyEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ | 11 | Dissolve | `ID` in `DissolveEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ | 12 | Edge glow | `ID` in `EdgeGlowEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
++| 13 | Beam | `SpellChainEffects.dbc` ID | | with `EndEvent` 0, 13, 15 | not yet |
++| 10 | Unit sound | sound kind 0 to 13 | | yes | not yet |
++| 19 | Screen effect | `ScreenEffect.dbc` ID | | no, needs an end event | not yet |
++| 20 | Ground decal | `ID` in `DecalEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ | 16 | Gradient | `ID` in `GradientEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ | 101 | Model fade (ours) | `ID` in `ModelFadeEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+ 
+ Also added: replacement missiles (`Missiles.csv`) and suppression of the stock visual.
+ 
+-Not added: retail types 4, 8 to 10, 13, 14 and 17 to 20 (unit sounds, beams, decals and so on), conditions,
++Not added: retail types 4, 8, 9, 14, 17 and 18, conditions,
+ target type 5, start and end time offsets.
+ 
+ ### Building the client
+@@ -136,7 +140,7 @@
+ | Column | Meaning | Empty |
+ |---|---|---|
+ | `KitID` | the kit | required |
+-| `EffectType` | 1, 2, 3, 5, 6, 7, 11, 12, 16 or 101 | required |
++| `EffectType` | 1, 2, 3, 5, 6, 7, 10, 11, 12, 13, 16, 19, 20 or 101 | required |
+ | `Ref` | what the type points to, see "Effects added" | required (0 is valid for type 6: Stand) |
+ | `Attachment` | M2 attachment, type 2 only | 19 |
+ | `Scale` | multiplies the model's scale, type 2 only | 1.0 |
+@@ -257,6 +261,30 @@
+ * Needs a depth buffer with stencil; without one the log says so and nothing dissolves.
+ * While a part dissolves, a model fade (101) on it is ignored.
+ 
++#### DecalEffects.csv
++
++Effect type 20: a texture laid on the ground. With target 1, 2 or 4 it follows the unit; with target 3 it stays at the position.
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `ID` | your ID | required |
++| `Texture` | `.blp`, client path; give it a transparent border | required |
++| `Radius` | half its width, in yards | 5 |
++| `Color` | tint | white |
++| `Opacity` | 0 to 1 | 1.0 |
++| `Spin` | degrees per second | 0 |
++| `FadeIn`, `FadeOut`, `Duration` | seconds; `Duration` for a play-once row | 0.3, 0.3, 1.0 |
++
++#### Beams, unit sounds and screen effects
++
++These point into the client's own `.dbc` files, so they have no CSV.
++
++* **Beam (13):** one beam from the caster through the row's targets in order (target 2 or 4), or to the position (3).
++  Give a channel or aura beam its end event. A play-once beam lasts as the chain record says.
++* **Unit sound (10):** the sound of the unit's own creature or race. `Ref`: 0 exertion, 1 exertion critical, 2 injury,
++  3 injury critical, 4 stun, 5 stand, 7 wing flap, 8 alert, 9 crushing blow, 10 wing glide, 11 jump start, 12 jump end, 13 fall injury.
++* **Screen effect (19):** only when the row's target is you. Needs an end event. The newest one wins.
++
+ #### Conditions.csv
+ 
+ A placeholder. The planned columns are `ConditionID;Type;Unit;RefSpellID`; nothing reads the file yet.
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.cpp
+@@ -551,6 +551,8 @@
+         wxl::events::Subscribe(wxl::events::Event::OnHandItemAttached, &OnHandItem, nullptr);
+     }
+ 
++    uint32_t Now() { return GetTickCount(); }
++
+     uint32_t Add(uint64_t unit, const Look& look, bool once)
+     {
+         if (!s_subscribed)
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
+@@ -60,6 +60,25 @@
+         bool once = false;
+     };
+ 
++    struct BeamRequest
++    {
++        uint32_t spellId = 0;
++        uint64_t caster = 0;
++        std::vector<uint64_t> targets;     // the beam runs through them in order
++        bool toPosition = false;
++        float position[3] = { 0, 0, 0 };
++        uint32_t chainId = 0;              // SpellChainEffects.dbc
++        bool once = false;
++    };
++
++    struct DecalRequest
++    {
++        uint64_t unit = 0;                 // 0 = stays at `position`
++        float position[3] = { 0, 0, 0 };
++        Look look;
++        bool once = false;
++    };
++
+     class Backend
+     {
+     public:
+@@ -68,6 +87,10 @@
+         virtual uint32_t StartSound(const SoundRequest& request) = 0;
+         virtual uint32_t StartProcedure(const ProcedureRequest& request) = 0;
+         virtual uint32_t StartAnimation(const AnimationRequest& request) = 0;
++        virtual uint32_t StartBeam(const BeamRequest& request) = 0;
++        virtual void PlayUnitSound(uint64_t unit, uint32_t soundType) = 0;
++        virtual uint32_t StartScreen(uint64_t unit, uint32_t screenEffectId, bool once) = 0;
++        virtual uint32_t StartDecal(const DecalRequest& request) = 0;
+         virtual uint32_t StartLook(const LookRequest& request) = 0;
+         virtual void PlayShake(const ShakeRequest& request) = 0;   // ends by itself
+         virtual void Stop(uint32_t handle) = 0;
+@@ -233,11 +256,41 @@
+             const bool atPlace = row.target == 3 && c.hasPosition;
+             if (atPlace) units.assign(1, 0);
+ 
++            // a beam is one effect from the caster through all the row's targets
++            for (const KitEffect& e : kit->second)
++            {
++                if (e.type != 13 || !c.caster) continue;
++                BeamRequest b;
++                b.spellId = c.spellId; b.caster = c.caster; b.chainId = e.ref; b.once = once; b.toPosition = atPlace;
++                for (uint64_t u : units) if (u && u != c.caster) b.targets.push_back(u);
++                for (int i = 0; i < 3; ++i) b.position[i] = c.position[i];
++                if (!atPlace && b.targets.empty()) continue;
++                const uint32_t handle = m_backend.StartBeam(b);
++                if (handle && !once) m_active.push_back({ row.start, row.end, c.instance, c.caster, c.caster, c.spellId, handle });
++            }
++
+             for (uint64_t unit : units)
+                 for (const KitEffect& e : kit->second)
+                 {
+                     uint32_t handle = 0;
+-                    if (e.type == 1)
++                    if (e.type == 10)
++                    {
++                        if (unit) m_backend.PlayUnitSound(unit, e.ref);
++                    }
++                    else if (e.type == 19)
++                    {
++                        if (unit) handle = m_backend.StartScreen(unit, e.ref, once);
++                    }
++                    else if (e.type == 20)
++                    {
++                        auto found = m_data.looks.find({ e.type, e.ref });
++                        if (found == m_data.looks.end()) continue;
++                        DecalRequest q;
++                        q.unit = unit; q.look = found->second; q.once = once;
++                        for (int i = 0; i < 3; ++i) q.position[i] = c.position[i];
++                        handle = m_backend.StartDecal(q);
++                    }
++                    else if (e.type == 1)
+                     {
+                         auto found = m_data.procedures.find(e.ref);
+                         if (found == m_data.procedures.end() || !unit) continue;    // procedures act on a unit
+--- /dev/null
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDecals.h
+@@ -0,0 +1,13 @@
++// Spell FX: ground decals (effect type 20), drawn with the client's projected texture pass. Main thread only.
++#pragma once
++
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h"
++
++namespace spellfx::decals
++{
++    uint32_t Add(uint64_t unit, const float* position, const Look& look, bool once);   // unit 0 = stays at `position`
++    void Remove(uint32_t handle);
++    void Clear();
++    /// Called by the world render, with the flags it gives the spell areas.
++    void Render(uint32_t triFlags, uint32_t projectFlags);
++}
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxLooks.h
+@@ -20,6 +20,7 @@
+         std::string texture;              // dissolve: the mask, whose alpha is compared with the cutoff
+         int mapping = 0;                  // dissolve: 0 environment, 1 first UV set, 2 second UV set
+         float cutStart = 0.0f, cutEnd = 1.0f, tileU = 1.0f, tileV = 1.0f;
++        float radius = 5.0f, spin = 0.0f; // decal: half width in yards, degrees per second
+         float intensity = 1.0f;           // glow: brightness; others: opacity
+         float power = 2.0f;               // glow and shadowy: how tightly the effect hugs the edges
+         float bottom = 0.0f, top = 1.0f;  // gradient: heights in the model, 0 = feet, 1 = head
+@@ -86,7 +87,7 @@
+         return held ? held : PartOfAttachment(attach[item]);
+     }
+ 
+-    struct ActiveLook { uint32_t handle = 0; uint64_t unit = 0; Look look; uint32_t start = 0, stop = 0; bool stopping = false; };
++    struct ActiveLook { uint32_t handle = 0; uint64_t unit = 0; Look look; uint32_t start = 0, stop = 0; bool stopping = false; float position[3] = { 0, 0, 0 }; };
+ 
+     // Every look keeps its own strength: looks add up, none takes another's share. Times are milliseconds.
+     class LookStack
+@@ -98,7 +99,7 @@
+         {
+             size_t count = 0;
+             for (const ActiveLook& a : m_looks) if (a.unit == unit) ++count;
+-            if (count >= kPerUnit) return 0;
++            if (count >= (unit ? kPerUnit : kPerUnit * 8)) return 0;    // unit 0: places share one list
+ 
+             ActiveLook a;
+             a.handle = ++m_next; a.unit = unit; a.look = look; a.start = now;
+@@ -107,6 +108,12 @@
+             return a.handle;
+         }
+ 
++        void Place(uint32_t handle, const float* at)
++        {
++            for (ActiveLook& a : m_looks)
++                if (a.handle == handle) for (int i = 0; i < 3; ++i) a.position[i] = at[i];
++        }
++
+         // starts the fade out
+         void Remove(uint32_t handle, uint32_t now)
+         {
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
+@@ -1,6 +1,7 @@
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h"
+ #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDecals.h"
+ 
+ #include "Engine/Source/Model2/M2Model.h"
+ #include "Engine/Source/Storm/H/storm.h"
+@@ -16,6 +17,7 @@
+ #include "WoW/Source/Object/ObjectClient/Unit_C.h"
+ #include "WoW/Source/ObjectMgrClient/ObjectMgrClient.h"
+ #include "WoW/Source/SoundInterface/SoundInterface2.h"
++#include "WoW/Source/Ui/WorldFrame.h"
+ 
+ #include <cstdlib>
+ #include <cstring>
+@@ -47,6 +49,13 @@
+         // looks share the handle numbers of the backend: this bit tells them apart
+         constexpr uint32_t kLookHandle = 0x80000000u;
+ 
++        constexpr uint32_t kDecalHandle = 0x40000000u;
++        constexpr uint32_t kBeams = 256;
++
++        // held screen effects, oldest first; the newest wins
++        struct Screen { uint32_t handle; int32_t id; };
++        std::vector<Screen> s_screen;
++
+         // held animations, oldest first; the newest one of a unit wins
+         struct Held { uint32_t handle; uint64_t unit; uint32_t animationId; };
+         std::vector<Held> s_held;
+@@ -187,6 +196,66 @@
+                 return m_next;
+             }
+ 
++            // The client's chain lightning, owned by an effect with a kit of its own so it can be stopped alone.
++            uint32_t StartBeam(const BeamRequest& r) override
++            {
++                CGUnit_C* caster = FindUnit(r.caster);
++                if (!caster) return 0;
++
++                std::vector<WOWGUID> targets;
++                for (uint64_t guid : r.targets) {
++                    if (FindUnit(guid)) targets.push_back(WOWGUID{ guid });
++                }
++                if (targets.empty() && !r.toPosition) return 0;
++
++                uint32_t slot = m_nextBeam++ % kBeams;
++                for (uint32_t i = 0; i < kBeams && m_beamLive[slot]; ++i) slot = m_nextBeam++ % kBeams;
++
++                SpellVisualKitRec& kit = m_beamKits[slot];
++                memset(&kit, 0, sizeof(kit));
++                kit.m_id = kRecIdBase + static_cast<int32_t>(kRecs + slot);
++                for (int i = 0; i < 4; ++i) kit.m_charProc[i] = -1;
++
++                const C3Vector at(r.position[0], r.position[1], r.position[2]);
++                WOWGUID self{ r.caster };
++                CEffect* effect = new (SMemAlloc(sizeof(CEffect), __FILE__, __LINE__, 0)) CEffect();
++                effect->AddLightning(0, r.spellId, &kit, &self, 0);
++                SpellVisualsCreateChainLightning(caster, effect, r.chainId, !r.once, false, r.spellId, targets.data(), static_cast<uint32_t>(targets.size()),
++                                                 effect->m_lightning, 12, r.toPosition ? &at : nullptr, caster->m_lightningSequence);
++                effect->Release();
++
++                if (r.once) return 0;
++                m_beamLive[slot] = true;
++                m_beams[++m_next] = { r.caster, slot };
++                return m_next;
++            }
++
++            void PlayUnitSound(uint64_t guid, uint32_t soundType) override
++            {
++                CGUnit_C* unit = FindUnit(guid);
++                if (unit && soundType < NUM_UNITSOUNDTYPES) unit->PlayUnitSound(static_cast<UNITSOUNDTYPE>(soundType), 0);
++            }
++
++            uint32_t StartScreen(uint64_t unit, uint32_t id, bool once) override
++            {
++                if (unit != ClntObjMgrGetActivePlayer().m_guid) return 0;      // only your own screen
++
++                if (once) {
++                    wxl::LogCat("SPELLFX", "screen effect %u needs a row with an end event: not applied", id);
++                    return 0;
++                }
++
++                s_screen.push_back({ ++m_next, static_cast<int32_t>(id) });
++                CGWorldFrame::SetScreenEffect(static_cast<int32_t>(id));
++                return m_next;
++            }
++
++            uint32_t StartDecal(const DecalRequest& r) override
++            {
++                const uint32_t handle = decals::Add(r.unit, r.unit ? nullptr : r.position, r.look, r.once);
++                return handle && !r.once ? (handle | kDecalHandle) : 0;
++            }
++
+             uint32_t StartLook(const LookRequest& r) override
+             {
+                 const uint32_t handle = render::Add(r.unit, r.look, r.once);
+@@ -214,6 +283,27 @@
+                     return;
+                 }
+ 
++                if (handle & kDecalHandle) {
++                    decals::Remove(handle & ~kDecalHandle);
++                    return;
++                }
++
++                auto beam = m_beams.find(handle);
++                if (beam != m_beams.end()) {
++                    const uint32_t slot = beam->second.second;
++                    if (CGUnit_C* unit = FindUnit(beam->second.first)) CEffect::WxlDestroyByKit(unit, &m_beamKits[slot]);
++                    m_beamLive[slot] = false;
++                    m_beams.erase(beam);
++                    return;
++                }
++
++                for (auto s = s_screen.begin(); s != s_screen.end(); ++s) {
++                    if (s->handle != handle) continue;
++                    s_screen.erase(s);
++                    CGWorldFrame::UpdateScreenEffect();
++                    return;
++                }
++
+                 for (auto a = s_held.begin(); a != s_held.end(); ++a) {
+                     if (a->handle != handle) continue;
+                     const uint64_t guid = a->unit;
+@@ -269,6 +359,10 @@
+             uint32_t m_next = 0;
+             std::unordered_map<uint32_t, Playing> m_playing;
+             std::map<uint32_t, SpellVisualKitRec> m_procKits;
++            SpellVisualKitRec m_beamKits[kBeams] = {};
++            bool m_beamLive[kBeams] = {};
++            uint32_t m_nextBeam = 0;
++            std::map<uint32_t, std::pair<uint64_t, uint32_t>> m_beams;     // handle -> caster, kit slot
+             std::list<SE2SoundKitObject> m_held, m_oneShots;
+         };
+ 
+@@ -327,6 +421,13 @@
+         return d && SuppressStock(spellId) && d->Animates(spellId);
+     }
+ 
++    bool ScreenOverride(int32_t* screenEffectId)
++    {
++        if (s_screen.empty()) return false;
++        *screenEffectId = s_screen.back().id;
++        return true;
++    }
++
+     bool HeldAnimation(uint64_t unit, uint32_t* animationId)
+     {
+         for (size_t i = s_held.size(); i-- > 0;) {
+@@ -381,6 +482,7 @@
+     {
+         if (Dispatcher* d = Get()) d->Reset();
+         render::Clear();
++        decals::Clear();
+     }
+ 
+     namespace render
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
+@@ -127,7 +127,7 @@
+               KitEffect r;
+               r.type = c.Int(i, "EffectType"); r.ref = c.Int(i, "Ref");
+               r.attachment = c.Int(i, "Attachment", 19); r.scale = c.Float(i, "Scale", 1.0f);
+-              if (c.Int(i, "KitID") && r.type && (r.ref || r.type == 6))     // animation 0 is Stand
++              if (c.Int(i, "KitID") && r.type && (r.ref || r.type == 6 || r.type == 10))     // animation 0 is Stand
+                   d.kits[c.Int(i, "KitID")].push_back(r);
+           } }
+         { Csv c(read("EffectNames.csv"));
+@@ -156,7 +156,7 @@
+               r.param[2] = c.Float(i, "CharParamTwo", 0.0f);  r.param[3] = c.Float(i, "CharParamThree", 0.0f);
+               if (r.id && r.proc >= 0) d.procedures[r.id] = r;
+           } }
+-        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" }, { 101, "ModelFadeEffects.csv" }, { 11, "DissolveEffects.csv" } };
++        const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" }, { 101, "ModelFadeEffects.csv" }, { 11, "DissolveEffects.csv" }, { 20, "DecalEffects.csv" } };
+         for (const auto& kind : looks)
+         {
+             Csv c(read(kind.file));
+@@ -188,6 +188,13 @@
+                     l.tileU = c.Float(i, "TileU", 1.0f); l.tileV = c.Float(i, "TileV", 1.0f);
+                     if (l.texture.empty()) continue;
+                 }
++                if (kind.type == 20)
++                {
++                    l.texture = c.Text(i, "Texture");
++                    l.radius = c.Float(i, "Radius", 5.0f); l.spin = c.Float(i, "Spin", 0.0f);
++                    l.intensity = c.Float(i, "Opacity", 1.0f);
++                    if (l.texture.empty() || l.radius <= 0.0f) continue;
++                }
+                 if (c.Int(i, "ID")) d.looks[{ kind.type, static_cast<uint32_t>(c.Int(i, "ID")) }] = l;
+             }
+         }
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h
+@@ -18,6 +18,10 @@
+     const void* RootOf(const void* model);
+     /// The device texture of a client path, or null (SpellFxTexture.cpp).
+     void* MaskTexture(const char* path);
++    /// The client's texture of a path, clamped, for a ground decal; null until it can be loaded.
++    void* DecalTexture(const char* path);
++    /// The clock the looks and decals run on, in milliseconds.
++    uint32_t Now();
+     /// What a model is attached to; false when it is attached to nothing.
+     bool ModelLink(const void* model, const void** parent, uint32_t* attachId);
+ }
+--- a/WoW/Source/Ui/WorldFrame.cpp
++++ b/WoW/Source/Ui/WorldFrame.cpp
+@@ -1,3 +1,5 @@
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDecals.h"
++#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
+ #include "WorldFrame.h"
+ #include "Engine/Source/Base/ConvertUTF.h"
+ #include <cstring>
+@@ -1382,6 +1384,15 @@
+ // VERIFY: 256f3626 manual
+ // OFFSET: 0x004F88B0
+ void CGWorldFrame::UpdateScreenEffect() {
++    {   // SpellFx: a screen effect row holds the screen until it ends
++        int32_t held = 0;
++
++        if (spellfx::ScreenOverride(&held)) {
++            CGWorldFrame::SetScreenEffect(held);
++            return;
++        }
++    }
++
+     CGPlayer_C* player = static_cast<CGPlayer_C*>(ClntObjMgrObjectPtr(ClntObjMgrGetActivePlayer(), TYPEMASK_PLAYER, __FILE__, __LINE__));
+ 
+     if (player) {
+@@ -1768,6 +1779,7 @@
+     }
+ 
+     wxl::api::spellareahost::Render(0x200122, 5); // WXL: ground areas of spells being cast, channeled or lying on the ground (off unless [SpellArea] Enabled=1)
++    spellfx::decals::Render(0x200122, 5); // SpellFx ground decals
+ 
+     GxuSortDrawList(GxuCat_0, GxuSort_VtxStream, *World::GetCamPos());
+     GxuFlushDrawList(GxuCat_0, *World::GetCamPos());
+@@ -1792,6 +1804,7 @@
+     }
+ 
+     wxl::api::spellareahost::Render(0x20000, 4); // WXL: the same areas over liquids (no doodads: they were drawn above)
++    spellfx::decals::Render(0x20000, 4); // SpellFx ground decals
+ 
+     SpellVisualsTick();
+     SpellVisualsRender();
+--- a/Tools/WxlModuleTest/spellfx_hub_test.cpp
++++ b/Tools/WxlModuleTest/spellfx_hub_test.cpp
+@@ -12,11 +12,15 @@
+ 
+ struct Fake : Backend
+ {
+-    uint32_t next = 0, models = 0, sounds = 0, stops = 0, procs = 0, anims = 0, shakes = 0, looks = 0;
++    uint32_t next = 0, models = 0, sounds = 0, stops = 0, procs = 0, anims = 0, shakes = 0, looks = 0, beams = 0, unitSounds = 0, screens = 0, decals = 0, beamTargets = 0;
+     uint32_t StartModel(const ModelRequest& r) override { ++models; return r.once ? 0 : ++next; }
+     uint32_t StartSound(const SoundRequest& r) override { ++sounds; return r.once ? 0 : ++next; }
+     uint32_t StartProcedure(const ProcedureRequest& r) override { ++procs; return r.once ? 0 : ++next; }
+     uint32_t StartAnimation(const AnimationRequest& r) override { ++anims; return r.once ? 0 : ++next; }
++    uint32_t StartBeam(const BeamRequest& r) override { ++beams; beamTargets = static_cast<uint32_t>(r.targets.size()); return r.once ? 0 : ++next; }
++    void PlayUnitSound(uint64_t, uint32_t) override { ++unitSounds; }
++    uint32_t StartScreen(uint64_t, uint32_t, bool once) override { ++screens; return once ? 0 : ++next; }
++    uint32_t StartDecal(const DecalRequest& r) override { ++decals; return r.once ? 0 : ++next; }
+     uint32_t StartLook(const LookRequest& r) override { ++looks; return r.once ? 0 : ++next; }
+     void PlayShake(const ShakeRequest&) override { ++shakes; }
+     void Stop(uint32_t) override { ++stops; }
+@@ -67,11 +71,20 @@
+     d3.OnEvent(Event::PrecastEnd, start);
+     assert(f3.stops == 1);
+ 
+-    assert(data.looks.size() == 7 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
++    assert(data.looks.size() == 8 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
+     data.kits[1000] = { { 12, 1, 19, 1.0f }, { 7, 1, 19, 1.0f }, { 16, 1, 19, 1.0f } };
+     Fake f4; Dispatcher d4(data, f4);
+     d4.OnEvent(Event::PrecastStart, start);
+     assert(f4.looks == 3 && d4.ActiveCount() == 3);
++
++    data.kits[1000] = { { 13, 5, 19, 1.0f }, { 10, 0, 19, 1.0f }, { 19, 1, 19, 1.0f }, { 20, 1, 19, 1.0f } };
++    data.events[500] = { { 11, 12, 2, 1000, -1 } };
++    Fake f5; Dispatcher d5(data, f5);
++    d5.OnEvent(Event::ChannelStart, start);
++    assert(f5.beams == 1 && f5.beamTargets == 1 && f5.unitSounds == 1 && f5.screens == 1 && f5.decals == 1);
++    assert(d5.ActiveCount() == 3);
++    d5.OnEvent(Event::ChannelEnd, start);
++    assert(f5.stops == 3);
+ }
+ 
+ // which part of a mounted character a model belongs to
+--- /dev/null
++++ b/SpellFx/DecalEffects.csv
+@@ -0,0 +1,3 @@
++# EffectType 20: a texture on the ground. Replace the placeholder with a .blp that has a transparent border.
++ID;Texture;Radius;Color;Opacity;Spin;FadeIn;FadeOut;Duration
++1;Textures\PLACEHOLDER_Decal.blp;6;0xFFC040;0.8;30;0.3;0.5;3.0
+--- a/Engine/Source/WXLApi/SpellAreaHost.cpp
++++ b/Engine/Source/WXLApi/SpellAreaHost.cpp
+@@ -18,6 +18,7 @@
+     int      ObjectPose(uint64_t, float*, float*) { return 0; }
+     void*    CreateTexture(const uint32_t*, uint32_t, const char*) { return nullptr; }
+     void     Draw(const WxlSpellAreaDraw*) {}
++    void     DrawTexture(const WxlSpellAreaDraw*, void*) {}
+     void     SetRenderer(WxlSpellAreaRenderFn, void*) {}
+     uint32_t CastEvents(uint64_t, WxlSpellAreaCastEvent*, uint32_t) { return 0; }
+     int      Triggers(uint32_t, WxlSpellAreaTriggers*) { return 0; }
+@@ -368,10 +369,15 @@
+ 
+     void Draw(const WxlSpellAreaDraw* d)
+     {
+-        if (!d || d->structSize < offsetof(WxlSpellAreaDraw, projectFlags) + sizeof(d->projectFlags) || !d->texture || !(d->half > 0.0f)) return;
++        if (!d || d->structSize < offsetof(WxlSpellAreaDraw, projectFlags) + sizeof(d->projectFlags) || !d->texture) return;
+         auto* entry = static_cast<TexEntry*>(d->texture);
+-        CGxTex* texture = entry->tex ? TextureGetGxTex(entry->tex, 0, nullptr) : nullptr;
+-        if (!texture) return;
++        DrawTexture(d, entry->tex ? TextureGetGxTex(entry->tex, 0, nullptr) : nullptr);
++    }
++
++    void DrawTexture(const WxlSpellAreaDraw* d, void* gxTexture)
++    {
++        CGxTex* texture = static_cast<CGxTex*>(gxTexture);
++        if (!d || !texture || !(d->half > 0.0f)) return;
+ 
+         CImVector color;
+         color.b = d->b;
+--- a/Engine/Source/WXLApi/SpellAreaHost.h
++++ b/Engine/Source/WXLApi/SpellAreaHost.h
+@@ -14,6 +14,8 @@
+ 
+ namespace wxl::api::spellareahost
+ {
++    /// As Draw, with a loaded CGxTex* instead of d->texture (SpellFx ground decals).
++    void     DrawTexture(const WxlSpellAreaDraw* d, void* gxTexture);
+     uint32_t DynamicObjects(WxlSpellAreaDynObject* out, uint32_t max);
+     uint32_t Casters(WxlSpellAreaCaster* out, uint32_t max);
+     int      Effects(uint32_t spellId, uint64_t casterGuid, WxlSpellAreaEffects* out);

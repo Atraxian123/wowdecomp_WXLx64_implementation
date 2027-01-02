@@ -1,0 +1,3 @@
+# EffectType 17. Speed is needed for spells without flight time.
+ID;EffectNameID;Count;IntervalMs;Spread;Speed;MotionID;SoundID;LaunchAttachment;ImpactAttachment;Slot
+1;2;10;100;4;25;0;;;34;100

@@ -1,12 +1,14 @@
 #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
 #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h"
 #include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRender.h"
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDecals.h"
 
 #include "Engine/Source/Model2/M2Model.h"
 #include "Engine/Source/Storm/H/storm.h"
 #include "Engine/Source/WXL/Ini.h"
 #include "Engine/Source/WXL/Log.h"
 #include "WoW/Source/DB/DBClient/DBClient.h"
+#include "WoW/Source/DB/Rec/SpellRadiusRec.h"
 #include "WoW/Source/DB/Rec/SpellRec.h"
 #include "WoW/Source/DB/Rec/SpellVisualEffectNameRec.h"
 #include "WoW/Source/DB/Rec/SpellVisualKitRec.h"
@@ -14,8 +16,13 @@
 #include "WoW/Source/Object/ObjectClient/Effect_C.h"
 #include "WoW/Source/Object/ObjectClient/Object_C.h"
 #include "WoW/Source/Object/ObjectClient/Unit_C.h"
+#include "WoW/Source/Object/ObjectClient/AuraData.h"
+#include "WoW/Source/Object/ObjectClient/Player_C.h"
+#include "WoW/Source/Object/ObjectClient/VisibleItem_C.h"
+#include "WoW/Source/Ui/GameUI.h"
 #include "WoW/Source/ObjectMgrClient/ObjectMgrClient.h"
 #include "WoW/Source/SoundInterface/SoundInterface2.h"
+#include "WoW/Source/Ui/WorldFrame.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -46,6 +53,13 @@ namespace spellfx
 
         // looks share the handle numbers of the backend: this bit tells them apart
         constexpr uint32_t kLookHandle = 0x80000000u;
+
+        constexpr uint32_t kDecalHandle = 0x40000000u;
+        constexpr uint32_t kBeams = 256;
+
+        // held screen effects, oldest first; the newest wins
+        struct Screen { uint32_t handle; int32_t id; };
+        std::vector<Screen> s_screen;
 
         // held animations, oldest first; the newest one of a unit wins
         struct Held { uint32_t handle; uint64_t unit; uint32_t animationId; };
@@ -187,6 +201,66 @@ namespace spellfx
                 return m_next;
             }
 
+            // The client's chain lightning, owned by an effect with a kit of its own so it can be stopped alone.
+            uint32_t StartBeam(const BeamRequest& r) override
+            {
+                CGUnit_C* caster = FindUnit(r.caster);
+                if (!caster) return 0;
+
+                std::vector<WOWGUID> targets;
+                for (uint64_t guid : r.targets) {
+                    if (FindUnit(guid)) targets.push_back(WOWGUID{ guid });
+                }
+                if (targets.empty() && !r.toPosition) return 0;
+
+                uint32_t slot = m_nextBeam++ % kBeams;
+                for (uint32_t i = 0; i < kBeams && m_beamLive[slot]; ++i) slot = m_nextBeam++ % kBeams;
+
+                SpellVisualKitRec& kit = m_beamKits[slot];
+                memset(&kit, 0, sizeof(kit));
+                kit.m_id = kRecIdBase + static_cast<int32_t>(kRecs + slot);
+                for (int i = 0; i < 4; ++i) kit.m_charProc[i] = -1;
+
+                const C3Vector at(r.position[0], r.position[1], r.position[2]);
+                WOWGUID self{ r.caster };
+                CEffect* effect = new (SMemAlloc(sizeof(CEffect), __FILE__, __LINE__, 0)) CEffect();
+                effect->AddLightning(0, r.spellId, &kit, &self, 0);
+                SpellVisualsCreateChainLightning(caster, effect, r.chainId, !r.once, false, r.spellId, targets.data(), static_cast<uint32_t>(targets.size()),
+                                                 effect->m_lightning, 12, r.toPosition ? &at : nullptr, caster->m_lightningSequence);
+                effect->Release();
+
+                if (r.once) return 0;
+                m_beamLive[slot] = true;
+                m_beams[++m_next] = { r.caster, slot };
+                return m_next;
+            }
+
+            void PlayUnitSound(uint64_t guid, uint32_t soundType) override
+            {
+                CGUnit_C* unit = FindUnit(guid);
+                if (unit && soundType < NUM_UNITSOUNDTYPES) unit->PlayUnitSound(static_cast<UNITSOUNDTYPE>(soundType), 0);
+            }
+
+            uint32_t StartScreen(uint64_t unit, uint32_t id, bool once) override
+            {
+                if (unit != ClntObjMgrGetActivePlayer().m_guid) return 0;      // only your own screen
+
+                if (once) {
+                    wxl::LogCat("SPELLFX", "screen effect %u needs a row with an end event: not applied", id);
+                    return 0;
+                }
+
+                s_screen.push_back({ ++m_next, static_cast<int32_t>(id) });
+                CGWorldFrame::SetScreenEffect(static_cast<int32_t>(id));
+                return m_next;
+            }
+
+            uint32_t StartDecal(const DecalRequest& r) override
+            {
+                const uint32_t handle = decals::Add(r.unit, r.unit ? nullptr : r.position, r.look, r.once);
+                return handle && !r.once ? (handle | kDecalHandle) : 0;
+            }
+
             uint32_t StartLook(const LookRequest& r) override
             {
                 const uint32_t handle = render::Add(r.unit, r.look, r.once);
@@ -211,6 +285,27 @@ namespace spellfx
             {
                 if (handle & kLookHandle) {
                     render::Remove(handle & ~kLookHandle);
+                    return;
+                }
+
+                if (handle & kDecalHandle) {
+                    decals::Remove(handle & ~kDecalHandle);
+                    return;
+                }
+
+                auto beam = m_beams.find(handle);
+                if (beam != m_beams.end()) {
+                    const uint32_t slot = beam->second.second;
+                    if (CGUnit_C* unit = FindUnit(beam->second.first)) CEffect::WxlDestroyByKit(unit, &m_beamKits[slot]);
+                    m_beamLive[slot] = false;
+                    m_beams.erase(beam);
+                    return;
+                }
+
+                for (auto s = s_screen.begin(); s != s_screen.end(); ++s) {
+                    if (s->handle != handle) continue;
+                    s_screen.erase(s);
+                    CGWorldFrame::UpdateScreenEffect();
                     return;
                 }
 
@@ -261,6 +356,107 @@ namespace spellfx
             }
 
             uint32_t Random() override { return static_cast<uint32_t>(rand()); }
+            uint32_t Now() override { return render::Now(); }
+
+            bool Position(uint64_t guid, float (&out)[3]) override
+            {
+                CGObject_C* object = ClntObjMgrObjectPtr(WOWGUID{ guid }, TYPEMASK_OBJECT, __FILE__, __LINE__);
+                if (!object) return false;
+                const C3Vector at = object->GetPosition();
+                out[0] = at.x;
+                out[1] = at.y;
+                out[2] = at.z;
+                return true;
+            }
+
+            float SpellRadius(uint32_t spellId) override
+            {
+                SpellRec spell;
+                memset(&spell, 0, sizeof(spell));
+                if (!g_spellDB.GetRecord(static_cast<int32_t>(spellId), &spell)) return 0.0f;
+
+                float largest = 0.0f;
+                for (int i = 0; i < 3; ++i) {
+                    if (!spell.m_effectRadiusIndex[i]) continue;
+                    const SpellRadiusRec* radius = g_spellRadiusDB.GetRecord(spell.m_effectRadiusIndex[i]);
+                    if (radius && radius->m_radius > largest) largest = radius->m_radius;
+                }
+                return largest;
+            }
+
+            void FireMissile(uint64_t casterGuid, uint32_t spellId, uint64_t target, const float* destination, const MissileRow& row,
+                             const char* modelPath, float scale) override
+            {
+                CGUnit_C* caster = FindUnit(casterGuid);
+                if (!caster || (!destination && !FindUnit(target))) return;
+
+                C3Vector to(0.0f, 0.0f, 0.0f);
+                if (destination) to = C3Vector(destination[0], destination[1], destination[2]);
+
+                caster->WxlCreateSpellFxMissile(WOWGUID{ target }, destination ? &to : nullptr, WOWGUID{ 0 }, 0, static_cast<int32_t>(spellId), 1, 1, 0,
+                                                modelPath, scale, row);
+                caster->ReleaseMissiles();
+            }
+
+            bool Ask(Query query, uint64_t guid, long argument, long& answer) override
+            {
+                CGUnit_C* unit = FindUnit(guid);
+                if (!unit || !unit->m_unit) return false;
+                const uint64_t self = ClntObjMgrGetActivePlayer().m_guid;
+
+                switch (query) {
+                    case Query::AuraStacks:
+                        answer = 0;
+                        for (uint32_t i = 0; i < unit->GetAuraCount(); ++i) {
+                            const AuraData* aura = unit->GetAura(i);
+                            if (aura && aura->m_spellId == argument) {
+                                const long stacks = aura->m_stackCount > 1 ? aura->m_stackCount : 1;
+                                if (stacks > answer) answer = stacks;
+                            }
+                        }
+                        return true;
+
+                    case Query::HealthPct:
+                        if (!unit->m_unit->m_unitFieldMaxhealth) return false;
+                        answer = static_cast<long>(100.0 * unit->m_unit->m_unitFieldHealth / unit->m_unit->m_unitFieldMaxhealth);
+                        return true;
+
+                    case Query::Race:   answer = unit->m_unit->m_unitFieldBytes0[0]; return true;
+                    case Query::Class:  answer = unit->m_unit->m_unitFieldBytes0[1]; return true;
+                    case Query::Gender: answer = unit->m_unit->m_unitFieldBytes0[2]; return true;
+
+                    case Query::Relation: {     // to you: 1 self, 2 party or raid, 4 friend, 8 enemy
+                        CGUnit_C* player = FindUnit(self);
+                        if (!player) return false;
+                        const WOWGUID id{ guid };
+                        if (guid == self) { answer = 1 | 4; return true; }
+                        answer = (CGGameUI::IsPartyMember(id) || CGGameUI::IsRaidMemberOrPet(id)) ? 2 : 0;
+                        const int reaction = static_cast<int>(player->UnitReaction(unit));
+                        if (reaction >= static_cast<int>(UNIT_REACTION_FRIENDLY)) answer |= 4;
+                        if (reaction <= static_cast<int>(UNIT_REACTION_UNFRIENDLY)) answer |= 8;
+                        return true;
+                    }
+
+                    case Query::Item: {         // what a player is seen wearing
+                        CGPlayer_C* player = static_cast<CGPlayer_C*>(ClntObjMgrObjectPtr(WOWGUID{ guid }, TYPEMASK_PLAYER, __FILE__, __LINE__));
+                        if (!player) return false;
+                        answer = 0;
+                        for (int32_t slot = 0; slot < 19; ++slot) {
+                            const VisibleItem_C* item = player->GetVisibleItem(slot);
+                            if (item && item->m_itemId == argument) answer = 1;
+                        }
+                        return true;
+                    }
+
+                    case Query::Spell:          // the client only knows your own spells
+                        if (guid != self) return false;
+                        answer = unit->IsSpellKnown(static_cast<int32_t>(argument)) ? 1 : 0;
+                        return true;
+
+                    default:
+                        return false;
+                }
+            }
 
         private:
             SpellVisualEffectNameRec m_recs[kRecs] = {};
@@ -269,6 +465,10 @@ namespace spellfx
             uint32_t m_next = 0;
             std::unordered_map<uint32_t, Playing> m_playing;
             std::map<uint32_t, SpellVisualKitRec> m_procKits;
+            SpellVisualKitRec m_beamKits[kBeams] = {};
+            bool m_beamLive[kBeams] = {};
+            uint32_t m_nextBeam = 0;
+            std::map<uint32_t, std::pair<uint64_t, uint32_t>> m_beams;     // handle -> caster, kit slot
             std::list<SE2SoundKitObject> m_held, m_oneShots;
         };
 
@@ -315,16 +515,40 @@ namespace spellfx
         hub.Subscribe(&OnHubEvent, nullptr);
     }
 
-    bool SuppressStock(uint32_t spellId)
+    bool SuppressStock(uint32_t spellId, uint64_t caster)
     {
         Dispatcher* d = Get();
-        return d && d->Handles(spellId) && wxl::ini::GetBool("SpellFx", "SuppressStock", true);
+        return d && d->Handles(spellId, caster) && wxl::ini::GetBool("SpellFx", "SuppressStock", true);
     }
 
-    bool OwnsAnimations(uint32_t spellId)
+    bool OwnsAnimations(uint32_t spellId, uint64_t caster)
     {
         Dispatcher* d = Get();
-        return d && SuppressStock(spellId) && d->Animates(spellId);
+        return d && SuppressStock(spellId, caster) && d->Animates(spellId, caster);
+    }
+
+    void Decide(uint64_t caster, uint32_t spellId, uint64_t target)
+    {
+        if (Dispatcher* d = Get()) d->Decide(caster, spellId, target);
+    }
+
+    void Tick()
+    {
+        static uint32_t last = 0;
+        Dispatcher* d = Get();
+        if (!d) return;
+        d->Advance();                     // offsets: every frame
+        const uint32_t now = render::Now();
+        if (now - last < 150) return;     // conditions: a few times a second
+        last = now;
+        d->Tick();
+    }
+
+    bool ScreenOverride(int32_t* screenEffectId)
+    {
+        if (s_screen.empty()) return false;
+        *screenEffectId = s_screen.back().id;
+        return true;
     }
 
     bool HeldAnimation(uint64_t unit, uint32_t* animationId)
@@ -367,7 +591,7 @@ namespace spellfx
     {
         std::vector<LaunchMissile> out;
         Dispatcher* d = Get();
-        if (!d || !d->Handles(spellId)) return out;
+        if (!d || !d->Handles(spellId, caster)) return out;
 
         for (const MissileRow& row : d->Missiles(caster, spellId)) {
             if (const EffectName* name = d->FindEffectName(row.effectName)) out.push_back({ row, name->path.c_str(), name->scale });
@@ -381,6 +605,7 @@ namespace spellfx
     {
         if (Dispatcher* d = Get()) d->Reset();
         render::Clear();
+        decals::Clear();
     }
 
     namespace render

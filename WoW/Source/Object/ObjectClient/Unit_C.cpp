@@ -2523,7 +2523,7 @@ int32_t CGUnit_C::GetSpellVisualKitAnim(uint32_t* anim, uint32_t* kitFlags) {
 
     const SpellVisualRec* visual = GetSpellVisual(&spellRec);
 
-    if (!visual || spellfx::OwnsAnimations(spellRec.m_id)) {   // SpellFx: its own rows animate the unit
+    if (!visual || spellfx::OwnsAnimations(spellRec.m_id, this->m_obj->m_guid.m_guid)) {   // SpellFx: its own rows animate the unit
         return 0;
     }
 
@@ -19008,6 +19008,13 @@ void CGUnit_C::WxlCreateSpellFxMissile(const WOWGUID& target, const C3Vector* de
         return;
     }
 
+    // a barrage of a spell without flight time brings its own speed
+    const float speed = row.speed > 0.0f ? row.speed : spell.m_speed;
+
+    if (speed <= 0.0f) {
+        return;
+    }
+
     CM2Model* model = World::s_m2Scene->CreateModel(modelPath, 0x40);
 
     if (!model) {
@@ -19023,8 +19030,8 @@ void CGUnit_C::WxlCreateSpellFxMissile(const WOWGUID& target, const C3Vector* de
     missile->m_targetGuid = dest ? WOWGUID{ 0 } : target;
     missile->m_spellID = spell.m_id;
     missile->m_castID = castCount;
-    missile->m_speed = spell.m_speed;
-    missile->m_baseSpeed = spell.m_speed;
+    missile->m_speed = speed;
+    missile->m_baseSpeed = speed;
     missile->m_hitResult = missReason;
     missile->m_missReason = reflectResult;
     missile->m_soundKitID = static_cast<int32_t>(row.sound);

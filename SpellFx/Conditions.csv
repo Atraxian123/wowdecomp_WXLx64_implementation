@@ -1,2 +1,3 @@
-# Placeholder: not read yet.
-ConditionID;Type;Unit;RefSpellID
+# Rows with the same ConditionID and ElseGroup are AND; different ElseGroups are OR. Types: aura, hp_pct, class, race, gender, relation, item, spell.
+ConditionID;Type;Target;Value1;Value2;Compare;Negate;ElseGroup
+#1;aura;caster;90051;3;>=;0;0

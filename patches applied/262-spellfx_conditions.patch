@@ -1,0 +1,668 @@
+--- a/WoW/Source/Object/ObjectClient/Unit_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Unit_C.cpp
+@@ -2523,7 +2523,7 @@
+ 
+     const SpellVisualRec* visual = GetSpellVisual(&spellRec);
+ 
+-    if (!visual || spellfx::OwnsAnimations(spellRec.m_id)) {   // SpellFx: its own rows animate the unit
++    if (!visual || spellfx::OwnsAnimations(spellRec.m_id, this->m_obj->m_guid.m_guid)) {   // SpellFx: its own rows animate the unit
+         return 0;
+     }
+ 
+--- a/WoW/Source/Object/ObjectClient/DynamicObject_C.cpp
++++ b/WoW/Source/Object/ObjectClient/DynamicObject_C.cpp
+@@ -258,7 +258,7 @@
+         return nullptr;
+     }
+ 
+-    if (spellfx::SuppressStock(spell->m_id)) {   // SpellFx
++    if (spellfx::SuppressStock(spell->m_id, this->m_dynamicObject->m_caster.m_guid)) {   // SpellFx
+         return nullptr;
+     }
+ 
+@@ -359,7 +359,7 @@
+         return;
+     }
+ 
+-    if (spellfx::SuppressStock(spell.m_id)) {   // SpellFx
++    if (spellfx::SuppressStock(spell.m_id, this->m_dynamicObject->m_caster.m_guid)) {   // SpellFx
+         return;
+     }
+ 
+--- a/WoW/Source/Object/ObjectClient/Object_C.cpp
++++ b/WoW/Source/Object/ObjectClient/Object_C.cpp
+@@ -1554,8 +1554,10 @@
+     PlaySpellVisuaKitData data = wxlData;
+ 
+     // SpellFx: a suppressed spell keeps only the animations of its stock kits
+-    if (data.m_spellRec && data.m_impactVisualKit && spellfx::SuppressStock(data.m_spellRec->m_id)) {
+-        data.m_impactVisualKit = const_cast<SpellVisualKitRec*>(spellfx::StripKit(data.m_impactVisualKit, spellfx::OwnsAnimations(data.m_spellRec->m_id)));
++    const uint64_t wxlCaster = data.m_someGUID.m_guid ? data.m_someGUID.m_guid : this->m_obj->m_guid.m_guid;
++
++    if (data.m_spellRec && data.m_impactVisualKit && spellfx::SuppressStock(data.m_spellRec->m_id, wxlCaster)) {
++        data.m_impactVisualKit = const_cast<SpellVisualKitRec*>(spellfx::StripKit(data.m_impactVisualKit, spellfx::OwnsAnimations(data.m_spellRec->m_id, wxlCaster)));
+     }
+ 
+     uint32_t flags = 0;
+--- a/WoW/Source/Magic/MagicClient/Spell_C.cpp
++++ b/WoW/Source/Magic/MagicClient/Spell_C.cpp
+@@ -981,6 +981,10 @@
+ // VERIFY: 98e97d79 manual
+ // OFFSET: 0x00805330
+ void StartSpellCastVisuals(CGUnit_C* unit, PendingSpellCast* cast, const SpellRec* spell, int32_t castTime, bool hidden) {
++    if (unit && cast && !hidden) {   // SpellFx: choose the visual before any stock kit asks whether it is suppressed
++        spellfx::Decide(unit->m_obj->m_guid.m_guid, cast->m_data.m_spellId, cast->m_data.m_objectTarget.m_guid);
++    }
++
+     if (!unit) {
+         return;
+     }
+@@ -2372,7 +2376,7 @@
+                 if (this->m_data.m_castFlags & 0x20000) {
+                     CMissile::AdjustAllMissileTrajectoryDurations(this->m_data.m_castCount, delay);
+                 }
+-            } else if (!spellfx::SuppressStock(spell.m_id)) {   // SpellFx: no stock missile for a suppressed spell
++            } else if (!spellfx::SuppressStock(spell.m_id, caster.m_guid)) {   // SpellFx: no stock missile for a suppressed spell
+                 if (spell.m_attributesExD & 0x40000) {
+                     LaunchMissileVisual(hits, misses, unit, &spell, visual, ammoDisplayId, ammoInventoryType, &this->m_data, missReasons, reflectResults, delay);
+ 
+@@ -9435,7 +9439,7 @@
+ // VERIFY: f73e5797 manual
+ // OFFSET: 0x008022D0
+ void Spell_C_PlayDestLocVisualsWithoutCaster(NotifyDestLocSpellCastData* data) {
+-    if (spellfx::SuppressStock(data->m_spellId)) {   // SpellFx
++    if (spellfx::SuppressStock(data->m_spellId, data->m_caster.m_guid)) {   // SpellFx
+         return;
+     }
+ 
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h
+@@ -12,13 +12,19 @@
+     void AttachRuntime(Hub& hub);
+ 
+     /// True when the stock visual of this spell must not be drawn ([SpellFx] SuppressStock, and the spell is in Spells.csv).
+-    bool SuppressStock(uint32_t spellId);
++    bool SuppressStock(uint32_t spellId, uint64_t caster);
+ 
+     /// The kit with its models, sound, shake and procedures removed, and its animations when asked.
+     const SpellVisualKitRec* StripKit(const SpellVisualKitRec* kit, bool dropAnimations);
+ 
+     /// True when the spell is suppressed and has its own animation rows.
+-    bool OwnsAnimations(uint32_t spellId);
++    bool OwnsAnimations(uint32_t spellId, uint64_t caster);
++
++    /// Chooses the visual of a cast before the client draws its precast.
++    void Decide(uint64_t caster, uint32_t spellId, uint64_t target);
++
++    /// Once a frame: re-checks the conditions of lasting effects, a few times a second.
++    void Tick();
+ 
+     /// The animation an effect row is holding on this unit.
+     bool HeldAnimation(uint64_t unit, uint32_t* animationId);
+--- a/WoW/Source/Magic/MagicClient/SpellFx/README.md
++++ b/WoW/Source/Magic/MagicClient/SpellFx/README.md
+@@ -41,8 +41,7 @@
+ 
+ Also added: replacement missiles (`Missiles.csv`) and suppression of the stock visual.
+ 
+-Not added: retail types 4, 8, 9, 14, 17 and 18, conditions,
+-target type 5, start and end time offsets.
++Not added: retail types 4, 8, 9, 14, 17 and 18, target type 5, start and end time offsets.
+ 
+ ### Building the client
+ 
+@@ -92,7 +91,7 @@
+ | `EffectNames.csv` | `EffectNameID;ModelPath;Scale` |
+ | `Missiles.csv` | `MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment;LaunchAttachment;FollowHeight;FollowDropSpeed;FollowApproach;FollowFlags` |
+ | `SpellVisualProcedures.csv` | `ProcedureID;CharProc;CharParamZero;CharParamOne;CharParamTwo;CharParamThree` |
+-| `Conditions.csv` | placeholder, not read |
++| `Conditions.csv` | `ConditionID;Type;Target;Value1;Value2;Compare;Negate;ElseGroup` |
+ 
+ ### The files, one by one
+ 
+@@ -108,7 +107,7 @@
+ | `VisualID` | your visual, used by `Visuals.csv` and `Events.csv` | required |
+ | `Priority` | the highest one wins | 0 |
+ | `Weight` | share of a `random` pick between equal priorities | 1 |
+-| `ConditionID1` to `3` | rows of `Conditions.csv`; all must hold. Not written yet: any non-zero value disables the row | 0 |
++| `ConditionID1` to `3` | rows of `Conditions.csv`; all must hold | 0 |
+ | `PickMode` | `random` or `alternate`; read from the first of the tied rows | random |
+ 
+ #### Visuals.csv
+@@ -287,7 +286,35 @@
+ 
+ #### Conditions.csv
+ 
+-A placeholder. The planned columns are `ConditionID;Type;Unit;RefSpellID`; nothing reads the file yet.
++Rows of one `ConditionID` with the same `ElseGroup` must all hold; any one group is enough. A `Spells.csv` row needs all of its
++three condition IDs (0 = none).
++
++| Column | Meaning | Empty |
++|---|---|---|
++| `ConditionID` | your ID | required |
++| `Type` | see below | required |
++| `Target` | `caster` or `target` (for an aura visual the target is its holder) | `caster` |
++| `Value1`, `Value2` | what is tested, see below | |
++| `Compare` | `>=`, `<=`, `>`, `<`, `=` for `aura` and `hp_pct` | `>=` |
++| `Negate` | 1 inverts the test | 0 |
++| `ElseGroup` | OR group | 0 |
++
++| Type | `Value1` | `Value2` | True when |
++|---|---|---|---|
++| `aura` | spell ID | stack count (1) | the unit's stacks compare true; no aura counts as 0 |
++| `hp_pct` | percent | | health compares true |
++| `class` | class mask | | the unit's class is in the mask |
++| `race` | race mask | | the unit's race is in the mask |
++| `gender` | 0 male, 1 female | | |
++| `relation` | `self`, `party`, `friend` or `enemy` | | the unit is that to you (`party` includes raid; you are also `friend`) |
++| `item` | item entry | | a player is seen wearing it |
++| `spell` | spell ID | | you know it (your own casts only) |
++
++* A fact the client cannot know fails the row, with or without `Negate`.
++* A listed spell with no passing row keeps its stock visual.
++* The visual is chosen once per cast. Effects that last (aura, area, channel, zone) are re-checked about 7 times a second and
++  swapped when another row wins, which replays that moment's rows.
++* A stock aura visual already drawn is not removed if a condition starts passing later.
+ 
+ ### Events, targets and attachments
+ 
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxDispatcher.h
+@@ -95,6 +95,8 @@
+         virtual void PlayShake(const ShakeRequest& request) = 0;   // ends by itself
+         virtual void Stop(uint32_t handle) = 0;
+         virtual uint32_t Random() = 0;
++        /// A fact about a unit for the conditions; false = this client cannot know it.
++        virtual bool Ask(Query query, uint64_t unit, long argument, long& answer) = 0;
+     };
+ 
+     class Dispatcher
+@@ -102,15 +104,50 @@
+     public:
+         Dispatcher(Data data, Backend& backend) : m_data(std::move(data)), m_backend(backend) {}
+ 
+-        // The spell has at least one row whose conditions hold: it is ours to draw.
+-        bool Handles(uint32_t spellId) const { return !Eligible(spellId).empty(); }
++        // The spell is listed and, for this caster, some row's conditions hold: it is ours to draw.
++        bool Handles(uint32_t spellId, uint64_t caster = 0)
++        {
++            if (!m_data.spells.count(spellId)) return false;
++            auto it = m_choice.find({ caster, spellId });
++            return it != m_choice.end() ? it->second != 0 : !Eligible(spellId, caster, 0).empty();
++        }
+ 
+-        // Some row of the spell's visuals plays an animation: the stock animations then give way.
+-        bool Animates(uint32_t spellId) const
++        // Called before the client draws the precast: the visual is chosen here, with the cast's target.
++        void Decide(uint64_t caster, uint32_t spellId, uint64_t target)
+         {
+-            for (const SpellRow* spell : Eligible(spellId))
++            if (!m_data.spells.count(spellId)) return;
++            const CastKey key{ caster, spellId };
++            Choose(key, target);
++            m_pending[key] = true;
++        }
++
++        // Conditions can change while an effect lasts (stacks, health): swap those whose visual is no longer right.
++        void Tick()
++        {
++            for (auto& kv : m_lasting)
+             {
+-                auto rows = m_data.events.find(spell->visual);
++                Lasting& l = kv.second;
++                const uint32_t visual = Keep(l.visual, l.context.spellId, l.context.caster, l.context.target);
++                if (visual == l.visual) continue;
++                for (size_t i = m_active.size(); i-- > 0;)
++                    if (m_active[i].instance == l.context.instance && m_active[i].start == static_cast<uint32_t>(l.event)) Remove(i);
++                l.visual = visual;
++                m_choice[{ l.context.caster, l.context.spellId }] = visual;
++                Run(visual, l.event, l.context);
++            }
++        }
++
++        // Some row of the chosen visual plays an animation: the stock animations then give way.
++        bool Animates(uint32_t spellId, uint64_t caster = 0)
++        {
++            std::vector<uint32_t> visuals;
++            auto chosen = m_choice.find({ caster, spellId });
++            if (chosen != m_choice.end()) visuals.push_back(chosen->second);
++            else for (const SpellRow* r : Eligible(spellId, caster, 0)) visuals.push_back(r->visual);
++
++            for (uint32_t visual : visuals)
++            {
++                auto rows = m_data.events.find(visual);
+                 if (rows == m_data.events.end()) continue;
+                 for (const EventRow& row : rows->second)
+                 {
+@@ -142,35 +179,46 @@
+         void OnEvent(Event event, const Context& c)
+         {
+             StopFor(event, c);
+-            if (!Handles(c.spellId)) return;
++            const uint32_t number = static_cast<uint32_t>(event);
++            if (number == 8 || number == 10 || number == 12 || number == 17) m_lasting.erase(c.instance);
++            if (!m_data.spells.count(c.spellId)) return;
+             const CastKey key{ c.caster, c.spellId };
++            const uint64_t target = (event == Event::Cast && c.hitCount) ? c.hits[0] : c.target;
++            const bool lasting = number == 7 || number == 9 || number == 11 || number == 16;
+ 
+-            // one choice per cast: taken at the precast, or at the cast when there was no precast
+-            if (event == Event::PrecastStart) { Choose(key); m_pending[key] = true; }
++            // one choice per cast: taken before the precast, or at the cast when there was no precast
++            if (event == Event::PrecastStart) { if (!m_pending[key]) Choose(key, target); m_pending[key] = true; }
+             else if (event == Event::PrecastEnd && c.reason != EndReason::Finished) m_pending[key] = false;
+-            else if (event == Event::Cast) { if (!m_pending[key]) Choose(key); m_pending[key] = false; }
++            else if (event == Event::Cast) { if (!m_pending[key]) Choose(key, target); m_pending[key] = false; }
++            else if (lasting)      // a lasting effect keeps the cast's choice while it still holds
++            {
++                auto it = m_choice.find(key);
++                m_choice[key] = Keep(it == m_choice.end() ? 0 : it->second, c.spellId, c.caster, c.target);
++            }
+ 
+-            auto rows = m_data.events.find(Chosen(c.caster, c.spellId));
+-            if (rows == m_data.events.end()) return;
+-            for (const EventRow& row : rows->second)
++            const uint32_t visual = Chosen(c.caster, c.spellId);
++            if (lasting)
+             {
+-                if (row.start != static_cast<uint32_t>(event)) continue;
+-                const bool fromMissile = event == Event::TravelStart || event == Event::TravelEnd || event == Event::Impact;
+-                if (fromMissile && row.missileSlot >= 0 && row.missileSlot != c.missileSlot) continue;
+-                Start(row, event, c);
++                Lasting l{ event, c, visual };
++                l.context.hits = l.context.misses = nullptr;
++                l.context.hitCount = l.context.missCount = 0;
++                m_lasting[c.instance] = l;
+             }
++            Run(visual, event, c);
+         }
+ 
+         void DropUnit(uint64_t unit)
+         {
+             for (size_t i = m_active.size(); i-- > 0;)
+                 if (m_active[i].unit == unit) Remove(i);
++            for (auto it = m_lasting.begin(); it != m_lasting.end();)
++                if (it->second.context.caster == unit || it->second.context.target == unit) it = m_lasting.erase(it); else ++it;
+         }
+ 
+         void Reset()
+         {
+             while (!m_active.empty()) Remove(m_active.size() - 1);
+-            m_choice.clear(); m_pending.clear(); m_turn.clear();
++            m_choice.clear(); m_pending.clear(); m_turn.clear(); m_lasting.clear();
+         }
+ 
+         size_t ActiveCount() const { return m_active.size(); }
+@@ -179,28 +227,99 @@
+         using CastKey = std::pair<uint64_t, uint32_t>;
+         struct Active { uint32_t start, end; uint64_t instance, caster, unit; uint32_t spellId, handle; };
+ 
+-        // Conditions are placeholders: a row that names any condition is never met yet.
+-        static bool Met(const SpellRow& r) { return !r.condition[0] && !r.condition[1] && !r.condition[2]; }
++        struct Lasting { Event event; Context context; uint32_t visual; };
++
++        static bool Compare(long a, const std::string& how, long b)
++        {
++            if (how == "=" || how == "==") return a == b;
++            if (how == ">") return a > b;
++            if (how == "<") return a < b;
++            if (how == "<=") return a <= b;
++            return a >= b;
++        }
++
++        // One line. A fact that cannot be known fails, negated or not: the default visual is then used.
++        bool Passes(const Condition& r, uint64_t caster, uint64_t target)
++        {
++            const uint64_t unit = r.onTarget ? target : caster;
++            long answer = 0;
++            const long argument = (r.query == Query::AuraStacks || r.query == Query::Item || r.query == Query::Spell) ? r.value1 : 0;
++            if (r.query == Query::Unknown || !unit || !m_backend.Ask(r.query, unit, argument, answer)) return false;
++
++            bool yes = false;
++            switch (r.query)
++            {
++                case Query::AuraStacks: yes = Compare(answer, r.compare, r.value2); break;
++                case Query::HealthPct:  yes = Compare(answer, r.compare, r.value1); break;
++                case Query::Class:
++                case Query::Race:       yes = answer > 0 && (r.value1 & (1L << (answer - 1))) != 0; break;     // a mask, as AzerothCore's
++                case Query::Gender:     yes = answer == r.value1; break;
++                case Query::Relation:   yes = (answer & r.value1) != 0; break;
++                default:                yes = answer != 0; break;
++            }
++            return yes != r.negate;
++        }
++
++        bool Holds(uint32_t id, uint64_t caster, uint64_t target)
++        {
++            if (!id) return true;
++            auto it = m_data.conditions.find(id);
++            if (it == m_data.conditions.end()) return false;
++            std::map<uint32_t, bool> groups;
++            for (const Condition& r : it->second)
++            {
++                auto g = groups.insert({ r.group, true }).first;
++                if (g->second) g->second = Passes(r, caster, target);
++            }
++            for (const auto& g : groups) if (g.second) return true;
++            return false;
++        }
+ 
+         // the met rows of the highest priority
+-        std::vector<const SpellRow*> Eligible(uint32_t spellId) const
++        std::vector<const SpellRow*> Eligible(uint32_t spellId, uint64_t caster, uint64_t target)
+         {
+             std::vector<const SpellRow*> out;
+             auto it = m_data.spells.find(spellId);
+             if (it == m_data.spells.end()) return out;
+             for (const SpellRow& r : it->second)
+             {
+-                if (!Met(r) || (!out.empty() && r.priority < out[0]->priority)) continue;
++                if (!out.empty() && r.priority < out[0]->priority) continue;
++                if (!Holds(r.condition[0], caster, target) || !Holds(r.condition[1], caster, target) || !Holds(r.condition[2], caster, target)) continue;
+                 if (!out.empty() && r.priority > out[0]->priority) out.clear();
+                 out.push_back(&r);
+             }
+             return out;
+         }
+ 
+-        void Choose(const CastKey& key)
++        // `current` while it is still among the best rows, else a new pick (0 = none: stock)
++        uint32_t Keep(uint32_t current, uint32_t spellId, uint64_t caster, uint64_t target)
++        {
++            const auto rows = Eligible(spellId, caster, target);
++            for (const SpellRow* r : rows) if (r->visual == current) return current;
++            return rows.empty() ? 0 : Pick({ caster, spellId }, rows);
++        }
++
++        void Run(uint32_t visual, Event event, const Context& c)
++        {
++            auto rows = m_data.events.find(visual);
++            if (rows == m_data.events.end()) return;
++            for (const EventRow& row : rows->second)
++            {
++                if (row.start != static_cast<uint32_t>(event)) continue;
++                const bool fromMissile = event == Event::TravelStart || event == Event::TravelEnd || event == Event::Impact;
++                if (fromMissile && row.missileSlot >= 0 && row.missileSlot != c.missileSlot) continue;
++                Start(row, event, c);
++            }
++        }
++
++        void Choose(const CastKey& key, uint64_t target)
++        {
++            const auto rows = Eligible(key.second, key.first, target);
++            m_choice[key] = rows.empty() ? 0 : Pick(key, rows);
++        }
++
++        uint32_t Pick(const CastKey& key, const std::vector<const SpellRow*>& rows)
+         {
+-            const auto rows = Eligible(key.second);
+-            if (rows.empty()) return;
+             const SpellRow* pick = rows[0];
+             if (rows.size() > 1 && pick->pickMode == "alternate")
+                 pick = rows[m_turn[key]++ % rows.size()];
+@@ -219,13 +338,13 @@
+                     }
+                 }
+             }
+-            m_choice[key] = pick->visual;
++            return pick->visual;
+         }
+ 
+         uint32_t Chosen(uint64_t caster, uint32_t spellId)
+         {
+             const CastKey key{ caster, spellId };
+-            if (!m_choice.count(key)) Choose(key);
++            if (!m_choice.count(key)) Choose(key, 0);
+             auto it = m_choice.find(key);
+             return it == m_choice.end() ? 0 : it->second;
+         }
+@@ -368,5 +487,6 @@
+         std::map<CastKey, uint32_t> m_choice;
+         std::map<CastKey, bool> m_pending;
+         std::map<CastKey, uint32_t> m_turn;
++        std::map<uint64_t, Lasting> m_lasting;      // by hub instance
+     };
+ }
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.cpp
+@@ -15,6 +15,10 @@
+ #include "WoW/Source/Object/ObjectClient/Effect_C.h"
+ #include "WoW/Source/Object/ObjectClient/Object_C.h"
+ #include "WoW/Source/Object/ObjectClient/Unit_C.h"
++#include "WoW/Source/Object/ObjectClient/AuraData.h"
++#include "WoW/Source/Object/ObjectClient/Player_C.h"
++#include "WoW/Source/Object/ObjectClient/VisibleItem_C.h"
++#include "WoW/Source/Ui/GameUI.h"
+ #include "WoW/Source/ObjectMgrClient/ObjectMgrClient.h"
+ #include "WoW/Source/SoundInterface/SoundInterface2.h"
+ #include "WoW/Source/Ui/WorldFrame.h"
+@@ -352,6 +356,66 @@
+ 
+             uint32_t Random() override { return static_cast<uint32_t>(rand()); }
+ 
++            bool Ask(Query query, uint64_t guid, long argument, long& answer) override
++            {
++                CGUnit_C* unit = FindUnit(guid);
++                if (!unit || !unit->m_unit) return false;
++                const uint64_t self = ClntObjMgrGetActivePlayer().m_guid;
++
++                switch (query) {
++                    case Query::AuraStacks:
++                        answer = 0;
++                        for (uint32_t i = 0; i < unit->GetAuraCount(); ++i) {
++                            const AuraData* aura = unit->GetAura(i);
++                            if (aura && aura->m_spellId == argument) {
++                                const long stacks = aura->m_stackCount > 1 ? aura->m_stackCount : 1;
++                                if (stacks > answer) answer = stacks;
++                            }
++                        }
++                        return true;
++
++                    case Query::HealthPct:
++                        if (!unit->m_unit->m_unitFieldMaxhealth) return false;
++                        answer = static_cast<long>(100.0 * unit->m_unit->m_unitFieldHealth / unit->m_unit->m_unitFieldMaxhealth);
++                        return true;
++
++                    case Query::Race:   answer = unit->m_unit->m_unitFieldBytes0[0]; return true;
++                    case Query::Class:  answer = unit->m_unit->m_unitFieldBytes0[1]; return true;
++                    case Query::Gender: answer = unit->m_unit->m_unitFieldBytes0[2]; return true;
++
++                    case Query::Relation: {     // to you: 1 self, 2 party or raid, 4 friend, 8 enemy
++                        CGUnit_C* player = FindUnit(self);
++                        if (!player) return false;
++                        const WOWGUID id{ guid };
++                        if (guid == self) { answer = 1 | 4; return true; }
++                        answer = (CGGameUI::IsPartyMember(id) || CGGameUI::IsRaidMemberOrPet(id)) ? 2 : 0;
++                        const int reaction = static_cast<int>(player->UnitReaction(unit));
++                        if (reaction >= static_cast<int>(UNIT_REACTION_FRIENDLY)) answer |= 4;
++                        if (reaction <= static_cast<int>(UNIT_REACTION_UNFRIENDLY)) answer |= 8;
++                        return true;
++                    }
++
++                    case Query::Item: {         // what a player is seen wearing
++                        CGPlayer_C* player = static_cast<CGPlayer_C*>(ClntObjMgrObjectPtr(WOWGUID{ guid }, TYPEMASK_PLAYER, __FILE__, __LINE__));
++                        if (!player) return false;
++                        answer = 0;
++                        for (int32_t slot = 0; slot < 19; ++slot) {
++                            const VisibleItem_C* item = player->GetVisibleItem(slot);
++                            if (item && item->m_itemId == argument) answer = 1;
++                        }
++                        return true;
++                    }
++
++                    case Query::Spell:          // the client only knows your own spells
++                        if (guid != self) return false;
++                        answer = unit->IsSpellKnown(static_cast<int32_t>(argument)) ? 1 : 0;
++                        return true;
++
++                    default:
++                        return false;
++                }
++            }
++
+         private:
+             SpellVisualEffectNameRec m_recs[kRecs] = {};
+             bool m_live[kRecs] = {};
+@@ -409,16 +473,30 @@
+         hub.Subscribe(&OnHubEvent, nullptr);
+     }
+ 
+-    bool SuppressStock(uint32_t spellId)
++    bool SuppressStock(uint32_t spellId, uint64_t caster)
+     {
+         Dispatcher* d = Get();
+-        return d && d->Handles(spellId) && wxl::ini::GetBool("SpellFx", "SuppressStock", true);
++        return d && d->Handles(spellId, caster) && wxl::ini::GetBool("SpellFx", "SuppressStock", true);
+     }
+ 
+-    bool OwnsAnimations(uint32_t spellId)
++    bool OwnsAnimations(uint32_t spellId, uint64_t caster)
+     {
+         Dispatcher* d = Get();
+-        return d && SuppressStock(spellId) && d->Animates(spellId);
++        return d && SuppressStock(spellId, caster) && d->Animates(spellId, caster);
++    }
++
++    void Decide(uint64_t caster, uint32_t spellId, uint64_t target)
++    {
++        if (Dispatcher* d = Get()) d->Decide(caster, spellId, target);
++    }
++
++    void Tick()
++    {
++        static uint32_t last = 0;
++        const uint32_t now = render::Now();
++        if (now - last < 150) return;
++        last = now;
++        if (Dispatcher* d = Get()) d->Tick();
+     }
+ 
+     bool ScreenOverride(int32_t* screenEffectId)
+@@ -468,7 +546,7 @@
+     {
+         std::vector<LaunchMissile> out;
+         Dispatcher* d = Get();
+-        if (!d || !d->Handles(spellId)) return out;
++        if (!d || !d->Handles(spellId, caster)) return out;
+ 
+         for (const MissileRow& row : d->Missiles(caster, spellId)) {
+             if (const EffectName* name = d->FindEffectName(row.effectName)) out.push_back({ row, name->path.c_str(), name->scale });
+--- a/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
++++ b/WoW/Source/Magic/MagicClient/SpellFx/SpellFxData.h
+@@ -17,6 +17,9 @@
+     struct KitEffect  { uint32_t type = 0, ref = 0; int attachment = 19; float scale = 1.0f; };
+     struct EffectName { std::string path; float scale = 1.0f; };
+     struct Procedure  { uint32_t id = 0; int proc = -1; float param[4] = { 0, 0, 0, 0 }; };   // one CharProc slot of SpellVisualKit.dbc
++    // One line of Conditions.csv. Rows of an id with the same `group` must all hold; any one group is enough.
++    enum class Query : uint32_t { AuraStacks, HealthPct, Class, Race, Gender, Relation, Item, Spell, Unknown };
++    struct Condition  { Query query = Query::Unknown; bool onTarget = false, negate = false; long value1 = 0, value2 = 0; std::string compare; uint32_t group = 0; };
+     struct MissileRow { int slot = 0; uint32_t effectName = 0, motion = 0, sound = 0; int impactAttachment = 34;
+                         int launchAttachment = -1; int followHeight = 0, followDropSpeed = 0, followApproach = 0, followFlags = 0; };
+ 
+@@ -29,6 +32,7 @@
+         std::map<uint32_t, EffectName>              effectNames;  // by EffectNameID
+         std::map<uint32_t, std::vector<MissileRow>> missiles;     // by MissileSetID
+         std::map<uint32_t, Procedure>               procedures;   // by ProcedureID
++        std::map<uint32_t, std::vector<Condition>>  conditions;   // by ConditionID
+         std::map<std::pair<uint32_t, uint32_t>, Look> looks;      // by (EffectType, ID)
+     };
+ 
+@@ -156,6 +160,25 @@
+               r.param[2] = c.Float(i, "CharParamTwo", 0.0f);  r.param[3] = c.Float(i, "CharParamThree", 0.0f);
+               if (r.id && r.proc >= 0) d.procedures[r.id] = r;
+           } }
++        { Csv c(read("Conditions.csv"));
++          for (size_t i = 0; i < c.Rows(); ++i)
++          {
++              static const char* const types[] = { "aura", "hp_pct", "class", "race", "gender", "relation", "item", "spell" };
++              static const char* const words[] = { "self", "party", "friend", "enemy" };
++              Condition r;
++              const std::string type = c.Text(i, "Type");
++              for (uint32_t t = 0; t < 8; ++t) if (type == types[t]) r.query = static_cast<Query>(t);
++              r.onTarget = c.Text(i, "Target") == "target";
++              r.value1 = static_cast<long>(c.Bits(i, "Value1")); r.value2 = c.Int(i, "Value2", 1);
++              if (r.query == Query::Relation)
++              {
++                  r.value1 = 0;
++                  for (int w = 0; w < 4; ++w) if (c.Text(i, "Value1") == words[w]) r.value1 = 1 << w;
++              }
++              r.compare = c.Text(i, "Compare");
++              r.negate = c.Int(i, "Negate") != 0; r.group = c.Int(i, "ElseGroup");
++              if (c.Int(i, "ConditionID")) d.conditions[c.Int(i, "ConditionID")].push_back(r);
++          } }
+         const struct { uint32_t type; const char* file; } looks[] = { { 7, "ShadowyEffects.csv" }, { 12, "EdgeGlowEffects.csv" }, { 16, "GradientEffects.csv" }, { 101, "ModelFadeEffects.csv" }, { 11, "DissolveEffects.csv" }, { 20, "DecalEffects.csv" } };
+         for (const auto& kind : looks)
+         {
+--- a/WoW/Source/Ui/WorldFrame.cpp
++++ b/WoW/Source/Ui/WorldFrame.cpp
+@@ -1807,6 +1807,7 @@
+     spellfx::decals::Render(0x20000, 4); // SpellFx ground decals
+ 
+     SpellVisualsTick();
++    spellfx::Tick(); // SpellFx: conditions of lasting effects
+     SpellVisualsRender();
+     CGUnit_C::RenderMissileTrajectoryTargetingTexture();
+     this->ClearTrackedObjects();
+--- a/Tools/WxlModuleTest/spellfx_hub_test.cpp
++++ b/Tools/WxlModuleTest/spellfx_hub_test.cpp
+@@ -25,6 +25,14 @@
+     void PlayShake(const ShakeRequest&) override { ++shakes; }
+     void Stop(uint32_t) override { ++stops; }
+     uint32_t Random() override { return 0; }
++    long stacks = 0, relation = 8; bool knows = false;
++    bool Ask(Query q, uint64_t, long, long& a) override
++    {
++        if (q == Query::AuraStacks) { a = stacks; return true; }
++        if (q == Query::Relation) { a = relation; return true; }
++        if (q == Query::Spell) { a = 1; return knows; }
++        return false;
++    }
+ };
+ 
+ // the shipped placeholder tables, with their commented spell row switched on
+@@ -144,8 +152,37 @@
+     assert(s.ModelFade(7, part::Mount, 10).strength == 0.0f && s.ModelFade(8, part::Body, 10).strength == 0.0f);
+ }
+ 
++// conditions: tiers by stacks, OR groups, unknown facts, and swapping while an aura lasts
++static void TestConditions()
++{
++    Data data = LoadData([](const char* name) -> std::string {
++        const std::string n = name;
++        if (n == "Conditions.csv") return "ConditionID;Type;Target;Value1;Value2;Compare;Negate;ElseGroup\n"
++            "1;aura;caster;90051;1;>=;0;0\n2;aura;caster;90051;3;>=;0;0\n"
++            "3;spell;caster;5;;;1;0\n4;relation;target;friend;;;0;1\n4;relation;target;enemy;;;0;2\n";
++        if (n == "Spells.csv") return "SpellID;VisualID;Priority;ConditionID1\n50;1;1;1\n50;3;3;2\n60;6;0;3\n70;7;0;4\n";
++        if (n == "Events.csv") return "VisualID;StartEvent;EndEvent;Target;KitID\n1;7;8;2;1\n3;7;8;2;3\n";
++        if (n == "KitEffects.csv") return "KitID;EffectType;Ref\n1;5;11\n3;5;13\n3;5;14\n";
++        return "";
++    });
++    Fake f; Dispatcher d(data, f);
++    assert(!d.Handles(50, 7));                          // no row passes: stock
++    Context c; c.spellId = 50; c.caster = 7; c.target = 7; c.instance = 1;
++    f.stacks = 0; d.OnEvent(Event::AuraStart, c); assert(d.ActiveCount() == 0);
++    f.stacks = 1; d.Tick(); assert(d.ActiveCount() == 1 && d.Handles(50, 7));
++    d.Tick(); assert(f.sounds == 1);                    // unchanged: nothing restarts
++    f.stacks = 3; d.Tick(); assert(d.ActiveCount() == 2 && f.stops == 1);
++    d.OnEvent(Event::AuraEnd, c); assert(d.ActiveCount() == 0);
++    d.Tick(); assert(d.ActiveCount() == 0);
++    assert(!d.Handles(60, 7));                          // unknowable, even though negated
++    f.knows = true; assert(!d.Handles(60, 7));          // known, and the negation fails it
++    d.Decide(7, 70, 9); assert(d.Handles(70, 7));       // second ElseGroup: enemy
++    f.relation = 2; d.Decide(7, 70, 9); assert(!d.Handles(70, 7));
++}
++
+ int main()
+ {
++    TestConditions();
+     TestLooks();
+     TestParts();
+     TestDispatcher();
+--- a/SpellFx/Conditions.csv
++++ b/SpellFx/Conditions.csv
+@@ -1,2 +1,3 @@
+-# Placeholder: not read yet.
+-ConditionID;Type;Unit;RefSpellID
++# Rows with the same ConditionID and ElseGroup are AND; different ElseGroups are OR. Types: aura, hp_pct, class, race, gender, relation, item, spell.
++ConditionID;Type;Target;Value1;Value2;Compare;Negate;ElseGroup
++#1;aura;caster;90051;3;>=;0;0

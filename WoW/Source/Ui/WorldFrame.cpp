@@ -1,3 +1,5 @@
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxDecals.h"
+#include "WoW/Source/Magic/MagicClient/SpellFx/SpellFxRuntime.h"
 #include "WorldFrame.h"
 #include "Engine/Source/Base/ConvertUTF.h"
 #include <cstring>
@@ -1382,6 +1384,15 @@ int32_t CGWorldFrame::Update(const void* data, void* param) {
 // VERIFY: 256f3626 manual
 // OFFSET: 0x004F88B0
 void CGWorldFrame::UpdateScreenEffect() {
+    {   // SpellFx: a screen effect row holds the screen until it ends
+        int32_t held = 0;
+
+        if (spellfx::ScreenOverride(&held)) {
+            CGWorldFrame::SetScreenEffect(held);
+            return;
+        }
+    }
+
     CGPlayer_C* player = static_cast<CGPlayer_C*>(ClntObjMgrObjectPtr(ClntObjMgrGetActivePlayer(), TYPEMASK_PLAYER, __FILE__, __LINE__));
 
     if (player) {
@@ -1768,6 +1779,7 @@ void CGWorldFrame::OnWorldRender() {
     }
 
     wxl::api::spellareahost::Render(0x200122, 5); // WXL: ground areas of spells being cast, channeled or lying on the ground (off unless [SpellArea] Enabled=1)
+    spellfx::decals::Render(0x200122, 5); // SpellFx ground decals
 
     GxuSortDrawList(GxuCat_0, GxuSort_VtxStream, *World::GetCamPos());
     GxuFlushDrawList(GxuCat_0, *World::GetCamPos());
@@ -1792,8 +1804,10 @@ void CGWorldFrame::OnWorldRender() {
     }
 
     wxl::api::spellareahost::Render(0x20000, 4); // WXL: the same areas over liquids (no doodads: they were drawn above)
+    spellfx::decals::Render(0x20000, 4); // SpellFx ground decals
 
     SpellVisualsTick();
+    spellfx::Tick(); // SpellFx: conditions of lasting effects
     SpellVisualsRender();
     CGUnit_C::RenderMissileTrajectoryTargetingTexture();
     this->ClearTrackedObjects();

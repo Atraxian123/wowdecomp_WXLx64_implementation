@@ -981,6 +981,10 @@ void SpellVisualsHandleCastStart(CGUnit_C* unit, PendingSpellCastData* data, con
 // VERIFY: 98e97d79 manual
 // OFFSET: 0x00805330
 void StartSpellCastVisuals(CGUnit_C* unit, PendingSpellCast* cast, const SpellRec* spell, int32_t castTime, bool hidden) {
+    if (unit && cast && !hidden) {   // SpellFx: choose the visual before any stock kit asks whether it is suppressed
+        spellfx::Decide(unit->m_obj->m_guid.m_guid, cast->m_data.m_spellId, cast->m_data.m_objectTarget.m_guid);
+    }
+
     if (!unit) {
         return;
     }
@@ -2372,7 +2376,7 @@ void PendingSpellCast::OnSpellGo(CDataStore* msg) {
                 if (this->m_data.m_castFlags & 0x20000) {
                     CMissile::AdjustAllMissileTrajectoryDurations(this->m_data.m_castCount, delay);
                 }
-            } else if (!spellfx::SuppressStock(spell.m_id)) {   // SpellFx: no stock missile for a suppressed spell
+            } else if (!spellfx::SuppressStock(spell.m_id, caster.m_guid)) {   // SpellFx: no stock missile for a suppressed spell
                 if (spell.m_attributesExD & 0x40000) {
                     LaunchMissileVisual(hits, misses, unit, &spell, visual, ammoDisplayId, ammoInventoryType, &this->m_data, missReasons, reflectResults, delay);
 
@@ -9435,7 +9439,7 @@ void PlayImpactVisualOnTarget(const SpellRec* spell, const SpellVisualRec* visua
 // VERIFY: f73e5797 manual
 // OFFSET: 0x008022D0
 void Spell_C_PlayDestLocVisualsWithoutCaster(NotifyDestLocSpellCastData* data) {
-    if (spellfx::SuppressStock(data->m_spellId)) {   // SpellFx
+    if (spellfx::SuppressStock(data->m_spellId, data->m_caster.m_guid)) {   // SpellFx
         return;
     }
 

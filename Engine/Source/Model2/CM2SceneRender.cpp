@@ -1,5 +1,6 @@
 #include "Engine/Source/WXL/DrawContext.h"
 #include "Engine/Source/WXL/DecalQuery.h"
+#include "Engine/Source/WXL/Ini.h"
 #include <cmath>
 #include <cstdint>
 #include "Engine/Source/Model2/ModernM2/ModernM2.h"
@@ -543,8 +544,25 @@ void CM2SceneRender::DrawBatchProj() {
         return;
     }
 
-    box.b.z = box.b.z - 2.0f;
-    box.t.z = box.t.z + 2.0f;
+    // WXL: how far above and below the model's own geometry the projection reaches. The stock client uses 2 yards, which a wide
+    // projection on a steep slope leaves behind, so the margin also grows with the projection's half width.
+    // [Decals] ProjectedHeight = the least margin in yards; ProjectedSlope = rise per yard from the centre (1 = 45 degrees, 0 = stock).
+    static const float minMargin = wxl::ini::GetFloat("Decals", "ProjectedHeight", 2.0f);
+    static const float slope = wxl::ini::GetFloat("Decals", "ProjectedSlope", 1.0f);
+
+    const float width = box.t.x - box.b.x, depth = box.t.y - box.b.y;
+    float margin = 0.5f * (width > depth ? width : depth) * slope;
+
+    if (margin < minMargin) {
+        margin = minMargin;
+    }
+
+    if (margin > 40.0f) {
+        margin = 40.0f;    // bounds the ground query
+    }
+
+    box.b.z = box.b.z - margin;
+    box.t.z = box.t.z + margin;
 
     C44Matrix depthMatrix;
     depthMatrix.a0 = 0.0f;

@@ -258,7 +258,7 @@ SpellVisualEffectNameRec* CGDynamicObject_C::GetVisualEffectNameRec(const SpellR
         return nullptr;
     }
 
-    if (spellfx::SuppressStock(spell->m_id)) {   // SpellFx
+    if (spellfx::SuppressStock(spell->m_id, this->m_dynamicObject->m_caster.m_guid)) {   // SpellFx
         return nullptr;
     }
 
@@ -359,7 +359,7 @@ void CGDynamicObject_C::ObjectVisKitProc() {
         return;
     }
 
-    if (spellfx::SuppressStock(spell.m_id)) {   // SpellFx
+    if (spellfx::SuppressStock(spell.m_id, this->m_dynamicObject->m_caster.m_guid)) {   // SpellFx
         return;
     }
 

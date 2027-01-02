@@ -12,15 +12,32 @@ static void Record(Event e, const Context& c, void* u) { static_cast<std::vector
 
 struct Fake : Backend
 {
-    uint32_t next = 0, models = 0, sounds = 0, stops = 0, procs = 0, anims = 0, shakes = 0, looks = 0;
+    uint32_t next = 0, models = 0, sounds = 0, stops = 0, procs = 0, anims = 0, shakes = 0, looks = 0, beams = 0, unitSounds = 0, screens = 0, decals = 0, beamTargets = 0;
     uint32_t StartModel(const ModelRequest& r) override { ++models; return r.once ? 0 : ++next; }
     uint32_t StartSound(const SoundRequest& r) override { ++sounds; return r.once ? 0 : ++next; }
     uint32_t StartProcedure(const ProcedureRequest& r) override { ++procs; return r.once ? 0 : ++next; }
     uint32_t StartAnimation(const AnimationRequest& r) override { ++anims; return r.once ? 0 : ++next; }
+    uint32_t StartBeam(const BeamRequest& r) override { ++beams; beamTargets = static_cast<uint32_t>(r.targets.size()); return r.once ? 0 : ++next; }
+    void PlayUnitSound(uint64_t, uint32_t) override { ++unitSounds; }
+    uint32_t StartScreen(uint64_t, uint32_t, bool once) override { ++screens; return once ? 0 : ++next; }
+    uint32_t StartDecal(const DecalRequest& r) override { ++decals; return r.once ? 0 : ++next; }
     uint32_t StartLook(const LookRequest& r) override { ++looks; return r.once ? 0 : ++next; }
     void PlayShake(const ShakeRequest&) override { ++shakes; }
     void Stop(uint32_t) override { ++stops; }
     uint32_t Random() override { return 0; }
+    uint32_t clock = 0, missiles = 0;
+    bool Position(uint64_t, float (&o)[3]) override { o[0] = o[1] = o[2] = 0; return true; }
+    float SpellRadius(uint32_t) override { return 8.0f; }
+    void FireMissile(uint64_t, uint32_t, uint64_t, const float*, const MissileRow&, const char*, float) override { ++missiles; }
+    uint32_t Now() override { return clock; }
+    long stacks = 0, relation = 8; bool knows = false;
+    bool Ask(Query q, uint64_t, long, long& a) override
+    {
+        if (q == Query::AuraStacks) { a = stacks; return true; }
+        if (q == Query::Relation) { a = relation; return true; }
+        if (q == Query::Spell) { a = 1; return knows; }
+        return false;
+    }
 };
 
 // the shipped placeholder tables, with their commented spell row switched on
@@ -67,11 +84,20 @@ static void TestDispatcher()
     d3.OnEvent(Event::PrecastEnd, start);
     assert(f3.stops == 1);
 
-    assert(data.looks.size() == 7 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
+    assert(data.looks.size() == 9 && (data.looks[{ 16, 1 }].colorA == 0x0040FF));
     data.kits[1000] = { { 12, 1, 19, 1.0f }, { 7, 1, 19, 1.0f }, { 16, 1, 19, 1.0f } };
     Fake f4; Dispatcher d4(data, f4);
     d4.OnEvent(Event::PrecastStart, start);
     assert(f4.looks == 3 && d4.ActiveCount() == 3);
+
+    data.kits[1000] = { { 13, 5, 19, 1.0f }, { 10, 0, 19, 1.0f }, { 19, 1, 19, 1.0f }, { 20, 1, 19, 1.0f } };
+    data.events[500] = { { 11, 12, 2, 1000, -1 } };
+    Fake f5; Dispatcher d5(data, f5);
+    d5.OnEvent(Event::ChannelStart, start);
+    assert(f5.beams == 1 && f5.beamTargets == 1 && f5.unitSounds == 1 && f5.screens == 1 && f5.decals == 1);
+    assert(d5.ActiveCount() == 3);
+    d5.OnEvent(Event::ChannelEnd, start);
+    assert(f5.stops == 3);
 }
 
 // which part of a mounted character a model belongs to
@@ -131,8 +157,95 @@ static void TestLooks()
     assert(s.ModelFade(7, part::Mount, 10).strength == 0.0f && s.ModelFade(8, part::Body, 10).strength == 0.0f);
 }
 
+// conditions: tiers by stacks, OR groups, unknown facts, and swapping while an aura lasts
+static void TestConditions()
+{
+    Data data = LoadData([](const char* name) -> std::string {
+        const std::string n = name;
+        if (n == "Conditions.csv") return "ConditionID;Type;Target;Value1;Value2;Compare;Negate;ElseGroup\n"
+            "1;aura;caster;90051;1;>=;0;0\n2;aura;caster;90051;3;>=;0;0\n"
+            "3;spell;caster;5;;;1;0\n4;relation;target;friend;;;0;1\n4;relation;target;enemy;;;0;2\n";
+        if (n == "Spells.csv") return "SpellID;VisualID;Priority;ConditionID1\n50;1;1;1\n50;3;3;2\n60;6;0;3\n70;7;0;4\n";
+        if (n == "Events.csv") return "VisualID;StartEvent;EndEvent;Target;KitID\n1;7;8;2;1\n3;7;8;2;3\n";
+        if (n == "KitEffects.csv") return "KitID;EffectType;Ref\n1;5;11\n3;5;13\n3;5;14\n";
+        return "";
+    });
+    Fake f; Dispatcher d(data, f);
+    assert(!d.Handles(50, 7));                          // no row passes: stock
+    Context c; c.spellId = 50; c.caster = 7; c.target = 7; c.instance = 1;
+    f.stacks = 0; d.OnEvent(Event::AuraStart, c); assert(d.ActiveCount() == 0);
+    f.stacks = 1; d.Tick(); assert(d.ActiveCount() == 1 && d.Handles(50, 7));
+    d.Tick(); assert(f.sounds == 1);                    // unchanged: nothing restarts
+    f.stacks = 3; d.Tick(); assert(d.ActiveCount() == 2 && f.stops == 1);
+    d.OnEvent(Event::AuraEnd, c); assert(d.ActiveCount() == 0);
+    d.Tick(); assert(d.ActiveCount() == 0);
+    assert(!d.Handles(60, 7));                          // unknowable, even though negated
+    f.knows = true; assert(!d.Handles(60, 7));          // known, and the negation fails it
+    d.Decide(7, 70, 9); assert(d.Handles(70, 7));       // second ElseGroup: enemy
+    f.relation = 2; d.Decide(7, 70, 9); assert(!d.Handles(70, 7));
+}
+
+static void TestOffsets()
+{
+    Data data = LoadData([](const char* name) -> std::string {
+        const std::string n = name;
+        if (n == "Spells.csv") return "SpellID;VisualID\n50;1\n";
+        if (n == "Events.csv") return "VisualID;StartEvent;EndEvent;Target;KitID;StartOffsetMs;EndOffsetMs\n"
+            "1;1;2;1;1;500;200\n1;1;13;1;2;800;0\n1;3;13;1;2;300;0\n";
+        if (n == "KitEffects.csv") return "KitID;EffectType;Ref\n1;5;11\n2;5;12\n";
+        return "";
+    });
+    Fake f; Dispatcher d(data, f);
+    Context c; c.spellId = 50; c.caster = 7; c.instance = 1;
+
+    d.OnEvent(Event::PrecastStart, c); d.Advance();
+    assert(f.sounds == 0 && d.WaitingCount() == 2);
+    f.clock = 500; d.Advance(); assert(f.sounds == 1 && d.ActiveCount() == 1);
+    f.clock = 600; c.reason = EndReason::Interrupted; d.OnEvent(Event::PrecastEnd, c);
+    assert(f.stops == 0 && d.WaitingCount() == 0);                       // the late once row is dropped
+    f.clock = 799; d.Advance(); assert(f.stops == 0);
+    f.clock = 800; d.Advance(); assert(f.stops == 1 && d.ActiveCount() == 0);
+
+    f.clock = 1000; c.instance = 2; d.OnEvent(Event::PrecastStart, c);
+    f.clock = 1100; d.OnEvent(Event::PrecastEnd, c);                     // would stop at 1300, before its start at 1500
+    f.clock = 2000; d.Advance(); assert(f.sounds == 1 && d.WaitingCount() == 0);
+
+    d.OnEvent(Event::Cast, c); f.clock = 2300; d.Advance(); assert(f.sounds == 2);
+}
+
+static void TestRepeaters()
+{
+    Data data = LoadData([](const char* name) -> std::string {
+        const std::string n = name;
+        if (n == "Spells.csv") return "SpellID;VisualID\n50;1\n";
+        if (n == "Events.csv") return "VisualID;StartEvent;EndEvent;Target;KitID\n1;9;10;3;1\n1;3;13;2;2\n1;6;13;2;2\n";
+        if (n == "KitEffects.csv") return "KitID;EffectType;Ref\n1;8;1\n2;17;1\n";
+        if (n == "EffectNames.csv") return "EffectNameID;ModelPath\n1;a.mdx\n";
+        if (n == "EmissionEffects.csv") return "ID;EffectNameID;IntervalMs;Count;Pattern\n1;1;100;3;ring\n";
+        if (n == "BarrageEffects.csv") return "ID;EffectNameID;Count;IntervalMs\n1;1;3;100\n";
+        return "";
+    });
+    Fake f; Dispatcher d(data, f);
+    Context area; area.spellId = 50; area.caster = 7; area.hasPosition = true; area.instance = 1;
+    d.OnEvent(Event::AreaStart, area);
+    for (f.clock = 0; f.clock <= 250; f.clock += 10) d.Advance();
+    assert(f.models == 9);                                   // at 0, 100 and 200, three each
+    d.OnEvent(Event::AreaEnd, area);
+    assert(d.RepeaterCount() == 0 && d.ActiveCount() == 0 && f.stops == 0);
+
+    Context cast; cast.spellId = 50; cast.caster = 7; cast.target = 9;
+    d.OnEvent(Event::Cast, cast);
+    for (f.clock = 1000; f.clock <= 2000; f.clock += 10) d.Advance();
+    assert(f.missiles == 3 && d.RepeaterCount() == 0);
+    d.OnEvent(Event::Impact, cast);                          // never from a missile event
+    assert(d.RepeaterCount() == 0);
+}
+
 int main()
 {
+    TestRepeaters();
+    TestOffsets();
+    TestConditions();
     TestLooks();
     TestParts();
     TestDispatcher();

@@ -32,13 +32,19 @@ The dispatcher reads the CSVs, picks a visual for the spell, and plays its rows 
 | 7 | Shadowy | `ID` in `ShadowyEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
 | 11 | Dissolve | `ID` in `DissolveEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
 | 12 | Edge glow | `ID` in `EdgeGlowEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+| 13 | Beam | `SpellChainEffects.dbc` ID | | with `EndEvent` 0, 13, 15 | not yet |
+| 10 | Unit sound | sound kind 0 to 13 | | yes | not yet |
+| 19 | Screen effect | `ScreenEffect.dbc` ID | | no, needs an end event | not yet |
+| 20 | Ground decal | `ID` in `DecalEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+| 8 | Emission | `ID` in `EmissionEffects.csv` | | play-once: after `DurationMs` | not yet |
+| 9 | Outline | `ID` in `OutlineEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
+| 17 | Barrage | `ID` in `BarrageEffects.csv` | | play-once: after `Count` shots | not yet |
 | 16 | Gradient | `ID` in `GradientEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
 | 101 | Model fade (ours) | `ID` in `ModelFadeEffects.csv` | | with `EndEvent` 0, 13, 15 | not yet |
 
 Also added: replacement missiles (`Missiles.csv`) and suppression of the stock visual.
 
-Not added: retail types 4, 8 to 10, 13, 14 and 17 to 20 (unit sounds, beams, decals and so on), conditions,
-target type 5, start and end time offsets.
+Not added: retail types 4, 14 and 18, target type 5.
 
 ### Building the client
 
@@ -83,12 +89,12 @@ Spells.csv (SpellID -> VisualID)
 |---|---|
 | `Spells.csv` | `SpellID;VisualID;Priority;Weight;ConditionID1;ConditionID2;ConditionID3;PickMode` |
 | `Visuals.csv` | `VisualID;MissileSetID` |
-| `Events.csv` | `VisualID;StartEvent;EndEvent;Target;KitID;MissileSlot` |
+| `Events.csv` | `VisualID;StartEvent;EndEvent;Target;KitID;MissileSlot;StartOffsetMs;EndOffsetMs` |
 | `KitEffects.csv` | `KitID;EffectType;Ref;Attachment;Scale` |
 | `EffectNames.csv` | `EffectNameID;ModelPath;Scale` |
 | `Missiles.csv` | `MissileSetID;Slot;EffectNameID;MotionID;SoundID;ImpactAttachment;LaunchAttachment;FollowHeight;FollowDropSpeed;FollowApproach;FollowFlags` |
 | `SpellVisualProcedures.csv` | `ProcedureID;CharProc;CharParamZero;CharParamOne;CharParamTwo;CharParamThree` |
-| `Conditions.csv` | placeholder, not read |
+| `Conditions.csv` | `ConditionID;Type;Target;Value1;Value2;Compare;Negate;ElseGroup` |
 
 ### The files, one by one
 
@@ -104,7 +110,7 @@ Says which spells the dispatcher draws, and with which visual. Several rows may 
 | `VisualID` | your visual, used by `Visuals.csv` and `Events.csv` | required |
 | `Priority` | the highest one wins | 0 |
 | `Weight` | share of a `random` pick between equal priorities | 1 |
-| `ConditionID1` to `3` | rows of `Conditions.csv`; all must hold. Not written yet: any non-zero value disables the row | 0 |
+| `ConditionID1` to `3` | rows of `Conditions.csv`; all must hold | 0 |
 | `PickMode` | `random` or `alternate`; read from the first of the tied rows | random |
 
 #### Visuals.csv
@@ -128,6 +134,11 @@ The timeline of a visual: which kit plays, when and on whom. One row per moment.
 | `Target` | 1 to 4, see above; without it nothing plays | 0 |
 | `KitID` | a kit in `KitEffects.csv` | required |
 | `MissileSlot` | only for this missile (events 4, 5, 6) | every missile |
+| `StartOffsetMs` | wait this long after `StartEvent` | 0 |
+| `EndOffsetMs` | keep the effect this long after `EndEvent` (not for play-once rows) | 0 |
+
+**Offsets.** They cannot be negative. A delayed play-once row of a lasting moment (precast, travel, aura, area, channel, zone)
+is dropped if that moment ends first. A delayed held row is dropped if it would stop before it started.
 
 #### KitEffects.csv
 
@@ -136,7 +147,7 @@ What a kit does. Rows with the same `KitID` play together.
 | Column | Meaning | Empty |
 |---|---|---|
 | `KitID` | the kit | required |
-| `EffectType` | 1, 2, 3, 5, 6, 7, 11, 12, 16 or 101 | required |
+| `EffectType` | 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 19, 20 or 101 | required |
 | `Ref` | what the type points to, see "Effects added" | required (0 is valid for type 6: Stand) |
 | `Attachment` | M2 attachment, type 2 only | 19 |
 | `Scale` | multiplies the model's scale, type 2 only | 1.0 |
@@ -257,9 +268,103 @@ nothing is drawn. The cutoff moves from `CutoffStart` to `CutoffEnd`.
 * Needs a depth buffer with stencil; without one the log says so and nothing dissolves.
 * While a part dissolves, a model fade (101) on it is ignored.
 
+#### DecalEffects.csv
+
+Effect type 20: a texture laid on the ground. With target 1, 2 or 4 it follows the unit; with target 3 it stays at the position.
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `ID` | your ID | required |
+| `Texture` | `.blp`, client path; give it a transparent border | required |
+| `Radius` | half its width, in yards | 5 |
+| `Color` | tint | white |
+| `Opacity` | 0 to 1 | 1.0 |
+| `Spin` | degrees per second | 0 |
+| `FadeIn`, `FadeOut`, `Duration` | seconds; `Duration` for a play-once row | 0.3, 0.3, 1.0 |
+
+#### Beams, unit sounds and screen effects
+
+These point into the client's own `.dbc` files, so they have no CSV.
+
+* **Beam (13):** one beam from the caster through the row's targets in order (target 2 or 4), or to the position (3).
+  Give a channel or aura beam its end event. A play-once beam lasts as the chain record says.
+* **Unit sound (10):** the sound of the unit's own creature or race. `Ref`: 0 exertion, 1 exertion critical, 2 injury,
+  3 injury critical, 4 stun, 5 stand, 7 wing flap, 8 alert, 9 crushing blow, 10 wing glide, 11 jump start, 12 jump end, 13 fall injury.
+* **Screen effect (19):** only when the row's target is you. Needs an end event. The newest one wins.
+
+#### OutlineEffects.csv
+
+Effect type 9. Columns: `ID;Color;Width;Opacity;FadeIn;FadeOut;Duration;ApplicationPoint`. `Width` is in screen pixels (2),
+`Opacity` 0 to 1 (1). Outlines stack like the other looks. Two-sided parts get none, hard edges can leave small gaps, and a
+part that is dissolving loses its outline.
+
+#### EmissionEffects.csv
+
+Effect type 8: models spawned again and again around a unit or a position.
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `ID`, `EffectNameID` | your id; the model | required |
+| `Radius` | yards | the spell's radius, else 5 |
+| `IntervalMs` | time between spawns, at least 50 | 250 |
+| `Count` | models per spawn, 1 to 10 | 1 |
+| `DurationMs` | how long a play-once row emits; for `wave`, the time to reach the edge | 2000 |
+| `Pattern` | `random` (anywhere in the circle), `ring` (evenly on the edge), `wave` (a ring growing outward) | `random` |
+| `Scale` | multiplies the model's scale | 1 |
+| `SoundID` | `SoundEntries.dbc` ID, once per spawn | none |
+
+A row with an end event emits until it. Models sit at the height of the centre, so on slopes they can float or sink.
+At most 32 emissions and barrages run at once.
+
+#### BarrageEffects.csv
+
+Effect type 17: a stream of missiles from the caster. They are visual only: damage still comes from the server.
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `ID`, `EffectNameID` | your id; the missile model | required |
+| `Count` | shots of a play-once row, 1 to 50 | 8 |
+| `IntervalMs` | time between shots, at least 30 | 120 |
+| `Spread` | yards around the target or position where shots land; 0 = they home on the unit | 3 |
+| `Speed` | yards per second; needed for a spell without flight time | the spell's |
+| `MotionID`, `SoundID` | as in `Missiles.csv` | 0 |
+| `LaunchAttachment`, `ImpactAttachment` | M2 attachments | default, 34 |
+| `Slot` | what `MissileSlot` sees for these shots | 100 |
+
+Each shot raises events 4, 5 and 6, so rows on those play per shot. A barrage row cannot sit on events 4 to 6.
+A row with an end event fires until it.
+
 #### Conditions.csv
 
-A placeholder. The planned columns are `ConditionID;Type;Unit;RefSpellID`; nothing reads the file yet.
+Rows of one `ConditionID` with the same `ElseGroup` must all hold; any one group is enough. A `Spells.csv` row needs all of its
+three condition IDs (0 = none).
+
+| Column | Meaning | Empty |
+|---|---|---|
+| `ConditionID` | your ID | required |
+| `Type` | see below | required |
+| `Target` | `caster` or `target` (for an aura visual the target is its holder) | `caster` |
+| `Value1`, `Value2` | what is tested, see below | |
+| `Compare` | `>=`, `<=`, `>`, `<`, `=` for `aura` and `hp_pct` | `>=` |
+| `Negate` | 1 inverts the test | 0 |
+| `ElseGroup` | OR group | 0 |
+
+| Type | `Value1` | `Value2` | True when |
+|---|---|---|---|
+| `aura` | spell ID | stack count (1) | the unit's stacks compare true; no aura counts as 0 |
+| `hp_pct` | percent | | health compares true |
+| `class` | class mask | | the unit's class is in the mask |
+| `race` | race mask | | the unit's race is in the mask |
+| `gender` | 0 male, 1 female | | |
+| `relation` | `self`, `party`, `friend` or `enemy` | | the unit is that to you (`party` includes raid; you are also `friend`) |
+| `item` | item entry | | a player is seen wearing it |
+| `spell` | spell ID | | you know it (your own casts only) |
+
+* A fact the client cannot know fails the row, with or without `Negate`.
+* A listed spell with no passing row keeps its stock visual.
+* The visual is chosen once per cast. Effects that last (aura, area, channel, zone) are re-checked about 7 times a second and
+  swapped when another row wins, which replays that moment's rows.
+* A stock aura visual already drawn is not removed if a condition starts passing later.
 
 ### Events, targets and attachments
 

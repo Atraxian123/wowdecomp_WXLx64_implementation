@@ -1554,8 +1554,10 @@ void CGObject_C::PlaySpellVisualKit(const PlaySpellVisuaKitData& wxlData) {
     PlaySpellVisuaKitData data = wxlData;
 
     // SpellFx: a suppressed spell keeps only the animations of its stock kits
-    if (data.m_spellRec && data.m_impactVisualKit && spellfx::SuppressStock(data.m_spellRec->m_id)) {
-        data.m_impactVisualKit = const_cast<SpellVisualKitRec*>(spellfx::StripKit(data.m_impactVisualKit, spellfx::OwnsAnimations(data.m_spellRec->m_id)));
+    const uint64_t wxlCaster = data.m_someGUID.m_guid ? data.m_someGUID.m_guid : this->m_obj->m_guid.m_guid;
+
+    if (data.m_spellRec && data.m_impactVisualKit && spellfx::SuppressStock(data.m_spellRec->m_id, wxlCaster)) {
+        data.m_impactVisualKit = const_cast<SpellVisualKitRec*>(spellfx::StripKit(data.m_impactVisualKit, spellfx::OwnsAnimations(data.m_spellRec->m_id, wxlCaster)));
     }
 
     uint32_t flags = 0;
